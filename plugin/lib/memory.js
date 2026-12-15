@@ -146,7 +146,7 @@ class AtomicMemoryStore {
     if (res.level === 'local_verified') {
       const next = { ...card, verification_level: 'local_verified', status: 'draft', updated_at: this.now() };
       this.cards.set(cardId, next);
-      return { ok: true, level: 'local_verified', shared_l0: false, card: this._public(next) };
+      return { ok: true, level: 'local_verified', shared_l0: false, receipt_hash: res.receipt_hash, card: this._public(next) };
     }
     // Shared verified: check same subject_key concurrent claims.
     const peers = [...this.cards.values()].filter((c) => c.id !== cardId && c.subject_key === card.subject_key && c.status === 'verified' && !this.suppressed.has(c.id));
@@ -165,11 +165,11 @@ class AtomicMemoryStore {
     if (peers.some((c) => c.content_hash === card.content_hash)) {
       const next = { ...card, status: 'verified', verification_level: 'verified', merged_into: peers.find((c) => c.content_hash === card.content_hash).id, updated_at: this.now() };
       this.cards.set(cardId, next);
-      return { ok: true, level: 'verified', shared_l0: true, merged: true, card: this._public(next) };
+      return { ok: true, level: 'verified', shared_l0: true, merged: true, receipt_hash: res.receipt_hash, card: this._public(next) };
     }
     const next = { ...card, status: 'verified', verification_level: 'verified', verified_at: this.now(), updated_at: this.now() };
     this.cards.set(cardId, next);
-    return { ok: true, level: 'verified', shared_l0: true, card: this._public(next) };
+    return { ok: true, level: 'verified', shared_l0: true, receipt_hash: res.receipt_hash, card: this._public(next) };
   }
 
   /** Read a card; suppressed/conflict/superseded cards are refused. */
@@ -285,6 +285,34 @@ class AtomicMemoryStore {
 
   /** Delete/update archive is explicitly forbidden. */
   mutateArchive() { throw makeErr('E_L2_READONLY', 'L2 archive is read-only'); }
+
+  /** JSON-serializable snapshot for worker persistence (no private keys). */
+  exportState() {
+    return {
+      cards: [...this.cards.values()].map((c) => ({ ...c })),
+      supersededBy: [...this.supersededBy.entries()],
+      suppressed: [...this.suppressed.entries()].map(([k, v]) => [k, { ...v }]),
+      receipts: [...this.receipts.entries()].map(([k, v]) => [k, { ...v }]),
+      archives: [...this.archives.entries()],
+      epochs: [...this.epochs.entries()].map(([k, v]) => [k, { ...v, deltas: v.deltas.map((d) => ({ ...d })) }]),
+      currentEpochId: this.currentEpochId,
+      tombstones: [...this.tombstones.entries()].map(([k, v]) => [k, [...v]]),
+    };
+  }
+
+  importState(snap) {
+    if (!snap || typeof snap !== 'object') return;
+    this.cards.clear(); this.supersededBy.clear(); this.suppressed.clear();
+    this.receipts.clear(); this.archives.clear(); this.epochs.clear(); this.tombstones.clear();
+    for (const c of snap.cards || []) this.cards.set(c.id, { ...c });
+    for (const [k, v] of snap.supersededBy || []) this.supersededBy.set(k, v);
+    for (const [k, v] of snap.suppressed || []) this.suppressed.set(k, { ...v });
+    for (const [k, v] of snap.receipts || []) this.receipts.set(k, { ...v });
+    for (const [k, v] of snap.archives || []) this.archives.set(k, Object.freeze({ ...v, archive: v.archive ? Object.freeze({ ...v.archive }) : null }));
+    for (const [k, v] of snap.epochs || []) this.epochs.set(k, { ...v, deltas: (v.deltas || []).map((d) => ({ ...d })) });
+    this.currentEpochId = snap.currentEpochId || 0;
+    for (const [k, arr] of snap.tombstones || []) this.tombstones.set(k, new Set(arr));
+  }
 }
 
 module.exports = { AtomicMemoryStore, cardContentHash, L0_MAX_BYTES, L1_MAX_CHARS };

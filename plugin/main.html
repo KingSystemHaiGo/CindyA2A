@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>伙伴公会</title>
+  <link rel="stylesheet" href="/ui/main.css">
+</head>
+<body class="main-view">
+  <div class="guild-shell">
+    <header class="guild-header">
+      <h1 id="page-title">伙伴公会</h1>
+      <nav class="tabs" aria-label="Guild sections">
+        <button class="tab-btn active" data-tab="quests" id="tab-quests">攻坚</button>
+        <button class="tab-btn" data-tab="memory" id="tab-memory">原子记忆</button>
+        <button class="tab-btn" data-tab="gate" id="tab-gate">门禁与采纳</button>
+      </nav>
+    </header>
+    <div class="status-strip" id="status-strip">
+      <span class="pill" id="conn-pill">连接：未加入</span>
+      <span class="pill" id="identity-pill">身份：初始化中</span>
+      <span class="pill" id="member-pill">成员：0</span>
+    </div>
+    <div class="alert-bar" id="alerts-bar" role="alert"></div>
+
+    <section class="section active" id="tab-panel-quests">
+      <div class="card">
+        <h3 id="quest-draft-title">10 秒发题</h3>
+        <div class="col">
+          <label for="quest-draft-input" id="quest-draft-label">用一句大白话描述要攻坚的目标</label>
+          <textarea id="quest-draft-input" placeholder="例如：给肉鸽卡牌加一个过载护盾机制并修掉 Boss 贪刀无惩罚"></textarea>
+          <div class="row">
+            <button class="primary" id="quest-draft-btn">起草四要素锚点</button>
+          </div>
+        </div>
+        <div class="col hidden" id="anchor-form">
+          <label for="anchor-goal">目标 goal</label>
+          <input id="anchor-goal">
+          <label for="anchor-in-scope">范围内 in_scope</label>
+          <input id="anchor-in-scope">
+          <label for="anchor-out-of-scope">范围外 out_of_scope</label>
+          <input id="anchor-out-of-scope">
+          <label for="anchor-done-criteria">完成标准 done_criteria</label>
+          <input id="anchor-done-criteria">
+          <label for="round-budget">轮次预算 R（推荐 6）</label>
+          <input id="round-budget" type="number" min="3" max="24" value="6">
+          <div class="row">
+            <button class="primary" id="anchor-confirm-btn">确认锁死并发车</button>
+            <button id="anchor-cancel-btn">取消草稿</button>
+          </div>
+          <p class="muted" id="anchor-hint">锁死前可修改四要素；确认只能由你在本页面点击完成。</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>实时战局</h3>
+        <div class="list" id="quest-list"><p class="muted">暂无议题。</p></div>
+      </div>
+
+      <div class="card">
+        <h3>待处理事件（actionable inbox）</h3>
+        <div class="list" id="inbox-list"><p class="muted">暂无待处理事件。</p></div>
+      </div>
+
+      <div class="card">
+        <h3>成员状态</h3>
+        <div class="list" id="member-list"><p class="muted">暂无成员。</p></div>
+      </div>
+    </section>
+
+    <section class="section" id="tab-panel-memory">
+      <div class="card">
+        <h3>L0 目录（≤2KB）</h3>
+        <div id="l0-index" class="list"><p class="muted">暂无已验证索引。</p></div>
+      </div>
+      <div class="card">
+        <h3>L1 原子卡片</h3>
+        <div class="list" id="memory-cards"><p class="muted">暂无卡片。</p></div>
+      </div>
+    </section>
+
+    <section class="section" id="tab-panel-gate">
+      <div class="card">
+        <h3>邀请链接入会（仅在本地解析，不打开中继网页）</h3>
+        <div class="col">
+          <label for="invite-link">邀请链接（fragment 中的一次性 token 不会随 HTTP 发出）</label>
+          <textarea id="invite-link" placeholder="http://192.168.1.10:8787/j/<guild_fp>#<join_token> 或 https://relay.example/j/<guild_fp>#<join_token>"></textarea>
+          <label for="invite-spki">wss 中继证书 SPKI SHA-256 指纹（公网必填，base64 或 hex）</label>
+          <input id="invite-spki" placeholder="sha256:...">
+          <div class="row">
+            <button id="parse-invite-btn">解析邀请链接</button>
+            <button class="primary" id="join-relay-btn">固定并加入</button>
+            <button class="danger" id="leave-relay-btn">离开中继</button>
+          </div>
+          <label for="create-guild-checkbox"><input id="create-guild-checkbox" type="checkbox" style="width:auto"> 我是发起人，创建新公会（可选）</label>
+          <div id="invite-parsed" class="muted"></div>
+          <div id="relay-warning" class="alert-bar" role="alert"></div>
+          <label for="confirm-origin-input" id="confirm-origin-label">逐字输入上面显示的中继 origin 以确认固定</label>
+          <input id="confirm-origin-input" autocomplete="off" spellcheck="false">
+          <p class="muted" id="relay-pinned-info">当前固定中继：未固定</p>
+          <p class="muted" id="gate-identity-boundary">身份密钥托管：读取中</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>自动唤醒（routineEvents）</h3>
+        <div class="row">
+          <span id="routine-status" class="pill"><span class="dot" id="routine-dot"></span>监听状态：未绑定</span>
+        </div>
+        <ol class="steps">
+          <li>打开 Cindy 的「自动化」并新建或编辑一条自动化。</li>
+          <li>事件触发选择「伙伴公会」，勾选需要唤醒的事件类型。</li>
+          <li>添加过滤条件 data.to_member_id 等于本成员 ID；保存后此灯变绿。</li>
+        </ol>
+        <p class="muted">未绑定自动化时手动工具仍可用，但不会自动唤醒本机伙伴。</p>
+      </div>
+
+      <div class="card">
+        <h3>门禁配置</h3>
+        <div class="grid-2">
+          <div class="col">
+            <label for="setting-partners">出战伙伴（逗号分隔成员 ID）</label>
+            <input id="setting-partners">
+            <label for="setting-hourly-limit">每小时唤醒上限</label>
+            <input id="setting-hourly-limit" type="number" min="1" max="200" value="15">
+            <label for="setting-cooldown">冷却间隔（毫秒）</label>
+            <input id="setting-cooldown" type="number" min="0" max="600000" value="20000">
+          </div>
+          <div class="col">
+            <label for="setting-whitelist">只读资料白名单（每行一条）</label>
+            <textarea id="setting-whitelist"></textarea>
+            <label for="setting-banned-words">DLP 禁发词（每行一条）</label>
+            <textarea id="setting-banned-words"></textarea>
+          </div>
+        </div>
+        <div class="row">
+          <button class="primary" id="save-settings-btn">保存门禁配置</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>待采纳提案箱</h3>
+        <div class="list" id="proposals-list"><p class="muted">暂无待采纳提案。</p></div>
+      </div>
+
+      <div class="card">
+        <h3>已发布产物</h3>
+        <div class="list" id="artifacts-list"><p class="muted">暂无产物。</p></div>
+      </div>
+    </section>
+  </div>
+  <script src="/ui/common.js"></script>
+  <script src="/ui/main-ui.js"></script>
+</body>
+</html>

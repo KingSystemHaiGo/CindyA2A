@@ -30,6 +30,7 @@ const EVENT_TYPES = new Set([
   'synthesis', 'need.human', 'pass', 'human.decision', 'human.constraint', 'quest.abort',
   'human.signoff', 'presence.heartbeat', 'presence.status', 'ask.peer', 'round.advanced',
   'draft.report', 'memory.put', 'memory.verify', 'verification.receipt',
+  'artifact.published', 'guild.post', 'adopt.proposed',
 ]);
 const HUMAN_EVENT_TYPES = new Set(['human.decision', 'human.constraint', 'quest.abort', 'human.signoff']);
 

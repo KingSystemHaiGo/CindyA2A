@@ -93,3 +93,21 @@ curl -X POST http://127.0.0.1:8787/admin/token \
 - 断言三级校验、回执绑定与双轨晋升（作者自签 `human_signoff` 仅 `local_verified`，不进共享 L0，非作者同维度比对才共享 `verified`）、原子记忆 L0 2KB 溢出拒绝、Epoch 冻结与 suppression delta、`subject_key` 冲突、`supersedes`、L2 只读；
 - 配额/冷却/因果深度/idle_suspect→AFK/法定人数人工选项/Ingress Quarantine；
 - 术语扫描（全仓文本文件零违规）。
+
+## M2B（插件接线 + mainView + routineEvents + Forge 打包实装）
+
+在 M2A 引擎层之上完成插件体：
+
+- `plugin/ghost.json`：`schemaVersion: 3`、`id: cindy-a2a`、`minCindyVersion: 0.1.184`（本机 Cindy 实测版本）、`launch: resident`、`node.entry: node/worker.cjs`（`lifecycle: resident`）、`secretBindings.identity_key`、7 类 `routineEvents`、`mainView`（`globe` / `preferredIcon: workflow`）、`panel`、`badge`、`settingsHtml`、`en` / `zh-CN` locales、7 个 Agent 工具声明；不写死静态 `network.hosts`。
+- `plugin/node/worker.cjs`：JSON-RPC 2.0 stdio 常驻工作进程，接通身份、签名日志、DLP、状态机、断言/回执、原子记忆、配额/隔离/中继同步；持久化 `state.json` / 私有身份文件；提供 7 个工具方法、主视图状态与人类手势动作 RPC、actionable inbox、7 类 routineEvents 通知。兼容 Cindy 宿主以 `createRequire(entry)(entry)` 加载入口（非 `require.main`）的启动方式。
+- `plugin/main.js`：沙箱电子脑；工具面严格收口 `guild_roster / guild_publish_artifact / guild_read_artifact / guild_post / guild_ask_peer / guild_propose_adopt / guild_memory`，不暴露任何 `human_*` 事件或手势 nonce；`mainView` 人类点击时在 main.js 内生成一次性手势 nonce（30s 有效、绑定 payload_hash、单次消耗）；`routine-request` 发布引用型事件并回写 inbox 投递结果；`BroadcastChannel` 实时推 UI 状态，无手动刷新按钮。
+- `plugin/main.html` + `ui/` + `panel.html` + `settings.html`：三页签主视图（攻坚 / 原子记忆 / 门禁与采纳）、轻状态 panel、最小设置页；深浅色主题变量/壁纸透明底；`en` / `zh-CN` 文案；默认不勾选的采纳确认与逐字 origin 固定确认、明文 `ws://` 红字告警、自动化 3 步绑定图示与 `listening` 状态灯、身份密钥托管边界展示。
+- 测试：新增 `plugin/tests/m2b.test.js`（manifest/locales/UI 静态合规、身份双路径、工具参数校验与 DLP、7 类 routineEvents 字段、inbox 重启持久化与继续、main.js 工具接线与手势隔离、worker 真实中继接入）。
+- Forge 实装：已执行 `ghost_forge_pack(intent=check)` → 打包 `plugin/cindy-a2a-2.0.0.cindy` → `ghost_forge_install`（`namespace: local`，`enabled: true`）。实测结论：宿主 `node.secretBindings` 在凭证未预置时会拦截绑定方法（“需要先配置凭证”），无法静默保存首次生成的私钥；按契约回落为 Worker 私有 0600 文件（`~/.cindy-a2a/identity_key`），身份来源标记为 `worker_private_file`，边界在 Gate & Adopt / 设置页展示，全程无手填 Setup 卡。已通过 `ghost_call` 实测 `guild_roster`、`guild_memory put/search` 正常，数据在更新后保留。
+
+运行全部测试（Windows 默认 PowerShell）：
+
+```powershell
+Set-Location '<repo-root>'
+npm test   # tests 41 / pass 41 / fail 0 / skipped 0
+```

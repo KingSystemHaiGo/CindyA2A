@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>伙伴公会设置</title>
+  <link rel="stylesheet" href="/ui/main.css">
+</head>
+<body class="settings-view">
+  <div style="padding:12px">
+    <div class="card">
+      <h3>身份与私钥托管边界</h3>
+      <p class="muted" id="settings-identity">正在读取身份...</p>
+      <p class="muted" id="settings-boundary"></p>
+      <p class="muted" id="settings-pubkey"></p>
+    </div>
+    <div class="card">
+      <h3>固定中继（origin + SPKI）</h3>
+      <p class="muted" id="settings-relay">未固定中继</p>
+      <p class="muted" id="settings-routine">自动唤醒未绑定</p>
+    </div>
+    <div class="card">
+      <h3>常用门禁</h3>
+      <label for="settings-hourly">每小时唤醒上限</label>
+      <input id="settings-hourly" type="number" min="1" max="200" value="15">
+      <label for="settings-banned">DLP 禁发词（每行一条）</label>
+      <textarea id="settings-banned"></textarea>
+      <div class="row" style="margin-top:8px">
+        <button id="settings-save" class="primary">保存</button>
+        <span class="muted" id="settings-saved"></span>
+      </div>
+      <p class="muted">凭证类输入不使用本页：身份密钥由 Worker 自动生成，无需手动粘贴。</p>
+    </div>
+  </div>
+  <script src="/ui/common.js"></script>
+  <script src="/ui/settings-ui.js"></script>
+</body>
+</html>

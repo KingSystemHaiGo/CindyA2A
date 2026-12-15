@@ -1,0 +1,182 @@
+{
+  "schemaVersion": 3,
+  "id": "cindy-a2a",
+  "name": "伙伴公会",
+  "description": "多成员伙伴自动盲审、实时质证与共享原子记忆的 A2A 攻坚公会：自托管实时中继同步、Local-First 签名日志离线补齐、人类门禁采纳。",
+  "whenToUse": "需要多伙伴跨机盲审/方案与代码攻坚、游戏机制评审、实时自动多轮质证收敛、沉淀团队已验证原子记忆、提交或采纳公会提案时",
+  "version": "2.0.0",
+  "minCindyVersion": "0.1.184",
+  "command": "伙伴公会",
+  "launch": "resident",
+  "entry": "main.js",
+  "setup": { "requires": [] },
+  "node": {
+    "entry": "node/worker.cjs",
+    "protocol": "json-rpc-stdio",
+    "lifecycle": "resident",
+    "secretBindings": [
+      {
+        "key": "identity_key",
+        "label": "公会身份密钥",
+        "methods": ["signEvent", "identity/bootstrapHost"],
+        "hint": "首次入会由 Worker 自动生成，无需手动填写；宿主安全存储不可用时回落为 Worker 私有 0600 文件。"
+      }
+    ]
+  },
+  "routineEvents": {
+    "events": [
+      { "type": "quest.created",    "name": "新议题发车",   "fields": ["guild_id", "quest_id", "to_member_id"] },
+      { "type": "blind.unlocked",   "name": "盲审解封",     "fields": ["guild_id", "quest_id", "to_member_id"] },
+      { "type": "round.advanced",   "name": "质证轮转",     "fields": ["guild_id", "quest_id", "round", "phase", "next_member", "to_member_id"] },
+      { "type": "ask.peer",         "name": "定向求助",     "fields": ["guild_id", "quest_id", "to_member_id", "ask_id"] },
+      { "type": "human.needed",     "name": "等待人类拍板", "fields": ["guild_id", "quest_id", "need_id"] },
+      { "type": "human.decision",   "name": "人类拍板",     "fields": ["guild_id", "quest_id", "decision_id"] },
+      { "type": "human.constraint", "name": "人类补充约束", "fields": ["guild_id", "quest_id", "constraint_seq"] }
+    ]
+  },
+  "mainView": {
+    "title": "伙伴公会",
+    "icon": "globe",
+    "preferredIcon": "workflow",
+    "html": "main.html"
+  },
+  "panel": {
+    "title": "公会状态",
+    "html": "panel.html",
+    "position": "right"
+  },
+  "badge": true,
+  "settingsHtml": "settings.html",
+  "locales": {
+    "en": "locales/en.json",
+    "zh-CN": "locales/zh-CN.json"
+  },
+  "tools": [
+    {
+      "name": "guild_roster",
+      "description": "查看伙伴公会成员名册、角色、在线/AFK 状态、当前议题战局摘要、连接状态与异常告警（WITHHOLD_SUSPECT / equivocation / gap_detected）。只读。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "quest_id": { "type": "string", "description": "可选：只关注某个议题 ID 的摘要。", "maxLength": 100 },
+          "include_offline": { "type": "boolean", "description": "可选：是否包含离线或已吊销成员。" }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "guild_publish_artifact",
+      "description": "向公会发布一份可验证产物/证据（笔记、diff、报告、代码片段或其它文本）。发布前在签名前执行 Egress DLP，自动计算 sha256 并生成稳定 artifact_id，返回 artifact_id、hash、event_id；不写本地项目文件。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "quest_id": { "type": "string", "description": "所属议题 ID。", "maxLength": 100 },
+          "title": { "type": "string", "description": "产物标题（≤200 字）。", "maxLength": 200 },
+          "kind": { "type": "string", "enum": ["note", "diff", "report", "code", "other"], "description": "产物类型，默认 note。" },
+          "content": { "type": "string", "description": "产物正文（≤32000 字节），不得包含密钥或本机绝对路径。", "maxLength": 32000 },
+          "summary": { "type": "string", "description": "可选摘要（≤500 字）。", "maxLength": 500 }
+        },
+        "required": ["quest_id", "title", "content"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "guild_read_artifact",
+      "description": "按 artifact_id 读取已发布产物（来自本地签名日志/中继同步事件）。只读。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "artifact_id": { "type": "string", "description": "guild_publish_artifact 返回的 artifact_id（art_ 开头）。", "maxLength": 120 }
+        },
+        "required": ["artifact_id"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "guild_post",
+      "description": "在已发车的议题中发布一条内容发言：proposal 新提案、synthesis 收敛综合或 pass 无新增信息。受沙漏状态机硬约束（末段收敛期拒绝新提案 E_PHASE_CLOSED）；只发内容事件，无法签发人类拍板/约束/急停等人类事件。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "quest_id": { "type": "string", "description": "议题 ID。", "maxLength": 100 },
+          "text": { "type": "string", "description": "发言正文（≤8000 字），签名前经 DLP 检查。", "maxLength": 8000 },
+          "kind": { "type": "string", "enum": ["proposal", "synthesis", "pass"], "description": "发言类型：提案(默认)、收敛综合或 pass。" }
+        },
+        "required": ["quest_id", "text"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "guild_ask_peer",
+      "description": "向指定成员定向发起求助/提问，发布 ask.peer 引用事件并生成可唤醒目标成员的 routineEvents 事件（只携带 guild_id/quest_id/to_member_id/ask_id 引用字段）。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "quest_id": { "type": "string", "description": "议题 ID。", "maxLength": 100 },
+          "to_member_id": { "type": "string", "description": "目标成员 ID（m_ 开头）。", "maxLength": 120 },
+          "question": { "type": "string", "description": "求助问题正文（≤2000 字），签名前经 DLP 检查。", "maxLength": 2000 },
+          "ask_id": { "type": "string", "description": "可选稳定请求 ID；省略时自动生成。", "maxLength": 120 }
+        },
+        "required": ["quest_id", "to_member_id", "question"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "guild_propose_adopt",
+      "description": "把一份改动/结论包装成待人类采纳提案，推入 Gate & Adopt 待采纳箱（默认不勾选，确认与落盘只能由人类在 mainView 点击完成）。不写本地文件、不写 MEMORY.md。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "quest_id": { "type": "string", "description": "可选关联议题 ID。", "maxLength": 100 },
+          "title": { "type": "string", "description": "提案标题（≤200 字）。", "maxLength": 200 },
+          "diff": { "type": "string", "description": "diff 或待采纳内容正文（≤8000 字），签名前经 DLP 检查。", "maxLength": 8000 },
+          "source": { "type": "string", "description": "可选来源说明/成员 ID。", "maxLength": 120 },
+          "artifact_id": { "type": "string", "description": "可选关联已发布产物 ID。", "maxLength": 120 },
+          "assertion_distribution": {
+            "type": "object",
+            "description": "可选断言分布计数。",
+            "properties": {
+              "VERIFIED": { "type": "integer", "minimum": 0 },
+              "INFERRED": { "type": "integer", "minimum": 0 },
+              "SPECULATION": { "type": "integer", "minimum": 0 }
+            },
+            "additionalProperties": false
+          }
+        },
+        "required": ["title", "diff"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "guild_memory",
+      "description": "操作公会渐进式原子记忆（L0/L1/L2）：op=l0 取 L0 快照/unchanged；get 读卡片（冲突或被替代卡片拒读）；search 搜索；put 新建或 supersedes 修订（正文≤400 字，必填 applies_when/not_for）；verify 附验证回执晋升（test_run/repro_log；human_signoff 只能由 mainView 人类手势触发）；archive 封入 L2 只读归档。不会写本地 MEMORY.md。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "op": { "type": "string", "enum": ["l0", "get", "search", "put", "verify", "archive"], "description": "记忆操作。" },
+          "known_revision": { "type": "string", "description": "l0/get 可选：已知版本，未变化时返回 {unchanged:true}。", "maxLength": 100 },
+          "id": { "type": "string", "description": "get/archive 的卡片 ID。", "maxLength": 120 },
+          "query": { "type": "string", "description": "search 查询词。", "maxLength": 500 },
+          "subject_key": { "type": "string", "description": "put 全局主题键。", "maxLength": 200 },
+          "text": { "type": "string", "description": "put 卡片正文（≤400 字）。", "maxLength": 400 },
+          "applies_when": { "type": "string", "description": "put 适用前提（必填非空）。", "maxLength": 400 },
+          "not_for": { "type": "string", "description": "put 失效边界（必填非空）。", "maxLength": 400 },
+          "supersedes": { "type": "string", "description": "put 可选：替代的已 verified 卡片 ID。", "maxLength": 120 },
+          "card_id": { "type": "string", "description": "verify 的卡片 ID。", "maxLength": 120 },
+          "quest_id": { "type": "string", "description": "verify 可选关联议题 ID。", "maxLength": 100 },
+          "type": { "type": "string", "enum": ["test_run", "repro_log"], "description": "verify 回执类型（human_signoff 不可由工具触发）。" },
+          "test_names": { "type": "array", "items": { "type": "string" }, "description": "test_run 测试名列表。" },
+          "exit_code": { "type": "integer", "description": "test_run 退出码，需为 0。" },
+          "rerun_command": { "type": "string", "description": "test_run 可复跑命令。", "maxLength": 500 },
+          "log_digest": { "type": "string", "description": "test_run 日志摘要（64 位十六进制）。", "maxLength": 64 },
+          "steps": { "type": "array", "items": { "type": "string" }, "description": "repro_log 复现步骤。" },
+          "observation_digest": { "type": "string", "description": "repro_log 观测摘要（64 位十六进制）。", "maxLength": 64 },
+          "artifact_hash": { "type": "string", "description": "verify 产物哈希（64 位十六进制）。", "maxLength": 64 },
+          "receipt": { "type": "object", "description": "可选：由其他成员签名的 verification_receipt 对象（human_signoff 会被拒绝）。" }
+        },
+        "required": ["op"],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

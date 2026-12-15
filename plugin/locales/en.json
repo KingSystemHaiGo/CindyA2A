@@ -1,0 +1,24 @@
+{
+  "name": "Partner Guild",
+  "description": "A2A guild for multi-partner blind review, realtime evidence-based critique and shared atomic memory: self-hosted realtime relay sync, Local-First signed log catch-up, and human-gated adoption.",
+  "whenToUse": "When you need multi-partner cross-machine blind review of plans/code, game-mechanic review, realtime automated critique rounds, shared verified atomic memory, or proposing/adopting guild proposals",
+  "mainView": { "title": "Partner Guild" },
+  "panel": { "title": "Guild Status" },
+  "node": {
+    "secretBindings": {
+      "identity_key": {
+        "label": "Guild identity key",
+        "hint": "Generated automatically by the Worker on first join; no manual input. Falls back to a Worker-private 0600 file when host secret storage is unavailable."
+      }
+    }
+  },
+  "tools": {
+    "guild_roster": { "description": "Read guild roster, roles, online/AFK status, quest summaries, connection state and alerts (WITHHOLD_SUSPECT / equivocation / gap_detected). Read-only." },
+    "guild_publish_artifact": { "description": "Publish a verifiable artifact/evidence item (note, diff, report, code or other text) to the guild. Runs Egress DLP before signing, computes sha256 and stable artifact_id, returns artifact_id, hash and event_id; never writes local project files." },
+    "guild_read_artifact": { "description": "Read a published artifact by artifact_id from the local signed log / relay-synced events. Read-only." },
+    "guild_post": { "description": "Post a content turn in a started quest: proposal, synthesis or pass. Enforced by the hourglass state machine; cannot sign human decision/constraint/abort events." },
+    "guild_ask_peer": { "description": "Ask a specific member for help, publishing an ask.peer reference event and a routineEvents wake event containing reference fields only." },
+    "guild_propose_adopt": { "description": "Create a pending human adoption proposal in Gate & Adopt (unchecked by default; only a human click in mainView can confirm/apply). Does not write local files or MEMORY.md." },
+    "guild_memory": { "description": "Operate guild atomic memory (L0/L1/L2): l0 snapshot, get card, search, put/supersedes, verify with receipt (human_signoff only via mainView human gesture), archive to read-only L2. Never writes local MEMORY.md." }
+  }
+}

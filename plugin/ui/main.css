@@ -1,0 +1,66 @@
+:root {
+  color-scheme: light dark;
+  --guild-surface: var(--surface, #f7f7f5);
+  --guild-panel: var(--panel-bg, #f7f7f5);
+  --guild-text: var(--text-primary, #1a1a1a);
+  --guild-muted: var(--text-secondary, #666a70);
+  --guild-border: var(--border-default, #e4e4e0);
+  --guild-accent: var(--accent-primary, #2f6fed);
+  --guild-danger: var(--danger, #b42318);
+  --guild-warn: var(--warning, #b54708);
+  --guild-ok: var(--success, #067647);
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; color: var(--guild-text); font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+body.main-view { background: transparent; }
+body.panel-view, body.settings-view { background: var(--guild-panel); }
+.guild-shell { max-width: 1120px; margin: 0 auto; padding: 16px 18px 40px; }
+.guild-header { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding-bottom: 10px; }
+.guild-header h1 { font-size: 18px; margin: 0; }
+.tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+.tab-btn { background: transparent; color: var(--guild-text); border: 1px solid var(--guild-border); border-radius: 8px; padding: 6px 12px; cursor: pointer; }
+.tab-btn.active { border-color: var(--guild-accent); color: var(--guild-accent); font-weight: 600; }
+.status-strip { display: flex; flex-wrap: wrap; gap: 8px; font-size: 12px; color: var(--guild-muted); margin: 4px 0 12px; }
+.pill { display: inline-flex; align-items: center; gap: 4px; border: 1px solid var(--guild-border); border-radius: 999px; padding: 1px 8px; }
+.pill.ok { color: var(--guild-ok); border-color: var(--guild-ok); }
+.pill.warn { color: var(--guild-warn); border-color: var(--guild-warn); }
+.pill.bad { color: var(--guild-danger); border-color: var(--guild-danger); }
+.alert-bar { border: 1px solid var(--guild-danger); color: var(--guild-danger); border-radius: 8px; padding: 8px 10px; margin-bottom: 10px; display: none; white-space: pre-wrap; }
+.alert-bar.visible { display: block; }
+.section { display: none; }
+.section.active { display: block; }
+.card { background: var(--guild-surface); border: 1px solid var(--guild-border); border-radius: 10px; padding: 12px; margin-bottom: 10px; }
+.card h3 { margin: 0 0 6px; font-size: 15px; }
+.muted { color: var(--guild-muted); font-size: 12px; }
+.row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.col { display: flex; flex-direction: column; gap: 6px; }
+label { font-size: 12px; color: var(--guild-muted); }
+input, textarea, select, button { font: inherit; color: inherit; }
+input, textarea, select { width: 100%; background: var(--guild-surface); border: 1px solid var(--guild-border); border-radius: 6px; padding: 6px 8px; }
+textarea { min-height: 72px; resize: vertical; }
+button { background: var(--guild-surface); border: 1px solid var(--guild-border); border-radius: 6px; padding: 6px 10px; cursor: pointer; }
+button.primary { background: var(--guild-accent); border-color: var(--guild-accent); color: #fff; }
+button.danger { color: var(--guild-danger); border-color: var(--guild-danger); }
+button:disabled { opacity: 0.55; cursor: not-allowed; }
+.badge { display: inline-block; font-size: 11px; border-radius: 999px; padding: 1px 7px; border: 1px solid var(--guild-border); margin-right: 4px; }
+.badge.verified { color: var(--guild-ok); border-color: var(--guild-ok); }
+.badge.draft { color: var(--guild-warn); border-color: var(--guild-warn); }
+.badge.conflict, .badge.local_verified { color: var(--guild-danger); border-color: var(--guild-danger); }
+.list { display: flex; flex-direction: column; gap: 8px; }
+pre.diff { background: var(--guild-panel); border: 1px solid var(--guild-border); border-radius: 6px; padding: 8px; overflow: auto; max-height: 220px; white-space: pre-wrap; font-size: 12px; }
+.grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 8px; }
+.steps { margin: 6px 0 0; padding-left: 18px; font-size: 12px; }
+.hidden { display: none !important; }
+.panel-card { padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; background: var(--guild-muted); margin-right: 6px; }
+.dot.ok { background: var(--guild-ok); }
+.dot.bad { background: var(--guild-danger); }
+@media (prefers-color-scheme: dark) {
+  :root {
+    --guild-surface: var(--surface, #24262a);
+    --guild-panel: var(--panel-bg, #1c1d20);
+    --guild-text: var(--text-primary, #f2f3f5);
+    --guild-muted: var(--text-secondary, #a6abb3);
+    --guild-border: var(--border-default, #3a3d44);
+  }
+}

@@ -5,11 +5,12 @@
 const { makeErr } = require('./identity');
 
 class SyncEngine {
-  constructor({ log, transport, now = () => Date.now() }) {
+  constructor({ log, transport, now = () => Date.now(), onChange = null }) {
     if (!log || !transport) throw makeErr('E_ENGINE', 'log and transport required');
     this.log = log;
     this.transport = transport;
     this.now = now;
+    this.onChange = onChange;
     this.connected = false;
     this.outbox = new Map(); // event_id -> event (local-first outbox)
     this.stats = {
@@ -41,6 +42,7 @@ class SyncEngine {
     await this.catchUp();
     await this.flushOutbox();
     await this.sendAck();
+    this.onChange?.('connect');
     return { connected: true, heads: this.log.seenHeads(), cursor: this.log.cursor() };
   }
 
@@ -57,8 +59,10 @@ class SyncEngine {
       if (this.log.gaps().length > 0) this.stats.gapsDetected = this.log.gaps().length;
       if (this.log.gaps().some((g) => g.member_id === ev.member_id)) this._scheduleCatchUp(ev.member_id);
       await this.sendAck().catch(() => {});
+      this.onChange?.('event', ev);
     } else if (res.status === 'equivocation') {
       this.stats.equivocations = this.log.equivocations.length;
+      this.onChange?.('equivocation', ev);
     } else {
       this.stats.rejected++;
     }
@@ -125,7 +129,10 @@ class SyncEngine {
       this.stats.gapsDetected = this.log.gaps().length;
     }
     this.stats.withholdSuspects = this.log.withholdSuspects.length;
-    if (pulled > 0) await this.sendAck().catch(() => {});
+    if (pulled > 0) {
+      await this.sendAck().catch(() => {});
+      this.onChange?.('catchup');
+    }
     return { pulled };
   }
 
@@ -156,6 +163,7 @@ class SyncEngine {
         break;
       }
     }
+    if (flushed > 0) this.onChange?.('outbox');
     return { flushed, remaining: this.outbox.size };
   }
 
@@ -175,13 +183,16 @@ class SyncEngine {
             for (const e of evs || []) this.log.ingest(e, { evidence: true });
           } catch { /* ignore */ }
         }
+        this.onChange?.('publish', ev);
         return { event: ev, ack };
       } catch (e) {
         this.lastPublishError = e;
         // Outbox-first: event stays queued for reconnect/replay.
+        this.onChange?.('queued', ev);
         return { event: ev, ack: null, queued: true, error: e.code || e.message };
       }
     }
+    this.onChange?.('queued', ev);
     return { event: ev, ack: null, queued: true };
   }
 

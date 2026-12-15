@@ -1,0 +1,24 @@
+{
+  "name": "伙伴公会",
+  "description": "多成员伙伴自动盲审、实时质证与共享原子记忆的 A2A 攻坚公会：自托管实时中继同步、Local-First 签名日志离线补齐、人类门禁采纳。",
+  "whenToUse": "需要多伙伴跨机盲审/方案与代码攻坚、游戏机制评审、实时自动多轮质证收敛、沉淀团队已验证原子记忆、提交或采纳公会提案时",
+  "mainView": { "title": "伙伴公会" },
+  "panel": { "title": "公会状态" },
+  "node": {
+    "secretBindings": {
+      "identity_key": {
+        "label": "公会身份密钥",
+        "hint": "首次入会由 Worker 自动生成，无需手动填写；宿主安全存储不可用时回落为 Worker 私有 0600 文件。"
+      }
+    }
+  },
+  "tools": {
+    "guild_roster": { "description": "查看伙伴公会成员名册、角色、在线/AFK 状态、当前议题战局摘要、连接状态与异常告警（WITHHOLD_SUSPECT / equivocation / gap_detected）。只读。" },
+    "guild_publish_artifact": { "description": "向公会发布一份可验证产物/证据（笔记、diff、报告、代码片段或其它文本）。发布前在签名前执行 Egress DLP，自动计算 sha256 并生成稳定 artifact_id，返回 artifact_id、hash、event_id；不写本地项目文件。" },
+    "guild_read_artifact": { "description": "按 artifact_id 读取已发布产物（来自本地签名日志/中继同步事件）。只读。" },
+    "guild_post": { "description": "在已发车的议题中发布一条内容发言：proposal 新提案、synthesis 收敛综合或 pass 无新增信息。受沙漏状态机硬约束；只发内容事件，无法签发人类拍板/约束/急停等人类事件。" },
+    "guild_ask_peer": { "description": "向指定成员定向发起求助/提问，发布 ask.peer 引用事件并生成可唤醒目标成员的 routineEvents 事件（只携带引用字段）。" },
+    "guild_propose_adopt": { "description": "把一份改动/结论包装成待人类采纳提案，推入 Gate & Adopt 待采纳箱（默认不勾选，确认与落盘只能由人类在 mainView 点击完成）。不写本地文件、不写 MEMORY.md。" },
+    "guild_memory": { "description": "操作公会渐进式原子记忆（L0/L1/L2）：l0 取快照、get 读卡片、search 搜索、put 新建或 supersedes 修订、verify 附验证回执晋升（human_signoff 只能由 mainView 人类手势触发）、archive 封入 L2 只读归档。不会写本地 MEMORY.md。" }
+  }
+}
