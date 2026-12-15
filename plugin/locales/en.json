@@ -1,7 +1,7 @@
 {
   "name": "Partner Guild",
-  "description": "A2A guild for multi-partner blind review, realtime evidence-based critique and shared atomic memory: self-hosted realtime relay sync, Local-First signed log catch-up, and human-gated adoption.",
-  "whenToUse": "When you need multi-partner cross-machine blind review of plans/code, game-mechanic review, realtime automated critique rounds, shared verified atomic memory, or proposing/adopting guild proposals",
+  "description": "An A2A guild for partner collaboration, evidence-based critique and shared team experience: self-hosted relay sync, offline catch-up and human-gated adoption.",
+  "whenToUse": "When you need cross-machine partner collaboration on plans or code, game-mechanic review, automated critique convergence, shared team experience, or proposing/adopting guild changes",
   "mainView": {
     "title": "Partner Guild"
   },
@@ -18,25 +18,25 @@
   },
   "tools": {
     "guild_roster": {
-      "description": "Read guild roster, roles, online/AFK status, quest summaries, connection state and alerts (WITHHOLD_SUSPECT / equivocation / gap_detected). Read-only."
+      "description": "Read guild roster, roles, online/away status, collaboration summaries, connection state and alerts. Read-only."
     },
     "guild_publish_artifact": {
-      "description": "Publish a verifiable artifact/evidence item (note, diff, report, code or other text) to the guild. Runs Egress DLP before signing, computes sha256 and stable artifact_id, returns artifact_id, hash and event_id; never writes local project files."
+      "description": "Publish a checkable artifact or evidence item (note, diff, report, code or other text) to the guild. Runs a sensitive-data check before signing, computes a stable artifact id and digest, and returns the artifact id and event id; never writes local project files."
     },
     "guild_read_artifact": {
-      "description": "Read a published artifact by artifact_id from the local signed log / relay-synced events. Read-only."
+      "description": "Read a published artifact by id from the local signed log or relay-synced events. Read-only."
     },
     "guild_post": {
-      "description": "Post guild quest operations: anchor_draft (chat-side 10s 4-part draft pushed to mainView; locking still requires human mainView confirmation); blind_commit/blind_reveal/blind_unlocked (commit-reveal, plaintext+nonce stay local until reveal, auto-unlock on all revealed or timeout); proposal/synthesis/pass (hourglass critique; convergence rejects new proposals with E_PHASE_CLOSED; pass consumes no budget); need_human; optional claims with 3-level hard validation. Cannot sign human_* events."
+      "description": "Start or advance a partner collaboration: a single sentence starts it and wakes teammates automatically; continue with proposal, synthesis, pass, or need_human (hard blockers only, with up to 4 one-tap options). Supports reversible default_assumption and alternatives; cannot sign human decisions/constraints/abort."
     },
     "guild_ask_peer": {
-      "description": "Ask a specific member for help, publishing an ask.peer reference event and a routineEvents wake event containing reference fields only."
+      "description": "Ask a specific member for help and wake them, sharing only the needed reference details."
     },
     "guild_propose_adopt": {
-      "description": "Create a pending human adoption proposal in Gate & Adopt (unchecked by default; only a human click in mainView can confirm/apply). Does not write local files or MEMORY.md."
+      "description": "Create a pending change for human confirmation (unchecked by default; only a human click in the main view can confirm or apply it). Does not write local files or team experience."
     },
     "guild_memory": {
-      "description": "Operate guild atomic memory (L0/L1/L2): l0 snapshot, get card, search, put/supersedes, verify with receipt (human_signoff only via mainView human gesture), archive to read-only L2. Never writes local MEMORY.md."
+      "description": "Manage team experience: compact directory and cards, search, record or revise experience, attach verification receipts (objective rerun or repro promotes automatically; subjective norms saved via human confirmation after completion), and archive read-only entries. Never writes local files."
     }
   }
 }

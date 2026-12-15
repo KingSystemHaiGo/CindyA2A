@@ -19,7 +19,7 @@
     guild_memory: 'tool/guild_memory'
   };
   var ROUTINE_TYPES = [
-    'quest.created', 'blind.unlocked', 'round.advanced', 'ask.peer',
+    'quest.created', 'round.advanced', 'ask.peer',
     'human.needed', 'human.decision', 'human.constraint'
   ];
   var gestures = new Map(); // nonce -> { payload_hash, expires_at, used }
@@ -316,39 +316,18 @@
         var snap = await workerRequest('state/snapshot', {});
         return { snapshot: snap, routine: routineStatus, companions: companionState };
       }
-      case 'quest/draft':
-        return workerRequest('ui/questDraft', {
-          text: p.text,
-          ...(p.quest_id !== undefined ? { quest_id: p.quest_id } : {}),
-          ...(p.squad_id !== undefined ? { squad_id: p.squad_id } : {})
-        });
-      case 'guild/create':
-        return workerRequest('guild/create', { name: p.name });
-      case 'guild/switch':
-        return workerRequest('guild/switch', { guild_id: p.guild_id });
-      case 'guild/list':
-        return workerRequest('guild/list', {});
-      case 'squad/create':
-        return workerRequest('squad/create', { name: p.name });
-      case 'presence/set':
-        return workerRequest('presence/set', { status: p.status });
-      case 'profile/save': {
-        var prof = {};
-        if (p.display_name !== undefined) prof.display_name = p.display_name;
-        if (p.agent_name !== undefined) prof.agent_name = p.agent_name;
-        if (p.companion_id !== undefined) prof.companion_id = p.companion_id;
-        if (p.avatar !== undefined) prof.avatar = p.avatar;
-        return workerRequest('guild/setProfile', prof);
+      case 'quest/start': {
+        var sp = { text: p.text };
+        if (p.squad_id !== undefined) sp.squad_id = p.squad_id;
+        if (p.round_budget !== undefined) sp.round_budget = p.round_budget;
+        if (p.wall_clock_ms !== undefined) sp.wall_clock_ms = p.wall_clock_ms;
+        if (p.quest_id !== undefined) sp.quest_id = p.quest_id;
+        return workerRequest('quest/start', sp);
       }
-      case 'companions/refresh':
-        return refreshCompanions();
-      case 'quest/confirmAnchor': {
-        var payload = { quest_id: p.quest_id, anchor: p.anchor };
-        if (p.round_budget !== undefined) payload.round_budget = p.round_budget;
-        if (p.wall_clock_ms !== undefined) payload.wall_clock_ms = p.wall_clock_ms;
-        if (p.blind_timeout_ms !== undefined) payload.blind_timeout_ms = p.blind_timeout_ms;
-        return humanAction('human/confirmAnchor', payload);
-      }
+      case 'quest/acceptConclusion':
+        return humanAction('human/acceptConclusion', { quest_id: p.quest_id });
+      case 'quest/rememberConclusion':
+        return humanAction('human/rememberConclusion', { quest_id: p.quest_id });
       case 'quest/decision': {
         var dPayload = { quest_id: p.quest_id, target: p.target, resolution: p.resolution };
         if (p.add_rounds !== undefined) dPayload.add_rounds = p.add_rounds;
@@ -392,7 +371,6 @@
         if (p.readOnlyWhitelist !== undefined) s.readOnlyWhitelist = p.readOnlyWhitelist;
         if (p.partners !== undefined) s.partners = p.partners;
         if (p.wallClockMs !== undefined) s.wallClockMs = p.wallClockMs;
-        if (p.blindTimeoutMs !== undefined) s.blindTimeoutMs = p.blindTimeoutMs;
         return workerRequest('settings/save', s);
       }
       case 'relay/parse': {

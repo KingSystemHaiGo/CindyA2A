@@ -8,7 +8,7 @@ const {
   Identity, tmpDir,
 } = require('./helpers');
 const {
-  spawnWorker, gestureFor, wait, waitFor, confirmAnchor, blindFlow, setupDualGuild,
+  spawnWorker, gestureFor, wait, waitFor, confirmAnchor, setupDualGuild,
 } = require('./worker-harness');
 
 const ROOT = path.resolve(__dirname, '..');
@@ -52,10 +52,12 @@ test('M3.5 multi-guild: guilds/squads/quest channels, profiles, companion sync, 
     // Create squad & quest channel in that squad.
     const sq = await w.rpc('squad/create', { name: '数值与 QA 组' });
     assert.equal(sq.squads.length, 2);
-    const draft = await w.rpc('ui/questDraft', { text: '护盾与 Boss 容错攻坚', squad_id: sq.squad.id });
-    assert.equal(draft.quest_id.length > 0, true);
+    const started = await w.rpc('quest/start', { text: '护盾与 Boss 容错攻坚', squad_id: sq.squad.id });
+    const questId = started.quest_id;
+    assert.equal(questId.length > 0, true);
+    assert.equal(started.quest.phase, 'active');
     const snapQ = await w.rpc('state/snapshot', {});
-    const q = snapQ.quests.find((x) => x.quest_id === draft.quest_id);
+    const q = snapQ.quests.find((x) => x.quest_id === questId);
     assert.equal(q.squad_id, sq.squad.id);
     assert.equal(snapQ.guild.squads.some((x) => x.id === sq.squad.id), true);
     // Persist human-readable member profile.
@@ -91,7 +93,7 @@ test('M3.5 multi-guild: guilds/squads/quest channels, profiles, companion sync, 
     await w.rpc('guild/switch', { guild_id: g1 });
     assert.equal((await w.rpc('tool/guild_memory', { op: 'search', query: 'guild1.rule' })).results.length, 1);
     const backSnap = await w.rpc('state/snapshot', {});
-    assert.equal(backSnap.quests.some((x) => x.quest_id === draft.quest_id), true);
+    assert.equal(backSnap.quests.some((x) => x.quest_id === questId), true);
     assert.equal(backSnap.guilds.length, 2);
     assert.equal(backSnap.guilds.find((g) => g.id === g1).name, '星火游戏工坊');
     assert.equal(backSnap.profiles[backSnap.identity.member_id].agent_name, '小栗');
@@ -137,24 +139,24 @@ test('M3.5 multi-guild: guilds/squads/quest channels, profiles, companion sync, 
   }
 });
 
-test('M3.5 activity stream: ordered structured cards with profiles, blind/flip cards, claim levels, need-human, human decisions and artifact preview', async () => {
+test('M3.5 activity stream v3: ordered structured cards with profiles, conclusion canvas fields, claim levels, need-human, human decisions and artifact preview', async () => {
   const g = await setupDualGuild();
   try {
-    const aId = g.aInfo.member_id, bId = g.bInfo.member_id;
+    const bId = g.bInfo.member_id;
     await g.A.rpc('guild/setProfile', { display_name: '阿澈', agent_name: '小栗', avatar: { src: null, fallback: '栗' } });
     await g.B.rpc('guild/setProfile', { display_name: '粟粟', agent_name: '小爱', avatar: { src: null, fallback: '爱' } });
     const questId = 'q_activity';
-    await confirmAnchor(g.A, { questId, text: '过载护盾机制攻坚', wallClockMs: 60000, blindTimeoutMs: 5000 });
-    await waitFor(async () => (await g.B.rpc('state/snapshot', {})).quests.some((q) => q.quest_id === questId && q.phase === 'blind_commit'), 5000, 'B lock');
-    await blindFlow(g.A, aId, g.B, bId, questId);
+    await confirmAnchor(g.A, { questId, text: '过载护盾机制攻坚', wallClockMs: 60000 });
+    await waitFor(async () => (await g.B.rpc('state/snapshot', {})).quests.some((q) => q.quest_id === questId && q.phase === 'active'), 5000, 'B absorbs start');
     const art = await g.A.rpc('tool/guild_publish_artifact', { quest_id: questId, title: '护盾数值模拟表.csv', kind: 'report', content: 'round,time\n1,38.4' });
     await waitFor(async () => (await g.A.rpc('state/snapshot', {})).artifacts.some((a) => a.artifact_id === art.artifact_id), 5000, 'artifact');
     const claimV = { id: 'cv', text: '吸收上限为 1 次', level: 'VERIFIED', evidence_refs: [{ id: art.artifact_id, digest: art.hash }], derived_from: [] };
     const claimI = { id: 'ci', text: '反伤冷却 1.2 秒足够', level: 'INFERRED', evidence_refs: [{ id: art.artifact_id, digest: art.hash }], derived_from: [] };
     const claimS = { id: 'cs', text: '可能影响 Boss 二阶段', level: 'SPECULATION', evidence_refs: [], derived_from: [] };
     await g.A.rpc('tool/guild_post', { quest_id: questId, kind: 'proposal', text: '护盾与反伤方案', claims: [claimV, claimI, claimS] });
+    await g.A.rpc('tool/guild_post', { quest_id: questId, kind: 'synthesis', text: '合并为可逆默认方案', default_assumption: '保留 0.5 秒无敌帧', alternatives: ['移除无敌帧'] });
     await g.B.rpc('tool/guild_post', { quest_id: questId, kind: 'pass', text: '暂无新增信息' });
-    const need = await g.A.rpc('tool/guild_post', { quest_id: questId, kind: 'need_human', text: '无敌帧是否保留？' });
+    const need = await g.A.rpc('tool/guild_post', { quest_id: questId, kind: 'need_human', text: '无敌帧是否保留？', options: ['保留 0.5 秒无敌帧', '移除无敌帧'] });
     const decP = { quest_id: questId, target: need.need_id, resolution: '保留 0.5 秒无敌帧' };
     await g.A.rpc('human/decision', { ...decP, gesture: gestureFor(decP) });
     const conP = { quest_id: questId, constraint: '反伤冷却固定 1.2 秒' };
@@ -162,11 +164,12 @@ test('M3.5 activity stream: ordered structured cards with profiles, blind/flip c
     await waitFor(async () => {
       const snap = await g.A.rpc('state/snapshot', {});
       const kinds = new Set(snap.activity.map((x) => x.kind));
-      return ['blind_commit', 'blind_reveal', 'blind_unlocked', 'critique', 'pass', 'need_human', 'human_decision', 'human_constraint', 'artifact'].every((k) => kinds.has(k));
+      return ['start', 'critique', 'synthesis', 'pass', 'need_human', 'human_decision', 'human_constraint', 'artifact'].every((k) => kinds.has(k));
     }, 8000, 'activity kinds');
     const snapA = await g.A.rpc('state/snapshot', {});
     const acts = snapA.activity;
     for (let i = 1; i < acts.length; i++) assert.ok(acts[i].ts >= acts[i - 1].ts, 'activity must be in time order');
+    assert.equal(acts.some((x) => /blind/.test(x.kind)), false, 'activity stream has no blind-review cards');
     const crit = acts.find((x) => x.kind === 'critique' && x.claims && x.claims.length === 3);
     assert.ok(crit);
     assert.deepEqual(crit.claims.map((c) => c.level).sort(), ['INFERRED', 'SPECULATION', 'VERIFIED']);
@@ -174,11 +177,8 @@ test('M3.5 activity stream: ordered structured cards with profiles, blind/flip c
     assert.equal(crit.member.display_name, '阿澈');
     assert.equal(crit.member.role, 'founder');
     assert.ok(crit.member.avatar && crit.member.avatar.fallback === '栗');
-    const commit = acts.find((x) => x.kind === 'blind_commit');
-    assert.ok(commit && commit.member.agent_name);
-    assert.equal(JSON.stringify(commit).includes('A private review'), false);
-    const reveal = acts.find((x) => x.kind === 'blind_reveal');
-    assert.ok(reveal && typeof reveal.content === 'string' && reveal.content.length > 0);
+    const syn = acts.find((x) => x.kind === 'synthesis');
+    assert.ok(syn && syn.text === '合并为可逆默认方案');
     const artItem = acts.find((x) => x.kind === 'artifact');
     assert.ok(artItem && artItem.content_preview.includes('round') && artItem.title === '护盾数值模拟表.csv');
     const needItem = acts.find((x) => x.kind === 'need_human');
@@ -189,6 +189,10 @@ test('M3.5 activity stream: ordered structured cards with profiles, blind/flip c
     assert.equal(conItem.constraint, '反伤冷却固定 1.2 秒');
     const passItem = acts.find((x) => x.kind === 'pass');
     assert.ok(passItem && passItem.note);
+    const qA = snapA.quests.find((x) => x.quest_id === questId);
+    assert.equal(qA.conclusion.default_assumption, '保留 0.5 秒无敌帧');
+    assert.deepEqual(qA.conclusion.alternatives, ['移除无敌帧']);
+    assert.equal(qA.conclusion.artifact.artifact_id, art.artifact_id);
     // B's local activity also uses B's own human profile.
     await waitFor(async () => (await g.B.rpc('state/snapshot', {})).activity.some((x) => x.kind === 'human_decision'), 5000, 'B human_decision activity');
     const snapB = await g.B.rpc('state/snapshot', {});
@@ -291,34 +295,70 @@ test('M3.5 companions integration in main.js: real list/avatar/watch sync to UI/
   assert.equal(deniedState.companions.reason, 'PERMISSION_DENIED');
 });
 
-test('M3.5 UI/i18n/static quality: four-column layout, no raw technical noise or milliseconds, complete bilingual keys, screenshots and clean package', () => {
+test('M3.5 UI/i18n/static quality v3.0: native flat layout, no jargon/blind/ms residue, bilingual keys, 3 screenshots and clean package', () => {
   const mainHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'main.html'), 'utf8');
-  // Four-column desktop product structure + modals.
-  for (const id of ['guild-rail-list', 'channel-sidebar', 'main-stage', 'member-sidebar', 'open-guild-modal-btn', 'open-settings-btn',
-    'squad-list', 'open-quest-btn', 'tab-memory', 'tab-gate', 'profile-strip', 'member-sidebar',
-    'activity-feed', 'btn-constraint-modal', 'btn-abort-modal', 'modal-quest', 'modal-guild', 'modal-settings', 'modal-constraint',
-    'companion-picker', 'tech-details', 'members-online', 'members-thinking', 'members-afk', 'companions-notice']) {
+  for (const id of ['guild-app', 'guild-rail-list', 'channel-sidebar', 'main-stage', 'member-sidebar',
+    'active-guild-name', 'squad-list', 'open-quest-btn', 'tab-memory', 'tab-gate',
+    'members-toggle', 'members-avatar-cluster', 'welcome-empty', 'empty-quest', 'quest-workspace',
+    'conclusion-canvas', 'conclusion-summary', 'conclusion-status', 'conclusion-artifact',
+    'conclusion-default-row', 'conclusion-alternatives-row', 'decision-bar', 'decision-question', 'decision-options',
+    'btn-accept-local', 'btn-save-experience', 'activity-feed', 'btn-constraint-modal', 'btn-abort-modal',
+    'modal-quest', 'modal-guild', 'modal-squad', 'modal-settings', 'modal-constraint',
+    'quest-start-input', 'quest-start-btn', 'new-guild-name-input', 'create-local-guild-btn',
+    'settings-display-name', 'settings-companion-picker', 'settings-agent-name', 'settings-tech-details',
+    'members-online', 'members-thinking', 'members-away', 'companions-notice']) {
     assert.ok(mainHtml.includes(`id="${id}"`), `main.html missing #${id}`);
   }
-  assert.ok(mainHtml.includes('伙伴自动协作频道 · 人类仅观战不发消息'));
-  assert.equal(/毫秒|\b20000\b|\b1800000\b/.test(mainHtml), false, 'visible UI must not expose raw millisecond values');
-  assert.equal(/member_id|pubkey|SPKI/.test(mainHtml.replace(/id="[^"]*"/g, '')), false, 'raw technical identifiers must stay out of main screen copy');
+  assert.ok(mainHtml.includes('class="spectator-bar"'), 'spectator bar must exist');
+  assert.equal(/<textarea|contenteditable|<input/i.test(mainHtml.slice(mainHtml.indexOf('class="spectator-bar"'), mainHtml.indexOf('id="view-memory"'))), false, 'spectator bar has no chat input');
+  assert.equal(/毫秒|\b(20000|1800000)\b/.test(mainHtml), false, 'visible UI must not expose raw millisecond values');
+  const visibleMain = mainHtml.replace(/<[^>]*>/g, ' ');
+  assert.equal(/member_id|pubkey|SPKI|actionable inbox|round_budget|\bVERIFIED\b|\bINFERRED\b|\bSPECULATION\b|\bL0\b|\bL1\b|\bL2\b/.test(visibleMain), false, 'raw technical identifiers must stay out of main screen copy');
   assert.equal(/<script(?![^>]*\bsrc=)[^>]*>/i.test(mainHtml), false);
-  const visibleHtml = mainHtml.slice(0, mainHtml.indexOf('id="legacy-compat"'));
-  assert.equal(/setting-partners/.test(visibleHtml), false, 'no visible comma-separated partner input');
+  assert.equal(/<textarea/i.test(mainHtml.slice(mainHtml.indexOf('id="main-stage"'), mainHtml.indexOf('id="modal-quest"'))), false, 'main stage has no form box');
   const css = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'main.css'), 'utf8');
-  assert.ok(css.includes('grid-template-columns: 68px 248px minmax(0, 1fr) 224px'));
+  assert.ok(css.includes('grid-template-columns: 56px 224px minmax(0, 1fr)'), 'left rail 56 + sidebar 224 + fluid stage');
+  assert.ok(css.includes('.members-open') && css.includes('220px'), 'right partner drawer default collapsed');
+  for (const token of ['--surface:', '--border-default:', '--surface-elevated:', '--accent-cta-bg:', 'tabular-nums']) {
+    assert.ok(css.includes(token), `main.css missing native token/rule ${token}`);
+  }
   assert.ok(css.includes('[data-theme="dark"]') && css.includes('prefers-color-scheme: dark') && css.includes('var(--'));
-  assert.ok(css.includes('@media (max-width: 1180px)'));
   const mainUi = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'main-ui.js'), 'utf8');
   assert.ok(mainUi.includes("params.get('demo') === '1'") && mainUi.includes("params.get('theme')"));
-  for (const kind of ['blind_commit', 'blind_reveal', 'critique', 'need_human', 'artifact', 'human_decision', 'human_constraint', 'pass']) {
-    assert.ok(mainUi.includes(`kind: '${kind}'`), `demo activity missing ${kind}`);
+  assert.ok(mainUi.includes("quest/start") && mainUi.includes('acceptConclusion') && mainUi.includes('rememberConclusion'));
+  assert.equal(/blind_commit|blind_reveal|blind\.unlocked|confirmAnchor|questDraft/.test(mainUi), false, 'no legacy blind/anchor UI flow');
+  // All plugin runtime source must be free of blind-review flow residue.
+  const runtimeSourceFiles = [];
+  const walkPlugin = (dir) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) walkPlugin(p);
+      else if (!/\.cindy$/.test(e.name)) runtimeSourceFiles.push(p);
+    }
+  };
+  walkPlugin(PLUGIN_DIR);
+  for (const f of runtimeSourceFiles) {
+    const content = fs.readFileSync(f, 'utf8');
+    assert.equal(/blind_commit|blind_reveal|blind\.unlocked|confirmAnchor|ui\/questDraft|human\/confirmAnchor/.test(content), false, `${path.relative(ROOT, f)} still contains legacy blind-review flow`);
   }
-  assert.ok(mainUi.includes('小栗') && mainUi.includes('阿澈') && mainUi.includes('星火游戏工坊'));
-  // No comma-separated technical setting inputs visible in main copy (legacy hidden field only).
-  assert.ok(mainHtml.indexOf('id="setting-partners"') > mainHtml.indexOf('id="legacy-compat"'));
-  // Bilingual dictionary key parity and non-empty strings.
+  // Demo data: multi-guild, squads, conclusion canvas, activity stream.
+  const demoCtx = { window: {} };
+  vm.runInNewContext(fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'demo-data.js'), 'utf8'), demoCtx);
+  const demo = demoCtx.window.GuildDemoMessage();
+  assert.ok(demo && demo.snapshot);
+  assert.ok(demo.snapshot.guilds.length >= 3, 'demo has multiple guilds');
+  assert.ok(demo.snapshot.guild.squads.length >= 2, 'demo has squads');
+  assert.ok(demo.snapshot.quests.length >= 2 && demo.snapshot.quests.some((q) => q.phase === 'awaiting_human' && q.needs_human.length));
+  const demoKinds = new Set(demo.snapshot.activity.map((x) => x.kind));
+  for (const k of ['start', 'critique', 'synthesis', 'artifact', 'pass', 'need_human', 'human_decision', 'human_constraint']) {
+    assert.ok(demoKinds.has(k), `demo activity missing ${k}`);
+  }
+  assert.equal(demo.snapshot.activity.some((x) => /blind/.test(x.kind)), false);
+  const demoRaw = JSON.stringify(demo);
+  assert.ok(demoRaw.includes('星火游戏工坊') && demoRaw.includes('小栗') && demoRaw.includes('阿澈'));
+  const qAwait = demo.snapshot.quests.find((q) => q.phase === 'awaiting_human');
+  assert.ok(qAwait.conclusion && qAwait.conclusion.default_assumption && qAwait.conclusion.alternatives.length);
+  // Bilingual dictionary key parity and non-empty strings, no jargon/master-servant terms.
   const ctx = { window: {} };
   vm.runInNewContext(fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'i18n.js'), 'utf8'), ctx);
   const text = ctx.window.GuildText;
@@ -326,25 +366,31 @@ test('M3.5 UI/i18n/static quality: four-column layout, no raw technical noise or
   const zk = Object.keys(text.zh).sort();
   const ek = Object.keys(text.en).sort();
   assert.deepEqual(zk, ek);
-  assert.ok(zk.length >= 80);
+  assert.ok(zk.length >= 150, `expected rich v3.0 copy keys, got ${zk.length}`);
+  const forbiddenCopy = /blind|commit|reveal|VERIFIED|INFERRED|SPECULATION|SPKI|actionable inbox|round_budget|毫秒|m_[a-z0-9]{4,}|\u4e3b\u4eba|\u4e3b\u4ec6/;
   for (const k of zk) {
     assert.equal(typeof text.zh[k], 'string'); assert.ok(text.zh[k].length > 0);
     assert.equal(typeof text.en[k], 'string'); assert.ok(text.en[k].length > 0);
-    assert.equal(text.zh[k].includes('\u4e3b\u4eba'), false);
-    assert.equal(text.zh[k].includes('\u4e3b\u4ec6'), false);
+    assert.equal(forbiddenCopy.test(text.zh[k]), false, `zh key ${k} has jargon: ${text.zh[k]}`);
+    assert.equal(forbiddenCopy.test(text.en[k]), false, `en key ${k} has jargon: ${text.en[k]}`);
   }
-  // Panel & settings static IDs preserved and friendly units.
+  assert.equal(/\bPlease\b/.test(JSON.stringify(text.en)), false, 'English copy avoids Please per design rules');
+  // Panel & settings follow the native flat SettingsRow style and hide tech values in Tech details.
   const panelHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'panel.html'), 'utf8');
-  for (const id of ['panel-guild-name', 'panel-connection', 'panel-quests', 'panel-inbox', 'panel-routine', 'panel-partners']) {
+  for (const id of ['panel-guild-name', 'panel-connection', 'panel-quests', 'panel-changes', 'panel-inbox', 'panel-routine', 'panel-partners']) {
     assert.ok(panelHtml.includes(`id="${id}"`), `panel missing #${id}`);
   }
+  assert.equal(/毫秒|\b(20000|1800000)\b/.test(panelHtml), false);
   const settingsHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'settings.html'), 'utf8');
-  assert.equal(/毫秒|\b20000\b|\b1800000\b/.test(settingsHtml), false);
+  assert.equal(/毫秒|\b(20000|1800000)\b/.test(settingsHtml), false);
   assert.ok(settingsHtml.includes('settings-tech-details'));
   assert.ok(settingsHtml.indexOf('id="settings-identity"') > settingsHtml.indexOf('id="settings-tech-details"'));
-  // Screenshots exist, are real 1440x900 PNGs, differ between light and dark, and stay outside plugin/.
+  for (const id of ['group-profile-title', 'group-privacy-title', 'group-connection-title', 'settings-display-name', 'settings-companion-picker', 'settings-hourly', 'settings-banned', 'settings-invite-link']) {
+    assert.ok(settingsHtml.includes(`id="${id}"`), `settings missing #${id}`);
+  }
+  // 3 real 1440x900 PNG screenshots exist, differ, and stay outside plugin/.
   const shotsDir = path.join(ROOT, 'docs', 'screenshots');
-  for (const name of ['main-light.png', 'main-dark.png']) {
+  for (const name of ['main-light.png', 'main-dark.png', 'settings-light.png']) {
     const p = path.join(shotsDir, name);
     assert.ok(fs.existsSync(p), `missing screenshot ${name}`);
     const buf = fs.readFileSync(p);
@@ -358,12 +404,12 @@ test('M3.5 UI/i18n/static quality: four-column layout, no raw technical noise or
     fs.readFileSync(path.join(shotsDir, 'main-dark.png')),
   );
   assert.equal(fs.existsSync(path.join(PLUGIN_DIR, 'screenshots')), false);
-  // Clean package audit when artifact exists: no tests/fixtures/screenshots/pem.
+  // Clean package audit when artifact exists: no tests/fixtures/screenshots/pem/png.
   for (const f of fs.readdirSync(PLUGIN_DIR)) {
     if (!/^cindy-a2a-.*\.cindy$/.test(f)) continue;
     const names = zipEntries(fs.readFileSync(path.join(PLUGIN_DIR, f)));
     assert.equal(names.some((n) => /(^|\/)(tests?|fixtures|screenshots)(\/|$)/.test(n)), false, `${f} contains non-runtime test assets`);
     assert.equal(names.some((n) => /\.(pem|png)$/.test(n)), false, `${f} contains fixture/image`);
-    assert.ok(names.includes('ghost.json') && names.includes('ui/i18n.js') && names.includes('main.html'));
+    assert.ok(names.includes('ghost.json') && names.includes('ui/i18n.js') && names.includes('main.html') && names.includes('ui/demo-data.js'));
   }
 });

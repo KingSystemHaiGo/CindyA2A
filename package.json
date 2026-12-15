@@ -1,6 +1,6 @@
 {
   "name": "cindy-a2a",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
   "description": "CindyA2A 伙伴公会: P1 realtime sync relay + core protocol/security engine (M2A)",
   "license": "MIT",

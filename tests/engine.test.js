@@ -11,36 +11,24 @@ const {
   GENESIS_HASH, createRelay, tmpDir,
 } = require('./helpers');
 
-function unlockState(budget = 12) {
+function activeState(budget = 12) {
   let s = initialState({ roundBudget: budget });
-  s = reduce(s, { type: 'anchor.draft', payload: { anchor: { goal: 'g', in_scope: 'i', out_of_scope: 'o', done_criteria: 'd' } } }).state;
-  s = reduce(s, { type: 'anchor.locked', payload: { anchor: { goal: 'g', in_scope: 'i', out_of_scope: 'o', done_criteria: 'd' }, round_budget: budget } }).state;
-  s = reduce(s, { type: 'quest.created', payload: {} }).state;
-  const nonce = 'nonce-12345678', content = 'my blind review';
-  const commitment = commitHashFor(nonce, content);
-  s = reduce(s, { type: 'blind.commit', member_id: 'm1', payload: { commitment } }).state;
-  // Wrong reveal rejected
-  assert.equal(reduce(s, { type: 'blind.reveal', member_id: 'm1', payload: { nonce: 'wrongnonce', content: 'my blind review' } }).code, 'E_REVEAL_MISMATCH');
-  s = reduce(s, { type: 'blind.reveal', member_id: 'm1', payload: { nonce, content } }).state;
-  const r = reduce(s, { type: 'blind.unlocked', payload: {} });
+  const r = reduce(s, { type: 'quest.created', payload: { quest_id: 'q1', topic: 'test collaboration' } });
   assert.equal(r.ok, true);
   return r.state;
 }
 
-test('state machine: commit-reveal, hourglass 12/6 rounds, convergence closes new proposals, pass free, budget exhaustion -> draft_report', () => {
+test('state machine v3: active flow, hourglass 12/6 rounds, convergence closes new proposals, pass free, budget exhaustion -> resolved', () => {
   assert.deepEqual(stageSegments(12), { divergence: [1, 3], falsification: [4, 9], convergence: [10, 12], effectiveBudget: 12 });
   assert.deepEqual(stageSegments(6), { divergence: [1, 1], falsification: [2, 4], convergence: [5, 6], effectiveBudget: 6 });
   assert.equal(phaseForRound(10, 12), 'convergence');
-  // 12-round flow
-  let s = unlockState(12);
-  assert.equal(s.phase, 'critique');
+  let s = activeState(12);
+  assert.equal(s.phase, 'active');
   assert.equal(s.stage, 'divergence');
-  // pass never consumes budget
   const beforePass = s.rounds_used;
   const passRes = reduce(s, { type: 'pass', payload: {} });
   assert.equal(passRes.ok, true);
   assert.equal(passRes.state.rounds_used, beforePass);
-  // rounds 1..9 accept proposals
   for (let i = 0; i < 9; i++) {
     const r = reduce(s, { type: 'critique.proposal', payload: { text: `proposal ${i}` } });
     assert.equal(r.ok, true, `proposal ${i} failed: ${r.code}`);
@@ -51,42 +39,40 @@ test('state machine: commit-reveal, hourglass 12/6 rounds, convergence closes ne
   const closed = reduce(s, { type: 'critique.proposal', payload: { text: 'late proposal' } });
   assert.equal(closed.ok, false);
   assert.equal(closed.code, 'E_PHASE_CLOSED');
-  // convergence allows synthesis; 3rd synthesis exhausts budget -> draft_report
   let r = reduce(s, { type: 'synthesis', payload: { summary: 's1' } }); assert.equal(r.ok, true); s = r.state;
   assert.equal(s.stage, 'convergence');
   r = reduce(s, { type: 'synthesis', payload: { summary: 's2' } }); assert.equal(r.ok, true); s = r.state;
   r = reduce(s, { type: 'synthesis', payload: { summary: 's3' } }); assert.equal(r.ok, true); s = r.state;
-  assert.equal(s.phase, 'draft_report');
+  assert.equal(s.phase, 'resolved');
   assert.equal(s.rounds_used, 12);
-  assert.equal(s.draft_report.unresolved, true);
-  // 6-round flow closes proposals at round 5
-  let s6 = unlockState(6);
+  assert.equal(s.draft_report.unresolved, false);
+  assert.equal(s.draft_report.reason, 'budget');
+  let s6 = activeState(6);
   for (let i = 0; i < 4; i++) {
     const rr = reduce(s6, { type: 'critique.proposal', payload: { text: `p${i}` } });
     assert.equal(rr.ok, true);
     s6 = rr.state;
   }
-  const closed6 = reduce(s6, { type: 'critique.proposal', payload: { text: 'late' } });
-  assert.equal(closed6.code, 'E_PHASE_CLOSED');
-  // Stale quest head rejected
-  const stale = reduce(s6, { type: 'pass', payload: { quest_head_hash: 'f'.repeat(64) } });
-  assert.equal(stale.code, 'E_STALE_HEAD');
+  assert.equal(reduce(s6, { type: 'critique.proposal', payload: { text: 'late' } }).code, 'E_PHASE_CLOSED');
+  assert.equal(reduce(s6, { type: 'pass', payload: { quest_head_hash: 'f'.repeat(64) } }).code, 'E_STALE_HEAD');
 });
 
-test('state machine: need.human freezes, human.decision with gesture adds rounds once, abort works', () => {
-  let s = unlockState(12);
-  const need = reduce(s, { type: 'need.human', payload: { question: 'which shield rule?', need_id: 'n1' } });
+test('state machine v3: need.human hard block with one-tap options, human.decision with gesture adds rounds once, abort works', () => {
+  let s = activeState(12);
+  const need = reduce(s, { type: 'need.human', payload: { question: 'which shield rule?', need_id: 'n1', options: ['rule A', 'rule B'] } });
   assert.equal(need.ok, true);
   s = need.state;
   assert.equal(s.phase, 'awaiting_human');
   assert.equal(s.frozen, true);
+  assert.deepEqual(s.needs_human[0].options, ['rule A', 'rule B']);
   assert.equal(reduce(s, { type: 'critique.proposal', payload: {} }).code, 'E_STATE_TRANSITION');
-  const dec = reduce(s, { type: 'human.decision', payload: { target: 'n1', resolution: 'use rule A', add_rounds: 4 } });
+  const dec = reduce(s, { type: 'human.decision', payload: { target: 'n1', resolution: 'rule A', add_rounds: 4 } });
   assert.equal(dec.ok, true);
   s = dec.state;
   assert.equal(s.round_budget, 16);
   assert.equal(s.added_rounds, 1);
-  assert.equal(s.phase, 'critique');
+  assert.equal(s.phase, 'active');
+  assert.equal(s.needs_human[0].resolved, 'rule A');
   const secondAdd = reduce(s, { type: 'human.decision', payload: { resolution: 'again', add_rounds: 2 } });
   assert.equal(secondAdd.code, 'E_ROUND_BUDGET_LOCKED');
   const constraint = reduce(s, { type: 'human.constraint', payload: { constraint: 'shield cannot stack' } });

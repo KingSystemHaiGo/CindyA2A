@@ -25,12 +25,12 @@ const DOMAINS = {
   hello: 'cindy-a2a/hello/v2\u0000',
 };
 const EVENT_TYPES = new Set([
-  'member.admitted', 'member.revoked', 'member.tombstoned', 'quest.created', 'anchor.draft',
-  'anchor.locked', 'blind.commit', 'blind.reveal', 'blind.unlocked', 'critique.proposal',
-  'synthesis', 'need.human', 'pass', 'human.decision', 'human.constraint', 'quest.abort',
-  'human.signoff', 'presence.heartbeat', 'presence.status', 'ask.peer', 'round.advanced',
-  'draft.report', 'memory.put', 'memory.verify', 'verification.receipt',
-  'artifact.published', 'guild.post', 'adopt.proposed',
+  'member.admitted', 'member.revoked', 'member.tombstoned', 'quest.created',
+  'critique.proposal', 'synthesis', 'need.human', 'pass', 'human.decision',
+  'human.constraint', 'quest.abort', 'human.signoff', 'presence.heartbeat',
+  'presence.status', 'ask.peer', 'round.advanced', 'draft.report', 'memory.put',
+  'memory.verify', 'verification.receipt', 'artifact.published', 'guild.post',
+  'adopt.proposed',
 ]);
 const HUMAN_EVENT_TYPES = new Set(['human.decision', 'human.constraint', 'quest.abort', 'human.signoff']);
 

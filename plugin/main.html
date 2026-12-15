@@ -7,8 +7,7 @@
   <link rel="stylesheet" href="/ui/main.css">
 </head>
 <body class="main-view">
-  <div class="guild-app" id="guild-app">
-    <!-- ① guild rail -->
+  <div class="app-shell" id="guild-app">
     <aside class="guild-rail" aria-label="Guilds">
       <div class="guild-rail-list" id="guild-rail-list"></div>
       <div class="guild-rail-actions">
@@ -17,38 +16,35 @@
       </div>
     </aside>
 
-    <!-- ② squads & channels -->
     <aside class="channel-sidebar" id="channel-sidebar">
-      <header class="guild-header">
+      <header class="sidebar-header">
         <div class="guild-title-row">
           <span class="guild-mark" id="active-guild-mark">公</span>
           <div class="guild-title-text">
             <strong id="active-guild-name">伙伴公会</strong>
-            <span class="conn-label"><i class="conn-dot" id="connection-dot"></i><span id="connection-label">本地模式</span></span>
+            <span class="conn-label"><i class="conn-dot" id="connection-dot"></i><span id="connection-label">本机模式</span></span>
           </div>
         </div>
-        <button class="icon-btn" id="open-invite-btn" title="邀请与联机" aria-label="邀请与联机">＋</button>
+        <button class="icon-btn" id="open-invite-btn" title="联机与邀请" aria-label="联机与邀请">＋</button>
       </header>
       <div class="channel-scroll">
-        <div class="squad-section">
-          <div class="section-label">
-            <span>攻坚分组</span>
-            <button class="mini-btn" id="open-squad-modal-btn" title="新建分组" aria-label="新建分组">+</button>
-          </div>
-          <div id="squad-list" class="squad-list"></div>
-          <button class="new-quest-btn" id="open-quest-btn">＋ 发起新攻坚</button>
+        <div class="section-label">
+          <span id="squads-label">分组</span>
+          <button class="mini-btn" id="open-squad-modal-btn" title="新建分组" aria-label="新建分组">+</button>
         </div>
+        <div id="squad-list" class="squad-list"></div>
+        <button class="new-quest-btn" id="open-quest-btn">+ 新协作</button>
         <div class="func-section">
-          <div class="section-label">公会空间</div>
+          <div class="section-label"><span id="space-label">公会空间</span></div>
           <button class="channel-item" id="tab-memory" data-view="memory">
-            <span class="channel-icon">◆</span><span class="channel-name">原子记忆库</span><span class="count-badge" id="memory-count">0</span>
+            <span class="channel-icon">◇</span><span class="channel-name" id="tab-memory-label">团队经验</span><span class="count-text" id="memory-count">0</span>
           </button>
           <button class="channel-item" id="tab-gate" data-view="gate">
-            <span class="channel-icon">✦</span><span class="channel-name">待采纳提案箱</span><span class="count-badge" id="proposal-count">0</span>
+            <span class="channel-icon">◈</span><span class="channel-name" id="tab-gate-label">待确认修改</span><span class="count-text" id="proposal-count">0</span>
           </button>
         </div>
       </div>
-      <footer class="profile-strip" id="profile-strip">
+      <footer class="profile-strip">
         <span class="avatar avatar-sm" id="profile-avatar">我</span>
         <div class="profile-text">
           <strong id="profile-display-name">我</strong>
@@ -58,176 +54,186 @@
       </footer>
     </aside>
 
-    <!-- ③ main stage -->
     <main class="main-stage" id="main-stage">
       <div class="alert-bar" id="alerts-bar" role="alert"></div>
-      <header class="channel-topbar" id="channel-header">
-        <div class="channel-heading">
-          <span class="channel-hash">#</span>
-          <div>
-            <h1 id="channel-title">伙伴公会</h1>
-            <p id="channel-goal">选择或发起一个攻坚频道，伙伴们会自动协作。</p>
-          </div>
+      <header class="topbar">
+        <div class="topbar-title">
+          <h1 id="channel-title">伙伴公会</h1>
+          <p id="channel-subtitle">让伙伴们自动协作，产出当前最佳方案</p>
         </div>
-        <div class="hourglass-wrap" id="hourglass-wrap">
-          <div class="hourglass-labels"><span id="hourglass-stage">等待发车</span><span id="hourglass-round"></span></div>
-          <div class="hourglass-bar" id="hourglass-bar">
-            <span class="hourglass-seg seg-divergence" id="seg-divergence"></span>
-            <span class="hourglass-seg seg-falsification" id="seg-falsification"></span>
-            <span class="hourglass-seg seg-convergence" id="seg-convergence"></span>
-          </div>
-        </div>
-        <div class="channel-badges" id="channel-badges"></div>
+        <button class="members-toggle" id="members-toggle" title="查看成员与伙伴" aria-label="查看成员与伙伴">
+          <span class="avatar-cluster" id="members-avatar-cluster"></span>
+          <span id="members-toggle-label">成员</span>
+        </button>
       </header>
 
-      <section class="stage-view active" id="view-quests">
-        <div class="activity-scroll" id="activity-scroll">
-          <div class="activity-feed" id="activity-feed"></div>
-          <div class="inbox-panel hidden" id="inbox-panel">
-            <div class="section-label">待处理提醒</div>
-            <div id="inbox-list" class="inbox-list"></div>
+      <section class="stage-view active" id="view-main">
+        <div class="main-scroll" id="main-scroll">
+          <div class="main-inner">
+            <div class="empty-state hidden" id="welcome-empty">
+              <h2 id="welcome-title">欢迎来到伙伴公会</h2>
+              <p id="welcome-desc">创建一个公会，或加入伙伴的公会，然后输入一句话就能让伙伴们开始协作。</p>
+              <div class="empty-actions">
+                <button id="welcome-create-btn">创建公会</button>
+                <button class="secondary" id="welcome-join-btn">加入公会</button>
+              </div>
+            </div>
+
+            <div class="empty-state hidden" id="empty-quest">
+              <h2 id="empty-quest-title">还没有协作</h2>
+              <p id="empty-quest-desc">点击「新协作」，用一句话说明要完成的事，伙伴们会自动开始协作并产出当前最佳方案。</p>
+              <div class="empty-actions">
+                <button id="empty-start-btn">+ 新协作</button>
+              </div>
+            </div>
+
+            <div id="quest-workspace" class="hidden">
+              <section class="conclusion-canvas" id="conclusion-canvas" aria-label="当前结论">
+                <div class="canvas-head">
+                  <h2 id="canvas-label">当前结论</h2>
+                  <span class="canvas-status" id="conclusion-status">协作中</span>
+                </div>
+                <p class="canvas-summary" id="conclusion-summary"></p>
+                <div class="canvas-artifact hidden" id="conclusion-artifact"></div>
+                <div class="canvas-meta-row hidden" id="conclusion-default-row">
+                  <span class="label" id="default-label">默认采用</span>
+                  <span class="value" id="conclusion-default"></span>
+                </div>
+                <div class="canvas-meta-row hidden" id="conclusion-alternatives-row">
+                  <span class="label" id="alternatives-label">备选说明</span>
+                  <ul class="alternatives" id="conclusion-alternatives"></ul>
+                </div>
+                <div class="decision-bar hidden" id="decision-bar">
+                  <div class="decision-question" id="decision-question"></div>
+                  <div class="decision-options" id="decision-options"></div>
+                </div>
+                <div class="canvas-actions hidden" id="conclusion-actions">
+                  <button class="primary" id="btn-accept-local">采纳到本地</button>
+                  <button id="btn-save-experience">存入团队经验</button>
+                  <span class="canvas-action-status" id="conclusion-action-status"></span>
+                </div>
+              </section>
+
+              <section class="track-section" aria-label="伙伴协作记录">
+                <h2 class="track-heading" id="track-heading">伙伴协作记录</h2>
+                <div class="activity-feed" id="activity-feed"></div>
+              </section>
+            </div>
           </div>
         </div>
+
         <footer class="spectator-bar">
-          <div class="spectator-note">
-            <span class="spectator-dot"></span>
-            <span>伙伴自动协作频道 · 人类仅观战不发消息</span>
-          </div>
+          <span id="spectator-note">伙伴自动协作 · 人类仅观战</span>
           <div class="spectator-actions">
-            <button id="btn-constraint-modal">补充约束</button>
-            <button class="danger" id="btn-abort-modal">急停</button>
+            <button id="btn-constraint-modal">补充要求</button>
+            <button id="btn-abort-modal">暂停</button>
           </div>
         </footer>
       </section>
 
       <section class="stage-view" id="view-memory">
-        <div class="memory-scroll">
-          <div class="memory-card card-surface">
-            <div class="card-head"><h2>L0 精炼目录</h2><span class="muted" id="l0-meta">上限 2KB · 确定性快照</span></div>
+        <div class="main-scroll">
+          <div class="main-inner">
+            <div class="view-head">
+              <h2 id="memory-title">团队经验</h2>
+              <p id="memory-desc">经过验证的结论会自动沉淀在这里；完成协作后也可以手动存入经验。</p>
+            </div>
+            <div class="memory-section-title"><h3 id="l0-title">经验目录</h3><span id="l0-meta">精简索引 · 自动保持最新</span></div>
             <div id="l0-index" class="l0-list"></div>
+            <div id="memory-cards" class="memory-grid"></div>
           </div>
-          <div id="memory-cards" class="memory-grid"></div>
         </div>
       </section>
 
       <section class="stage-view" id="view-gate">
-        <div class="gate-scroll">
-          <div id="proposals-list" class="proposal-list"></div>
-          <div class="card-surface artifacts-card">
-            <div class="card-head"><h2>已发布产物</h2><span class="muted">折叠预览 · 来源可追溯</span></div>
-            <div id="artifacts-list" class="artifacts-list"></div>
+        <div class="main-scroll">
+          <div class="main-inner">
+            <div class="view-head">
+              <h2 id="gate-title">待确认修改</h2>
+              <p id="gate-desc">伙伴产出的改动会先放在这里，由你确认后才采纳。</p>
+            </div>
+            <div id="proposals-list"></div>
+            <div class="artifacts-section">
+              <div class="memory-section-title"><h3 id="artifacts-title">已发布产物</h3><span id="artifacts-desc">清单仅展示摘要，完整内容按需展开。</span></div>
+              <div id="artifacts-list"></div>
+            </div>
           </div>
         </div>
       </section>
     </main>
 
-    <!-- ④ members & partners -->
-    <aside class="member-sidebar" id="member-sidebar">
-      <div class="member-header"><span>成员与伙伴</span><span class="muted" id="member-count-label">0 位</span></div>
+    <aside class="member-sidebar" id="member-sidebar" aria-label="Members and partners">
+      <div class="member-header"><span id="members-title">成员与伙伴</span><span class="count-text" id="member-count-label">0 位</span></div>
       <div class="member-scroll">
         <div id="companions-notice" class="companions-notice hidden">
-          <p id="companions-notice-text">当前宿主暂未开放伙伴读取，可授权后重试，或先输入昵称与伙伴名继续使用。</p>
-          <button class="mini-btn" id="companions-retry-btn">重新读取伙伴</button>
+          <p id="companions-notice-text"></p>
+          <button id="companions-retry-btn" class="secondary-btn">重新读取伙伴</button>
           <label class="field-label" for="fallback-nickname-input">你的昵称</label>
           <input id="fallback-nickname-input" maxlength="40" placeholder="例如：阿澈">
-          <label class="field-label" for="fallback-agent-input">出战伙伴名</label>
+          <label class="field-label" for="fallback-agent-input">伙伴名</label>
           <input id="fallback-agent-input" maxlength="60" placeholder="例如：小栗">
-          <button class="primary-btn" id="fallback-save-btn">保存名片</button>
+          <button id="fallback-save-btn">保存名片</button>
         </div>
         <div class="member-group">
-          <div class="group-title"><span class="status-dot online"></span>在线出战</div>
+          <div class="group-title"><span class="status-dot online"></span><span id="members-online-label">在线出战</span></div>
           <div id="members-online" class="member-list-new"></div>
         </div>
         <div class="member-group">
-          <div class="group-title"><span class="status-dot thinking"></span>思考中</div>
+          <div class="group-title"><span class="status-dot thinking"></span><span id="members-thinking-label">思考中</span></div>
           <div id="members-thinking" class="member-list-new"></div>
         </div>
         <div class="member-group">
-          <div class="group-title"><span class="status-dot afk"></span>暂离 AFK</div>
-          <div id="members-afk" class="member-list-new"></div>
+          <div class="group-title"><span class="status-dot afk"></span><span id="members-away-label">暂时离开</span></div>
+          <div id="members-away" class="member-list-new"></div>
         </div>
       </div>
     </aside>
   </div>
 
-  <!-- Quest draft / anchor lock modal -->
+  <!-- New collaboration: one sentence starts immediately -->
   <div class="modal-backdrop hidden" id="modal-quest">
     <div class="modal-card">
-      <div class="modal-head"><h2>发起新攻坚</h2><button class="modal-close" data-close="modal-quest">✕</button></div>
+      <div class="modal-head"><h2 id="quest-modal-title">新协作</h2><button class="modal-close" data-close="modal-quest">✕</button></div>
       <div class="modal-body">
-        <label class="field-label" for="quest-draft-input">用一句大白话描述要攻坚的目标</label>
-        <textarea id="quest-draft-input" placeholder="例如：给肉鸽卡牌加一个过载护盾机制并修掉 Boss 贪刀无惩罚"></textarea>
+        <p class="field-hint" id="quest-modal-hint">用一句话说明要一起完成的事，伙伴们会立即开始协作。</p>
+        <textarea id="quest-start-input" placeholder="例如：给肉鸽卡牌加入过载护盾，并修掉 Boss 贪刀没有惩罚的问题"></textarea>
         <div class="modal-row">
           <div class="field">
-            <label class="field-label" for="quest-squad-select">归属分组</label>
+            <label class="field-label" for="quest-squad-select" id="quest-squad-label">归属分组</label>
             <select id="quest-squad-select"></select>
           </div>
           <div class="field">
-            <label class="field-label" for="round-budget">轮次预算 R（推荐 6）</label>
+            <label class="field-label" for="round-budget" id="quest-round-label">最多讨论轮数</label>
             <input id="round-budget" type="number" min="3" max="24" value="6">
           </div>
-          <div class="field">
-            <label class="field-label" for="anchor-wall-clock-min">截止时长（分钟）</label>
-            <input id="anchor-wall-clock-min" type="number" min="1" max="1440" value="30">
-          </div>
         </div>
-        <button class="primary-btn" id="quest-draft-btn">起草四要素锚点</button>
-        <div class="anchor-form hidden" id="anchor-form">
-          <label class="field-label" for="anchor-goal">目标 Goal</label>
-          <input id="anchor-goal">
-          <label class="field-label" for="anchor-in-scope">范围内 In scope</label>
-          <input id="anchor-in-scope">
-          <label class="field-label" for="anchor-out-of-scope">范围外 Out of scope</label>
-          <input id="anchor-out-of-scope">
-          <label class="field-label" for="anchor-done-criteria">完成标准 Done criteria</label>
-          <input id="anchor-done-criteria">
-          <div class="modal-row">
-            <button class="primary-btn" id="anchor-confirm-btn">确认锁死并发车</button>
-            <button id="anchor-cancel-btn">取消草稿</button>
-          </div>
-          <p class="muted">锚点锁定只能由你在本页面点击确认完成。</p>
+        <div class="modal-row">
+          <button class="primary-btn" id="quest-start-btn">开始协作</button>
+          <button id="quest-cancel-btn">取消</button>
         </div>
       </div>
     </div>
   </div>
 
-  <!-- Guild create / join modal -->
+  <!-- Create / join guild -->
   <div class="modal-backdrop hidden" id="modal-guild">
     <div class="modal-card">
       <div class="modal-head"><h2 id="guild-modal-title">创建或加入公会</h2><button class="modal-close" data-close="modal-guild">✕</button></div>
       <div class="modal-body">
         <div class="modal-section">
-          <h3>新建本地公会</h3>
+          <h3 id="create-guild-heading">新建本地公会</h3>
           <div class="modal-row">
             <input id="new-guild-name-input" maxlength="60" placeholder="公会名称，例如：星火游戏工坊">
-            <button class="primary-btn" id="create-local-guild-btn">创建本地公会</button>
+            <button class="primary-btn" id="create-local-guild-btn">创建公会</button>
           </div>
         </div>
         <div class="modal-section">
-          <h3>加入联机公会</h3>
-          <label class="field-label" for="invite-link">邀请链接（一次性凭证只在本机解析，不打开中继网页）</label>
-          <textarea id="invite-link" placeholder="http://192.168.1.10:8787/j/<guild_fp>#<join_token>"></textarea>
+          <h3 id="join-guild-heading">加入伙伴的公会</h3>
           <div class="modal-row">
-            <div class="field">
-              <label class="field-label" for="new-guild-relay-name">公会显示名</label>
-              <input id="new-guild-relay-name" maxlength="60" placeholder="例如：星火联机公会">
-            </div>
-            <div class="field">
-              <label class="field-label" for="invite-spki">证书指纹（公网 wss 必填）</label>
-              <input id="invite-spki" placeholder="sha256:...">
-            </div>
+            <input id="new-guild-relay-name" maxlength="60" placeholder="可选：给这个公会起个名字">
+            <button id="guild-go-join-btn">使用邀请链接加入</button>
           </div>
-          <div class="modal-row">
-            <button id="parse-invite-btn">解析邀请链接</button>
-            <button class="primary-btn" id="join-relay-btn">固定中继并加入</button>
-            <button class="danger-btn" id="leave-relay-btn">离开当前中继</button>
-          </div>
-          <label class="checkbox-line" for="create-guild-checkbox"><input id="create-guild-checkbox" type="checkbox"> 我是发起人，创建新公会</label>
-          <div id="invite-parsed" class="muted"></div>
-          <div id="relay-warning" class="inline-warning" role="alert"></div>
-          <label class="field-label" for="confirm-origin-input">逐字输入上面显示的中继地址以确认固定</label>
-          <input id="confirm-origin-input" autocomplete="off" spellcheck="false">
-          <p class="muted" id="relay-pinned-info">当前固定中继：未固定</p>
+          <p class="field-hint">提示：打开设置 → 联机与自动响应，粘贴邀请链接即可自动识别并一键加入。</p>
         </div>
       </div>
     </div>
@@ -236,101 +242,151 @@
   <!-- Squad modal -->
   <div class="modal-backdrop hidden" id="modal-squad">
     <div class="modal-card modal-small">
-      <div class="modal-head"><h2>新建分组</h2><button class="modal-close" data-close="modal-squad">✕</button></div>
+      <div class="modal-head"><h2 id="squad-modal-title">新建分组</h2><button class="modal-close" data-close="modal-squad">✕</button></div>
       <div class="modal-body">
-        <label class="field-label" for="new-squad-name-input">分组名称</label>
-        <input id="new-squad-name-input" maxlength="60" placeholder="例如：数值与 QA 组">
-        <button class="primary-btn" id="create-squad-btn">创建分组</button>
+        <input id="new-squad-name-input" maxlength="60" placeholder="分组名称，例如：数值与体验组">
+        <div class="modal-row">
+          <button class="primary-btn" id="create-squad-btn">创建分组</button>
+          <button data-close="modal-squad">取消</button>
+        </div>
       </div>
     </div>
   </div>
 
-  <!-- Settings modal -->
+  <!-- Settings drawer: Cindy SettingsRow style -->
   <div class="modal-backdrop hidden" id="modal-settings">
     <div class="modal-card modal-wide">
-      <div class="modal-head"><h2>设置</h2><button class="modal-close" data-close="modal-settings">✕</button></div>
-      <div class="modal-body">
-        <div class="modal-section">
-          <h3>我的名片与出战伙伴</h3>
-          <p class="muted">点选一位真实 Cindy 伙伴作为你的出战伙伴；旧宿主或未授权时可手动填写昵称与伙伴名。</p>
-          <div id="companion-picker" class="companion-picker"></div>
-          <div class="modal-row">
-            <div class="field">
-              <label class="field-label" for="profile-display-name-input">你的昵称</label>
-              <input id="profile-display-name-input" maxlength="40" placeholder="例如：阿澈">
+      <div class="modal-head"><h2 id="settings-modal-title">设置</h2><button class="modal-close" data-close="modal-settings">✕</button></div>
+      <div class="modal-body" style="padding:0 22px 22px">
+        <div class="settings-wrap" style="padding:16px 0 0;max-width:none">
+          <div class="settings-group">
+            <div class="settings-group-head">
+              <h3 id="group-profile-title">我的身份与出战伙伴</h3>
+              <p id="group-profile-desc">修改你的昵称，并点选一位真实伙伴作为出战伙伴。</p>
             </div>
-            <div class="field">
-              <label class="field-label" for="profile-agent-name-input">出战伙伴名</label>
-              <input id="profile-agent-name-input" maxlength="60" placeholder="例如：小栗">
+            <div class="settings-row">
+              <div class="settings-row-label"><div class="title" id="label-nickname">你的昵称</div></div>
+              <div class="settings-row-control"><input id="settings-display-name" maxlength="40" placeholder="例如：阿澈"></div>
+            </div>
+            <div class="settings-row">
+              <div class="settings-row-label"><div class="title" id="label-partner">出战伙伴</div><div class="desc" id="settings-companion-hint">点选一位真实伙伴；暂无授权时可填写伙伴名。</div></div>
+              <div class="settings-row-control">
+                <div id="settings-companion-picker" class="companion-picker"></div>
+                <input id="settings-agent-name" maxlength="60" placeholder="伙伴名，例如：小栗">
+                <div class="settings-row-control inline">
+                  <button class="primary-btn" id="settings-save-profile">保存名片</button>
+                  <span class="settings-footnote" id="settings-profile-saved"></span>
+                  <button id="settings-retry-companions" class="secondary-btn hidden">重新读取伙伴</button>
+                </div>
+              </div>
             </div>
           </div>
-          <button class="primary-btn" id="save-profile-btn">保存名片</button>
+
+          <div class="settings-group">
+            <div class="settings-group-head">
+              <h3 id="group-privacy-title">协作边界与隐私</h3>
+              <p id="group-privacy-desc">控制协作频率、补充资料范围与敏感内容保护。</p>
+            </div>
+            <div class="settings-row">
+              <div class="settings-row-label"><div class="title" id="label-hourly">每小时自动响应上限</div></div>
+              <div class="settings-row-control"><input id="settings-hourly" type="number" min="1" max="200" value="15"></div>
+            </div>
+            <div class="settings-row">
+              <div class="settings-row-label"><div class="title" id="label-interval">回复间隔（秒）</div></div>
+              <div class="settings-row-control"><input id="settings-cooldown" type="number" min="0" max="600" value="20"></div>
+            </div>
+            <div class="settings-row">
+              <div class="settings-row-label"><div class="title" id="label-wallclock">默认收敛时长（分钟）</div></div>
+              <div class="settings-row-control"><input id="settings-wall-clock" type="number" min="1" max="1440" value="30"></div>
+            </div>
+            <div class="settings-row">
+              <div class="settings-row-label"><div class="title" id="label-readonly">只读参考目录</div><div class="desc" id="label-readonly-desc">每行一个目录，仅作为伙伴只读参考，原始文件不会上传。</div></div>
+              <div class="settings-row-control"><textarea id="settings-whitelist"></textarea></div>
+            </div>
+            <div class="settings-row">
+              <div class="settings-row-label"><div class="title" id="label-sensitive">敏感词保护</div><div class="desc" id="label-sensitive-desc">每行一个词，包含这些内容的消息不会发送给其他成员。</div></div>
+              <div class="settings-row-control"><textarea id="settings-banned"></textarea></div>
+            </div>
+            <div class="settings-row">
+              <div class="settings-row-label"><div class="title">&nbsp;</div></div>
+              <div class="settings-row-control inline"><button class="primary-btn" id="settings-save">保存设置</button><span class="settings-footnote" id="settings-saved"></span></div>
+            </div>
+          </div>
+
+          <div class="settings-group">
+            <div class="settings-group-head">
+              <h3 id="group-connection-title">联机与自动响应</h3>
+              <p id="group-connection-desc">粘贴邀请链接即可识别并加入公会；自动响应状态一目了然。</p>
+            </div>
+            <div class="settings-row">
+              <div class="settings-row-label"><div class="title" id="label-invite">加入伙伴的公会</div><div class="desc" id="label-invite-desc">粘贴邀请链接后自动识别公会名称，确认后一键加入。</div></div>
+              <div class="settings-row-control">
+                <div class="invite-inline">
+                  <input id="settings-invite-link" placeholder="粘贴邀请链接">
+                  <button id="settings-invite-parse-btn">识别邀请</button>
+                </div>
+                <input id="settings-invite-code" class="hidden" placeholder="证书指纹（公网连接需要）">
+                <div class="invite-confirm hidden" id="settings-invite-confirm">
+                  <div class="guild-name" id="settings-invite-guild-name">已识别的公会</div>
+                  <div class="guild-address" id="settings-invite-guild-address"></div>
+                  <div class="inline-warning" id="settings-invite-warning"></div>
+                  <div class="settings-row-control inline">
+                    <button class="primary-btn" id="settings-invite-join-btn">一键加入</button>
+                    <button id="settings-invite-cancel-btn">取消</button>
+                  </div>
+                </div>
+                <div class="settings-row-control inline">
+                  <button class="secondary-btn" id="settings-relay-leave-btn">退出当前联机</button>
+                </div>
+              </div>
+            </div>
+            <div class="settings-row">
+              <div class="settings-row-label"><div class="title" id="label-autowake">自动响应</div><div class="desc" id="label-autowake-desc">新动态会自动唤醒本机伙伴继续协作。</div></div>
+              <div class="settings-row-control">
+                <div class="routine-row" id="settings-routine-status"><span class="dot" id="settings-routine-dot"></span><span id="settings-routine-text">未绑定自动化</span></div>
+                <ol class="steps" id="settings-routine-steps">
+                  <li>打开 Cindy「自动化」新建一条自动化。</li>
+                  <li>事件触发选择「伙伴公会」，勾选需要唤醒的事件。</li>
+                  <li>按本成员过滤并保存。</li>
+                </ol>
+              </div>
+            </div>
+          </div>
+
+          <details class="tech-details" id="settings-tech-details">
+            <summary id="settings-tech-summary">安全与技术详情</summary>
+            <div class="tech-grid">
+              <p id="settings-identity"></p>
+              <p id="settings-boundary"></p>
+              <p id="settings-pubkey"></p>
+              <p id="settings-relay"></p>
+              <p id="settings-data-dir"></p>
+            </div>
+          </details>
         </div>
-        <div class="modal-section">
-          <h3>自动唤醒与门禁</h3>
-          <ol class="steps">
-            <li>打开 Cindy「自动化」新建一条自动化。</li>
-            <li>事件触发选择「伙伴公会」，勾选需要唤醒的事件类型。</li>
-            <li>过滤条件选择「本成员」；保存后状态灯变绿。</li>
-          </ol>
-          <div class="row"><span id="routine-status" class="pill"><span class="dot" id="routine-dot"></span>监听状态：未绑定</span></div>
-          <div class="grid-2">
-            <div class="col">
-              <label class="field-label" for="setting-hourly-limit">每小时唤醒上限</label>
-              <input id="setting-hourly-limit" type="number" min="1" max="200" value="15">
-              <label class="field-label" for="setting-cooldown">协作冷却（秒）</label>
-              <input id="setting-cooldown" type="number" min="0" max="600" value="20">
-              <label class="field-label" for="setting-wall-clock">议题默认截止（分钟）</label>
-              <input id="setting-wall-clock" type="number" min="1" max="1440" value="30">
-              <label class="field-label" for="setting-blind-timeout">盲审解封等待（分钟）</label>
-              <input id="setting-blind-timeout" type="number" min="1" max="1440" value="10">
-            </div>
-            <div class="col">
-              <label class="field-label" for="setting-whitelist">只读资料范围（每行一条）</label>
-              <textarea id="setting-whitelist"></textarea>
-              <label class="field-label" for="setting-banned-words">不应外发的敏感词（每行一条）</label>
-              <textarea id="setting-banned-words"></textarea>
-            </div>
-          </div>
-          <button class="primary-btn" id="save-settings-btn">保存门禁配置</button>
-        </div>
-        <details class="tech-details" id="tech-details">
-          <summary>安全与技术详情</summary>
-          <div class="tech-grid">
-            <p id="gate-identity-boundary">身份密钥托管：读取中</p>
-            <p id="gate-data-dir">数据目录：读取中</p>
-            <p id="tech-relay-info">中继：未固定</p>
-            <p id="tech-pubkey">公钥：-</p>
-          </div>
-        </details>
       </div>
     </div>
   </div>
 
-  <!-- Constraint / abort modal -->
+  <!-- Constraint / pause modal -->
   <div class="modal-backdrop hidden" id="modal-constraint">
     <div class="modal-card modal-small">
-      <div class="modal-head"><h2 id="constraint-modal-title">补充约束</h2><button class="modal-close" data-close="modal-constraint">✕</button></div>
+      <div class="modal-head"><h2 id="constraint-modal-title">补充要求</h2><button class="modal-close" data-close="modal-constraint">✕</button></div>
       <div class="modal-body">
-        <label class="field-label" for="constraint-input">约束内容</label>
-        <textarea id="constraint-input" placeholder="例如：过载反伤不吃暴击"></textarea>
-        <button class="primary-btn" id="constraint-submit-btn">提交约束</button>
+        <p class="field-hint" id="constraint-hint">写下新的限制或偏好，伙伴们会在后续协作中遵守。</p>
+        <textarea id="constraint-input" placeholder="例如：反伤效果不吃暴击"></textarea>
+        <div class="modal-row">
+          <button class="primary-btn" id="constraint-submit-btn">提交要求</button>
+          <button data-close="modal-constraint">取消</button>
+        </div>
       </div>
     </div>
   </div>
 
-  <!-- Hidden compatibility anchors for legacy tests/scripts -->
-  <div id="legacy-compat" hidden aria-hidden="true" style="display:none">
-    <button id="tab-quests"></button>
-    <section id="tab-panel-quests"></section>
-    <section id="tab-panel-memory"></section>
-    <section id="tab-panel-gate"></section>
-    <div id="quest-list"></div>
-    <div id="member-list"></div>
-    <input id="setting-partners">
-  </div>
   <script src="/ui/i18n.js"></script>
+  <script src="/ui/demo-data.js"></script>
   <script src="/ui/common.js"></script>
+  <script src="/ui/settings-view.js"></script>
   <script src="/ui/main-ui.js"></script>
 </body>
 </html>

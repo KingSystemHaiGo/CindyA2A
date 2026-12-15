@@ -22,8 +22,7 @@ const DOMAINS = Object.freeze({
 
 const EVENT_TYPES = Object.freeze([
   'member.admitted', 'member.revoked', 'member.tombstoned',
-  'quest.created', 'anchor.draft', 'anchor.locked',
-  'blind.commit', 'blind.reveal', 'blind.unlocked',
+  'quest.created',
   'critique.proposal', 'synthesis', 'need.human', 'pass',
   'human.decision', 'human.constraint', 'quest.abort', 'human.signoff',
   'presence.heartbeat', 'presence.status',

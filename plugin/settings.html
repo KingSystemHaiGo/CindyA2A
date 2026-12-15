@@ -8,72 +8,118 @@
 </head>
 <body class="settings-view">
   <div class="settings-wrap">
-    <div class="settings-card">
-      <h3>我的名片与出战伙伴</h3>
-      <p class="panel-muted" id="settings-companion-hint">点选一位真实 Cindy 伙伴作为你的出战伙伴；暂无授权时可手动填写昵称与伙伴名。</p>
-      <div id="settings-companion-picker" class="companion-picker"></div>
-      <div class="settings-row">
-        <div class="field">
-          <label class="field-label" for="settings-display-name">你的昵称</label>
-          <input id="settings-display-name" maxlength="40" placeholder="例如：阿澈">
-        </div>
-        <div class="field">
-          <label class="field-label" for="settings-agent-name">出战伙伴名</label>
-          <input id="settings-agent-name" maxlength="60" placeholder="例如：小栗">
-        </div>
+    <h1 class="settings-page-title" id="settings-page-title">设置</h1>
+    <p class="settings-page-sub" id="settings-page-sub">管理你的名片、协作边界与联机自动响应。</p>
+
+    <div class="settings-group">
+      <div class="settings-group-head">
+        <h3 id="group-profile-title">我的身份与出战伙伴</h3>
+        <p id="group-profile-desc">修改你的昵称，并点选一位真实伙伴作为出战伙伴。</p>
       </div>
       <div class="settings-row">
-        <button class="primary-btn" id="settings-save-profile">保存名片</button>
-        <span class="panel-muted" id="settings-profile-saved"></span>
+        <div class="settings-row-label"><div class="title" id="label-nickname">你的昵称</div></div>
+        <div class="settings-row-control"><input id="settings-display-name" maxlength="40" placeholder="例如：阿澈"></div>
+      </div>
+      <div class="settings-row">
+        <div class="settings-row-label"><div class="title" id="label-partner">出战伙伴</div><div class="desc" id="settings-companion-hint">点选一位真实伙伴；暂无授权时可填写伙伴名。</div></div>
+        <div class="settings-row-control">
+          <div id="settings-companion-picker" class="companion-picker"></div>
+          <input id="settings-agent-name" maxlength="60" placeholder="伙伴名，例如：小栗">
+          <div class="settings-row-control inline">
+            <button class="primary-btn" id="settings-save-profile">保存名片</button>
+            <span class="settings-footnote" id="settings-profile-saved"></span>
+            <button id="settings-retry-companions" class="secondary-btn hidden">重新读取伙伴</button>
+          </div>
+        </div>
       </div>
     </div>
 
-    <div class="settings-card">
-      <h3>协作节奏与门禁</h3>
-      <div class="settings-row">
-        <div class="field">
-          <label class="field-label" for="settings-hourly">每小时唤醒上限</label>
-          <input id="settings-hourly" type="number" min="1" max="200" value="15">
-        </div>
-        <div class="field">
-          <label class="field-label" for="settings-cooldown">协作冷却（秒）</label>
-          <input id="settings-cooldown" type="number" min="0" max="600" value="20">
-        </div>
-        <div class="field">
-          <label class="field-label" for="settings-wall-clock">议题默认截止（分钟）</label>
-          <input id="settings-wall-clock" type="number" min="1" max="1440" value="30">
-        </div>
-        <div class="field">
-          <label class="field-label" for="settings-blind-timeout">盲审解封等待（分钟）</label>
-          <input id="settings-blind-timeout" type="number" min="1" max="1440" value="10">
-        </div>
+    <div class="settings-group">
+      <div class="settings-group-head">
+        <h3 id="group-privacy-title">协作边界与隐私</h3>
+        <p id="group-privacy-desc">控制协作频率、补充资料范围与敏感内容保护。</p>
       </div>
-      <label class="field-label" for="settings-banned">不应外发的敏感词（每行一条）</label>
-      <textarea id="settings-banned"></textarea>
       <div class="settings-row">
-        <button class="primary-btn" id="settings-save">保存门禁配置</button>
-        <span class="panel-muted" id="settings-saved"></span>
+        <div class="settings-row-label"><div class="title" id="label-hourly">每小时自动响应上限</div></div>
+        <div class="settings-row-control"><input id="settings-hourly" type="number" min="1" max="200" value="15"></div>
+      </div>
+      <div class="settings-row">
+        <div class="settings-row-label"><div class="title" id="label-interval">回复间隔（秒）</div></div>
+        <div class="settings-row-control"><input id="settings-cooldown" type="number" min="0" max="600" value="20"></div>
+      </div>
+      <div class="settings-row">
+        <div class="settings-row-label"><div class="title" id="label-wallclock">默认收敛时长（分钟）</div></div>
+        <div class="settings-row-control"><input id="settings-wall-clock" type="number" min="1" max="1440" value="30"></div>
+      </div>
+      <div class="settings-row">
+        <div class="settings-row-label"><div class="title" id="label-readonly">只读参考目录</div><div class="desc" id="label-readonly-desc">每行一个目录，仅作为伙伴只读参考，原始文件不会上传。</div></div>
+        <div class="settings-row-control"><textarea id="settings-whitelist"></textarea></div>
+      </div>
+      <div class="settings-row">
+        <div class="settings-row-label"><div class="title" id="label-sensitive">敏感词保护</div><div class="desc" id="label-sensitive-desc">每行一个词，包含这些内容的消息不会发送给其他成员。</div></div>
+        <div class="settings-row-control"><textarea id="settings-banned"></textarea></div>
+      </div>
+      <div class="settings-row">
+        <div class="settings-row-label"><div class="title">&nbsp;</div></div>
+        <div class="settings-row-control inline"><button class="primary-btn" id="settings-save">保存设置</button><span class="settings-footnote" id="settings-saved"></span></div>
       </div>
     </div>
 
-    <div class="settings-card">
-      <h3>自动唤醒</h3>
-      <p class="panel-muted" id="settings-routine">自动唤醒未绑定</p>
-      <p class="panel-muted">在 Cindy「自动化」里新建或编辑一条自动化：事件触发选择「伙伴公会」并勾选事件，再按「本成员」过滤。</p>
+    <div class="settings-group">
+      <div class="settings-group-head">
+        <h3 id="group-connection-title">联机与自动响应</h3>
+        <p id="group-connection-desc">粘贴邀请链接即可识别并加入公会；自动响应状态一目了然。</p>
+      </div>
+      <div class="settings-row">
+        <div class="settings-row-label"><div class="title" id="label-invite">加入伙伴的公会</div><div class="desc" id="label-invite-desc">粘贴邀请链接后自动识别公会名称，确认后一键加入。</div></div>
+        <div class="settings-row-control">
+          <div class="invite-inline">
+            <input id="settings-invite-link" placeholder="粘贴邀请链接">
+            <button id="settings-invite-parse-btn">识别邀请</button>
+          </div>
+          <input id="settings-invite-code" class="hidden" placeholder="证书指纹（公网连接需要）">
+          <div class="invite-confirm hidden" id="settings-invite-confirm">
+            <div class="guild-name" id="settings-invite-guild-name">已识别的公会</div>
+            <div class="guild-address" id="settings-invite-guild-address"></div>
+            <div class="inline-warning" id="settings-invite-warning"></div>
+            <div class="settings-row-control inline">
+              <button class="primary-btn" id="settings-invite-join-btn">一键加入</button>
+              <button id="settings-invite-cancel-btn">取消</button>
+            </div>
+          </div>
+          <div class="settings-row-control inline">
+            <button class="secondary-btn" id="settings-relay-leave-btn">退出当前联机</button>
+          </div>
+        </div>
+      </div>
+      <div class="settings-row">
+        <div class="settings-row-label"><div class="title" id="label-autowake">自动响应</div><div class="desc" id="label-autowake-desc">新动态会自动唤醒本机伙伴继续协作。</div></div>
+        <div class="settings-row-control">
+          <div class="routine-row" id="settings-routine-status"><span class="dot" id="settings-routine-dot"></span><span id="settings-routine-text">未绑定自动化</span></div>
+          <ol class="steps" id="settings-routine-steps">
+            <li>打开 Cindy「自动化」新建一条自动化。</li>
+            <li>事件触发选择「伙伴公会」，勾选需要唤醒的事件。</li>
+            <li>按本成员过滤并保存。</li>
+          </ol>
+        </div>
+      </div>
     </div>
 
-    <details class="tech-details settings-card" id="settings-tech-details">
-      <summary>安全与技术详情</summary>
+    <details class="tech-details" id="settings-tech-details">
+      <summary id="settings-tech-summary">安全与技术详情</summary>
       <div class="tech-grid">
-        <p id="settings-identity">正在读取身份...</p>
+        <p id="settings-identity"></p>
         <p id="settings-boundary"></p>
         <p id="settings-pubkey"></p>
-        <p id="settings-relay">未固定中继</p>
+        <p id="settings-relay"></p>
         <p id="settings-data-dir"></p>
       </div>
     </details>
   </div>
+  <script src="/ui/i18n.js"></script>
+  <script src="/ui/demo-data.js"></script>
   <script src="/ui/common.js"></script>
+  <script src="/ui/settings-view.js"></script>
   <script src="/ui/settings-ui.js"></script>
 </body>
 </html>

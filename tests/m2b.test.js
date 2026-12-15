@@ -15,7 +15,6 @@ const WORKER_PATH = path.join(PLUGIN_DIR, 'node', 'worker.cjs');
 const MAIN_PATH = path.join(PLUGIN_DIR, 'main.js');
 const ROUTINE_FIELDS = {
   'quest.created': ['guild_id', 'quest_id', 'to_member_id'],
-  'blind.unlocked': ['guild_id', 'quest_id', 'to_member_id'],
   'round.advanced': ['guild_id', 'quest_id', 'round', 'phase', 'next_member', 'to_member_id'],
   'ask.peer': ['guild_id', 'quest_id', 'to_member_id', 'ask_id'],
   'human.needed': ['guild_id', 'quest_id', 'need_id'],
@@ -106,20 +105,12 @@ function gestureFor(payload, nonce = null) {
 }
 
 async function draftAndConfirm(worker, text = 'test quest', budget = 6, opts = {}) {
-  const draft = await worker.rpc('ui/questDraft', { text });
-  const payload = { quest_id: draft.quest_id, anchor: draft.anchor, round_budget: budget };
+  const questId = opts.questId || `q_${Math.random().toString(16).slice(2, 10)}`;
+  const payload = { quest_id: questId, text, round_budget: budget };
   if (opts.wallClockMs !== undefined) payload.wall_clock_ms = opts.wallClockMs;
-  if (opts.blindTimeoutMs !== undefined) payload.blind_timeout_ms = opts.blindTimeoutMs;
-  const conf = await worker.rpc('human/confirmAnchor', { ...payload, gesture: gestureFor(payload) });
-  if (opts.skipBlind !== true) {
-    await worker.rpc('tool/guild_post', { quest_id: draft.quest_id, kind: 'blind_commit', text: 'local blind review' });
-    await worker.rpc('tool/guild_post', { quest_id: draft.quest_id, kind: 'blind_reveal' });
-    await waitFor(async () => {
-      const snap = await worker.rpc('state/snapshot', {});
-      return snap.quests.find((q) => q.quest_id === draft.quest_id)?.phase === 'critique';
-    }, 5000, 'local critique after blind flow');
-  }
-  return { questId: draft.quest_id, anchor: draft.anchor, conf };
+  if (opts.squadId !== undefined) payload.squad_id = opts.squadId;
+  const conf = await worker.rpc('quest/start', payload);
+  return { questId, anchor: { goal: text }, conf };
 }
 
 function createMockBC() {
@@ -222,7 +213,7 @@ test('M2B manifest/locales/UI static compliance (schemaVersion 3, mainView, pane
   assert.equal(manifest.id, 'cindy-a2a');
   assert.equal(manifest.name, '伙伴公会');
   assert.equal(manifest.command, '伙伴公会');
-  assert.equal(manifest.version, '2.0.0');
+  assert.equal(manifest.version, '2.1.0');
   assert.match(manifest.minCindyVersion, /^0\.1\.\d+$/);
   assert.equal(manifest.launch, 'resident');
   assert.equal(manifest.entry, 'main.js');
@@ -247,17 +238,16 @@ test('M2B manifest/locales/UI static compliance (schemaVersion 3, mainView, pane
   assert.deepEqual(manifest.locales, { en: 'locales/en.json', 'zh-CN': 'locales/zh-CN.json' });
   for (const f of ['main.html', 'panel.html', 'settings.html']) assert.ok(fs.existsSync(path.join(PLUGIN_DIR, f)), `${f} must exist`);
 
-  // routineEvents: exactly the 7 agreed event types and reference-only fields.
+  // routineEvents: 6 agreed event types and reference-only fields.
   const expected = {
     'quest.created': ['guild_id', 'quest_id', 'to_member_id'],
-    'blind.unlocked': ['guild_id', 'quest_id', 'to_member_id'],
     'round.advanced': ['guild_id', 'quest_id', 'round', 'phase', 'next_member', 'to_member_id'],
     'ask.peer': ['guild_id', 'quest_id', 'to_member_id', 'ask_id'],
     'human.needed': ['guild_id', 'quest_id', 'need_id'],
     'human.decision': ['guild_id', 'quest_id', 'decision_id'],
     'human.constraint': ['guild_id', 'quest_id', 'constraint_seq'],
   };
-  assert.equal(manifest.routineEvents.events.length, 7);
+  assert.equal(manifest.routineEvents.events.length, 6);
   for (const ev of manifest.routineEvents.events) {
     assert.deepEqual(ev.fields, expected[ev.type], `fields for ${ev.type}`);
   }
@@ -294,31 +284,47 @@ test('M2B manifest/locales/UI static compliance (schemaVersion 3, mainView, pane
     assert.equal(raw.includes('\u4e3b\u4ec6'), false);
   }
 
-  // UI static integrity: external scripts only, required mainView panels/controls, no manual refresh.
+  // UI static integrity: external scripts only, required v3.0 flat layout controls, no manual refresh.
   const mainHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'main.html'), 'utf8');
   for (const id of [
-    'tab-quests', 'tab-memory', 'tab-gate', 'tab-panel-quests', 'tab-panel-memory', 'tab-panel-gate',
-    'quest-draft-input', 'quest-draft-btn', 'anchor-goal', 'anchor-in-scope', 'anchor-out-of-scope',
-    'anchor-done-criteria', 'anchor-confirm-btn', 'quest-list', 'inbox-list', 'member-list',
-    'l0-index', 'memory-cards', 'invite-link', 'invite-spki', 'parse-invite-btn', 'join-relay-btn',
-    'leave-relay-btn', 'invite-parsed', 'confirm-origin-input', 'relay-warning', 'routine-status', 'gate-identity-boundary', 'gate-data-dir',
-    'setting-partners', 'setting-hourly-limit', 'setting-whitelist', 'setting-banned-words',
-    'save-settings-btn', 'proposals-list', 'artifacts-list', 'alerts-bar',
+    'guild-app', 'guild-rail-list', 'channel-sidebar', 'main-stage', 'member-sidebar',
+    'active-guild-name', 'connection-dot', 'connection-label', 'squad-list', 'tab-memory', 'tab-gate',
+    'profile-display-name', 'profile-avatar', 'presence-toggle', 'members-toggle', 'members-avatar-cluster',
+    'welcome-empty', 'welcome-create-btn', 'welcome-join-btn', 'empty-quest', 'empty-start-btn',
+    'conclusion-canvas', 'conclusion-status', 'conclusion-summary', 'conclusion-artifact',
+    'conclusion-default-row', 'conclusion-alternatives-row', 'decision-bar', 'decision-question',
+    'decision-options', 'btn-accept-local', 'btn-save-experience', 'activity-feed',
+    'btn-constraint-modal', 'btn-abort-modal', 'l0-index', 'memory-cards', 'proposals-list', 'artifacts-list',
+    'members-online', 'members-thinking', 'members-away', 'companions-notice',
+    'modal-guild', 'modal-quest', 'modal-squad', 'modal-settings', 'modal-constraint',
+    'new-guild-name-input', 'create-local-guild-btn', 'quest-start-input', 'quest-start-btn',
+    'new-squad-name-input', 'create-squad-btn', 'alerts-bar',
+    'settings-display-name', 'settings-companion-picker', 'settings-agent-name', 'settings-hourly',
+    'settings-banned', 'settings-invite-link', 'settings-tech-details', 'settings-pubkey', 'settings-data-dir',
   ]) assert.ok(mainHtml.includes(`id="${id}"`), `main.html missing #${id}`);
-  assert.ok(mainHtml.includes('/ui/common.js') && mainHtml.includes('/ui/main-ui.js'));
+  assert.ok(mainHtml.includes('/ui/i18n.js') && mainHtml.includes('/ui/common.js') && mainHtml.includes('/ui/settings-view.js') && mainHtml.includes('/ui/main-ui.js'));
+  assert.ok(mainHtml.includes('class="spectator-bar"'), 'spectator bar required');
   assert.equal(/<script(?![^>]*\bsrc=)[^>]*>/i.test(mainHtml), false, 'no inline scripts allowed by CSP');
   assert.equal(/\son\w+\s*=/i.test(mainHtml), false, 'no inline event handlers');
   assert.equal(mainHtml.includes('location.reload'), false);
   assert.equal(/刷新|refresh/i.test(mainHtml), false, 'mainView has no manual refresh control');
+  const spectatorStart = mainHtml.indexOf('class="spectator-bar"');
+  const spectatorBlock = mainHtml.slice(spectatorStart, mainHtml.indexOf('id="view-memory"'));
+  assert.equal(/<textarea|contenteditable|<input/i.test(spectatorBlock), false, 'human spectator bar has no chat input');
   const panelHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'panel.html'), 'utf8');
-  assert.ok(panelHtml.includes('id="panel-connection"') && panelHtml.includes('id="panel-quests"'));
-  assert.ok(panelHtml.includes('id="panel-inbox"') && panelHtml.includes('id="panel-routine"'));
+  for (const id of ['panel-guild-name', 'panel-connection', 'panel-partners', 'panel-quests', 'panel-changes', 'panel-routine', 'panel-open-main']) {
+    assert.ok(panelHtml.includes(`id="${id}"`), `panel.html missing #${id}`);
+  }
   assert.equal(panelHtml.includes('data-tab'), false, 'panel is lightweight status card only');
   assert.equal(/<script(?![^>]*\bsrc=)[^>]*>/i.test(panelHtml), false);
   const settingsHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'settings.html'), 'utf8');
-  for (const id of ['settings-identity', 'settings-boundary', 'settings-pubkey', 'settings-relay', 'settings-hourly', 'settings-banned', 'settings-save', 'settings-data-dir']) {
+  for (const id of ['group-profile-title', 'group-privacy-title', 'group-connection-title',
+    'settings-identity', 'settings-boundary', 'settings-pubkey', 'settings-relay', 'settings-hourly',
+    'settings-banned', 'settings-save', 'settings-data-dir', 'settings-tech-details', 'settings-invite-link']) {
     assert.ok(settingsHtml.includes(`id="${id}"`), `settings.html missing #${id}`);
   }
+  assert.ok(settingsHtml.includes('/ui/settings-view.js') && settingsHtml.includes('/ui/i18n.js'));
+  assert.equal(/<script(?![^>]*\bsrc=)[^>]*>/i.test(settingsHtml), false);
   const commonJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'common.js'), 'utf8');
   assert.ok(commonJs.includes('/wake') && commonJs.includes('BroadcastChannel') && commonJs.includes('cindy-a2a-ui'));
   const css = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'main.css'), 'utf8');
@@ -327,7 +333,8 @@ test('M2B manifest/locales/UI static compliance (schemaVersion 3, mainView, pane
   assert.equal(mainJs.includes("msg.type === 'tool-call'"), true);
   assert.equal(mainJs.includes("type: 'badge'"), true);
   const mainUiJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'main-ui.js'), 'utf8');
-  assert.ok(mainUiJs.includes("ui/markRead") && mainUiJs.includes('revis'));
+  assert.ok(mainUiJs.includes("ui/markRead") && mainUiJs.includes("quest/start") && mainUiJs.includes('acceptConclusion') && mainUiJs.includes('rememberConclusion'));
+  assert.equal(/blind_commit|blind_reveal|blind\.unlocked|confirmAnchor/.test(mainHtml + mainJs + mainUiJs), false, 'no blind-review residue in frontend or main.js');
   assert.equal(/method:\s*['"]human\//.test(mainJs.replace(/humanAction\('human\//g, '')), false, 'human methods only reachable via humanAction');
 });
 
@@ -436,14 +443,12 @@ test('worker remote inbox: reference-only routineEvents arrive from relay, persi
   const { setupDualGuild } = require('./worker-harness');
   const g = await setupDualGuild();
   try {
-    // A drafts + locks quest: B absorbs remote quest.created and gets actionable inbox + routineEvents.
-    const draft = await g.A.rpc('ui/questDraft', { text: 'inbox remote quest', quest_id: 'q_inbox_1' });
-    const payload = { quest_id: draft.quest_id, anchor: draft.anchor, round_budget: 6 };
-    const conf = await g.A.rpc('human/confirmAnchor', { ...payload, gesture: gestureFor(payload) });
-    assert.equal(conf.quest.phase, 'blind_commit');
+    // A starts quest with one sentence: B absorbs remote quest.created and gets actionable inbox + routineEvents.
+    const conf = await g.A.rpc('quest/start', { text: 'inbox remote quest', quest_id: 'q_inbox_1', round_budget: 6 });
+    assert.equal(conf.quest.phase, 'active');
     await waitFor(() => g.B.routineEvents().some((e) => e.type === 'quest.created' && e.data.quest_id === 'q_inbox_1'), 5000, 'B quest.created routine');
     const bNote = g.B.routineNotes().find((n) => n.event && n.event.type === 'quest.created');
-    assert.ok(bNote.attrs.next_action.includes('blind_commit'));
+    assert.ok(bNote.attrs.next_action.includes('start_collaboration'));
     assert.ok(bNote.attrs.quest_state);
     assert.ok(Array.isArray(bNote.attrs.suppressed_card_ids));
     const inbox = await g.B.rpc('inbox/list', {});
@@ -490,23 +495,19 @@ test('main.js wiring: 7 tools, human gesture isolation, human-only UI actions, r
     assert.equal(unknown.ok, false);
     assert.equal(unknown.errorCode, 'E_UNKNOWN_TOOL');
 
-    // Human-only UI action: main.js generates a one-time nonce bound to payload_hash; worker enforces it.
-    const draft = await h.pageRequest('quest/draft', { text: 'main harness quest' });
-    const anchorPayload = { quest_id: draft.quest_id, anchor: draft.anchor, round_budget: 6 };
-    const conf = await h.pageRequest('quest/confirmAnchor', anchorPayload);
+    // Human-only UI action still requires a one-time nonce bound to payload_hash; quest start is zero-form.
+    const conf = await h.pageRequest('quest/start', { text: 'main harness quest', quest_id: 'q_main_1', round_budget: 6 });
     assert.equal(conf.ok, true);
-    assert.equal(conf.quest.phase, 'blind_commit');
-    const c1 = await h.callTool('guild_post', { quest_id: draft.quest_id, kind: 'blind_commit', text: 'agent blind review' });
+    assert.equal(conf.quest.phase, 'active');
+    const c1 = await h.callTool('guild_post', { quest_id: 'q_main_1', kind: 'proposal', text: 'agent proposal' });
     assert.equal(c1.ok, true);
-    const r1 = await h.callTool('guild_post', { quest_id: draft.quest_id, kind: 'blind_reveal' });
-    assert.equal(r1.ok, true);
-    await waitFor(() => w.rpc('state/snapshot', {}).then((s) => s.quests[0] && s.quests[0].phase === 'critique'), 3000, 'critique');
+    await waitFor(() => w.rpc('state/snapshot', {}).then((s) => s.quests[0] && s.quests[0].phase === 'active' && s.quests[0].head_hash), 3000, 'active');
 
     // Agent tool surface cannot smuggle human event types or a gesture nonce.
     const beforeSnap = await w.rpc('state/snapshot', {});
     const beforeHead = beforeSnap.quests[0].head_hash;
     const toolInjected = await h.callTool('guild_post', {
-      quest_id: draft.quest_id, text: 'try human event', type: 'human.decision',
+      quest_id: 'q_main_1', text: 'try human event', type: 'human.decision',
       gesture: { nonce: 'x'.repeat(32), payload_hash: '0'.repeat(64), expires_at: Date.now() + 99999 },
     });
     assert.equal(toolInjected.ok, false);
@@ -514,15 +515,15 @@ test('main.js wiring: 7 tools, human gesture isolation, human-only UI actions, r
     const afterSnap = await w.rpc('state/snapshot', {});
     assert.equal(afterSnap.quests[0].head_hash, beforeHead);
     // Worker direct calls with missing/forged gesture are rejected.
-    await assert.rejects(() => w.rpc('human/decision', { quest_id: draft.quest_id, resolution: 'x' }), (e) => e.code === 'E_HUMAN_GESTURE');
-    await assert.rejects(() => w.rpc('human/decision', { quest_id: draft.quest_id, resolution: 'x', gesture: { nonce: 'n'.repeat(32), payload_hash: '0'.repeat(64), expires_at: Date.now() + 10000 } }), (e) => e.code === 'E_HUMAN_GESTURE');
+    await assert.rejects(() => w.rpc('human/decision', { quest_id: 'q_main_1', resolution: 'x' }), (e) => e.code === 'E_HUMAN_GESTURE');
+    await assert.rejects(() => w.rpc('human/decision', { quest_id: 'q_main_1', resolution: 'x', gesture: { nonce: 'n'.repeat(32), payload_hash: '0'.repeat(64), expires_at: Date.now() + 10000 } }), (e) => e.code === 'E_HUMAN_GESTURE');
     // Tool alias signEvent rejects human_* too.
     const signRes = await h.sandbox.cindy.node.request({ method: 'signEvent', params: { type: 'human.decision', payload: { target: 't', resolution: 'r' } } });
     assert.equal(signRes.ok, false);
     assert.match(signRes.message, /E_HUMAN_EVENT_FORBIDDEN/);
 
     // Human UI actions: needHuman -> decision -> constraint; page-supplied gesture field is ignored.
-    const need = await h.pageRequest('quest/needHuman', { quest_id: draft.quest_id, question: 'pick rule?' });
+    const need = await h.pageRequest('quest/needHuman', { quest_id: 'q_main_1', question: 'pick rule?' });
     assert.equal(need.ok, true);
     assert.match(need.need_id, /^need_/);
     // Main.js routine publish bridge: reference-only event data is forwarded via routine-request.
@@ -530,16 +531,16 @@ test('main.js wiring: 7 tools, human gesture isolation, human-only UI actions, r
       type: 'event', name: 'node-notification', method: 'routine.event',
       params: { event: {
         id: 'evt_manual_ask_1', type: 'ask.peer', occurredAt: Date.now(), subject: 'Ask ask_manual',
-        data: { guild_id: 'local-guild', quest_id: draft.quest_id, to_member_id: 'm_peer', ask_id: 'ask_manual' },
+        data: { guild_id: 'local-guild', quest_id: 'q_main_1', to_member_id: 'm_peer', ask_id: 'ask_manual' },
       } },
     });
     const routinePublish = await waitFor(() => h.sent.find((m) => m.type === 'routine-request' && m.action === 'publish' && m.event.id === 'evt_manual_ask_1'), 3000, 'routine publish bridge');
     assert.deepEqual(Object.keys(routinePublish.event.data).sort(), ['ask_id', 'guild_id', 'quest_id', 'to_member_id']);
     assert.equal(routinePublish.event.data.ask_id, 'ask_manual');
-    const dec = await h.pageRequest('quest/decision', { quest_id: draft.quest_id, target: need.need_id, resolution: 'rule A' });
+    const dec = await h.pageRequest('quest/decision', { quest_id: 'q_main_1', target: need.need_id, resolution: 'rule A' });
     assert.equal(dec.ok, true);
     const cons = await h.pageRequest('quest/constraint', {
-      quest_id: draft.quest_id, constraint: 'no crit on reflect',
+      quest_id: 'q_main_1', constraint: 'no crit on reflect',
       gesture: { nonce: 'malicious-page-value', payload_hash: '0'.repeat(64), expires_at: Date.now() + 999999 },
     });
     assert.equal(cons.ok, true);
@@ -574,10 +575,9 @@ test('worker relay join: local invite parse, exact origin confirmation, real rel
     const joined = await w.rpc('relay/join', { link, confirmedOrigin: parsed.origin, createGuild: true });
     assert.equal(joined.connected, true);
     assert.equal(joined.snapshot.connection.state, 'connected');
-    const draft = await w.rpc('ui/questDraft', { text: 'relay quest' });
-    const payload = { quest_id: draft.quest_id, anchor: draft.anchor, round_budget: 6 };
-    await w.rpc('human/confirmAnchor', { ...payload, gesture: gestureFor(payload) });
-    const art = await w.rpc('tool/guild_publish_artifact', { quest_id: draft.quest_id, title: 'relay artifact', content: 'synced via relay' });
+    const started = await w.rpc('quest/start', { text: 'relay quest', quest_id: 'q_relay_1', round_budget: 6 });
+    assert.equal(started.quest.phase, 'active');
+    const art = await w.rpc('tool/guild_publish_artifact', { quest_id: 'q_relay_1', title: 'relay artifact', content: 'synced via relay' });
     await waitFor(() => server.relay.streams.size > 0 && [...server.relay.streams.values()].some((s) => {
       for (const arr of s.values()) if (arr.some((e) => e.type === 'artifact.published' && e.payload.artifact_id === art.artifact_id)) return true;
       return false;

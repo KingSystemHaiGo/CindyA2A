@@ -2,9 +2,9 @@
   "schemaVersion": 3,
   "id": "cindy-a2a",
   "name": "伙伴公会",
-  "description": "多成员伙伴自动盲审、实时质证与共享原子记忆的 A2A 攻坚公会：自托管实时中继同步、Local-First 签名日志离线补齐、人类门禁采纳。",
-  "whenToUse": "需要多伙伴跨机盲审/方案与代码攻坚、游戏机制评审、实时自动多轮质证收敛、沉淀团队已验证原子记忆、提交或采纳公会提案时",
-  "version": "2.0.0",
+  "description": "多伙伴自动协作、实时质证与共享团队经验的 A2A 攻坚公会：自托管中继同步、离线自动补齐、人类一键确认采纳。",
+  "whenToUse": "需要多伙伴跨机协作攻坚方案或代码、游戏机制评审、自动多轮质证收敛、沉淀团队经验、提交或采纳改动提案时",
+  "version": "2.1.0",
   "minCindyVersion": "0.1.184",
   "command": "伙伴公会",
   "launch": "resident",
@@ -33,15 +33,6 @@
       {
         "type": "quest.created",
         "name": "新议题发车",
-        "fields": [
-          "guild_id",
-          "quest_id",
-          "to_member_id"
-        ]
-      },
-      {
-        "type": "blind.unlocked",
-        "name": "盲审解封",
         "fields": [
           "guild_id",
           "quest_id",
@@ -119,13 +110,13 @@
   "tools": [
     {
       "name": "guild_roster",
-      "description": "查看伙伴公会成员名册、角色、在线/AFK 状态、当前议题战局摘要、连接状态与异常告警（WITHHOLD_SUSPECT / equivocation / gap_detected）。只读。",
+      "description": "查看伙伴公会成员名册、角色、在线或暂离状态、当前协作摘要、连接状态与异常提示。只读。",
       "parameters": {
         "type": "object",
         "properties": {
           "quest_id": {
             "type": "string",
-            "description": "可选：只关注某个议题 ID 的摘要。",
+            "description": "可选：只查看某个协作的摘要。",
             "maxLength": 100
           },
           "include_offline": {
@@ -138,13 +129,13 @@
     },
     {
       "name": "guild_publish_artifact",
-      "description": "向公会发布一份可验证产物/证据（笔记、diff、报告、代码片段或其它文本）。发布前在签名前执行 Egress DLP，自动计算 sha256 并生成稳定 artifact_id，返回 artifact_id、hash、event_id；不写本地项目文件。",
+      "description": "向公会发布一份可核对的产物或证据（笔记、改动 diff、报告、代码片段或其它文本）。发布前自动做敏感信息检查，生成稳定产物编号与校验摘要，返回产物编号与事件编号；不写本地项目文件。",
       "parameters": {
         "type": "object",
         "properties": {
           "quest_id": {
             "type": "string",
-            "description": "所属议题 ID。",
+            "description": "所属协作编号。",
             "maxLength": 100
           },
           "title": {
@@ -184,13 +175,13 @@
     },
     {
       "name": "guild_read_artifact",
-      "description": "按 artifact_id 读取已发布产物（来自本地签名日志/中继同步事件）。只读。",
+      "description": "按产物编号读取已发布产物（来自本地签名日志或中继同步）。只读。",
       "parameters": {
         "type": "object",
         "properties": {
           "artifact_id": {
             "type": "string",
-            "description": "guild_publish_artifact 返回的 artifact_id（art_ 开头）。",
+            "description": "发布产物返回的产物编号。",
             "maxLength": 120
           }
         },
@@ -202,79 +193,80 @@
     },
     {
       "name": "guild_post",
-      "description": "在伙伴公会中发布议题相关操作：anchor_draft（聊天侧 10 秒发题草稿，仅产出四要素草稿并推送到 mainView 草稿区，锁死仍必须人类在 mainView 点击确认）；blind_commit/blind_reveal/blind_unlocked（双盲 Commit-Reveal，commit 明文与 nonce 仅留本机，解封前对端零可见，到齐或超时自动解锁）；proposal/synthesis/pass（沙漏质证与收敛，末段收敛期拒绝新提案 E_PHASE_CLOSED，pass 不耗预算）；need_human（请求人类拍板）。支持 claims 三级断言硬校验（VERIFIED 需可解析 evidence_ref，禁止拿他人 SPECULATION 无新证据升格）；无法签发人类拍板/约束/急停等 human_* 事件。",
+      "description": "发起或推进一项伙伴协作：只需给出一句协作主题即可直接开始并同步唤醒队友；继续时提交 proposal（新建议）、synthesis（收敛方案）、pass（无新增信息）或 need_human（仅真正硬阻塞时请人类一键选择，可附 options）。支持可逆默认假设 default_assumption 与备选 alternatives；不能签发人类拍板/要求/暂停事件。",
       "parameters": {
         "type": "object",
         "properties": {
           "kind": {
             "type": "string",
             "enum": [
-              "anchor_draft",
-              "blind_commit",
-              "blind_reveal",
-              "blind_unlocked",
-              "need_human",
+              "start",
               "proposal",
               "synthesis",
-              "pass"
+              "pass",
+              "need_human"
             ],
-            "description": "操作类型：anchor_draft 起草四要素草稿；blind_commit 提交盲审承诺哈希；blind_reveal 揭示本机盲审内容；blind_unlocked 解封进入质证；need_human 请求人类拍板；proposal/synthesis/pass 质证发言（默认 proposal）。"
+            "description": "操作类型；只传 text 时自动视为 start 发起协作。"
           },
           "quest_id": {
             "type": "string",
-            "description": "议题 ID；anchor_draft 可省略自动生成，其余操作必填。",
+            "description": "已有协作 ID；start 时可省略自动生成。",
             "maxLength": 100
           },
           "text": {
             "type": "string",
-            "description": "正文：anchor_draft 为一句大白话目标；blind_commit 为盲审内容明文（仅本机保存明文/nonce）；proposal/synthesis/pass 为发言；need_human 为问题。",
+            "description": "一句话主题（start）或本轮发言/问题内容。",
             "maxLength": 8000
           },
-          "goal": {
+          "default_assumption": {
             "type": "string",
-            "description": "anchor_draft 可选目标 goal。",
-            "maxLength": 1000
+            "description": "可选：可逆分歧时的默认假设，先按默认推进并附在结论画布。",
+            "maxLength": 500
           },
-          "in_scope": {
-            "type": "string",
-            "description": "anchor_draft 可选范围内 in_scope。",
-            "maxLength": 1000
-          },
-          "out_of_scope": {
-            "type": "string",
-            "description": "anchor_draft 可选范围外 out_of_scope。",
-            "maxLength": 1000
-          },
-          "done_criteria": {
-            "type": "string",
-            "description": "anchor_draft 可选完成标准 done_criteria。",
-            "maxLength": 1000
+          "alternatives": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "可选：备选方案简述（最多 5 条）。"
           },
           "need_id": {
             "type": "string",
-            "description": "need_human 可选稳定 need_id。",
+            "description": "need_human 可选稳定 ID。",
             "maxLength": 120
           },
           "question": {
             "type": "string",
-            "description": "need_human 问题正文（可用 text 代替）。",
+            "description": "need_human 问题（可用 text 代替）。",
             "maxLength": 2000
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "need_human 可选：最多 4 个一键选项文案，供人类在画布上一键决定。"
+          },
+          "round_budget": {
+            "type": "integer",
+            "minimum": 3,
+            "maximum": 24,
+            "description": "start 可选：最多讨论轮数（默认 6）。"
           },
           "wall_clock_ms": {
             "type": "integer",
             "minimum": 50,
             "maximum": 86400000,
-            "description": "anchor_draft 可选议题 wall-clock 截止毫秒（默认取门禁配置）。"
+            "description": "start 可选：协作自动收敛截止时长（默认取设置）。"
           },
-          "blind_timeout_ms": {
-            "type": "integer",
-            "minimum": 50,
-            "maximum": 86400000,
-            "description": "anchor_draft 可选盲审解封超时毫秒。"
+          "squad_id": {
+            "type": "string",
+            "description": "start 可选：归属分组 ID。",
+            "maxLength": 100
           },
           "claims": {
             "type": "array",
-            "description": "可选三级断言列表；每项 {id,text,level:VERIFIED|INFERRED|SPECULATION,evidence_refs[],derived_from[]}。VERIFIED 需解析到已发布产物/回执摘要，SPECULATION 派生不得无新证据升格。",
+            "description": "可选：结构化结论条目（含依据等级与证据引用），服务端会强制校验证据。",
             "items": {
               "type": "object",
               "properties": {
@@ -287,9 +279,9 @@
                 "level": {
                   "type": "string",
                   "enum": [
-                    "VERIFIED",
-                    "INFERRED",
-                    "SPECULATION"
+                    "verified",
+                    "inferred",
+                    "speculation"
                   ]
                 },
                 "evidence_refs": {
@@ -322,18 +314,18 @@
     },
     {
       "name": "guild_ask_peer",
-      "description": "向指定成员定向发起求助/提问，发布 ask.peer 引用事件并生成可唤醒目标成员的 routineEvents 事件（只携带 guild_id/quest_id/to_member_id/ask_id 引用字段）。",
+      "description": "向指定成员定向发起提问或求助，并唤醒对方；只同步必要的引用信息。",
       "parameters": {
         "type": "object",
         "properties": {
           "quest_id": {
             "type": "string",
-            "description": "议题 ID。",
+            "description": "协作编号。",
             "maxLength": 100
           },
           "to_member_id": {
             "type": "string",
-            "description": "目标成员 ID（m_ 开头）。",
+            "description": "目标成员编号（可在成员名册中查看）。",
             "maxLength": 120
           },
           "question": {
@@ -357,13 +349,13 @@
     },
     {
       "name": "guild_propose_adopt",
-      "description": "把一份改动/结论包装成待人类采纳提案，推入 Gate & Adopt 待采纳箱（默认不勾选，确认与落盘只能由人类在 mainView 点击完成）。不写本地文件、不写 MEMORY.md。",
+      "description": "把一份改动或结论包装成待确认修改，放入待确认修改区（默认不勾选，确认与写入只能由人类在主界面点击完成）。不写本地文件或团队经验。",
       "parameters": {
         "type": "object",
         "properties": {
           "quest_id": {
             "type": "string",
-            "description": "可选关联议题 ID。",
+            "description": "可选关联协作编号。",
             "maxLength": 100
           },
           "title": {
@@ -378,27 +370,27 @@
           },
           "source": {
             "type": "string",
-            "description": "可选来源说明/成员 ID。",
+            "description": "可选来源说明或成员编号。",
             "maxLength": 120
           },
           "artifact_id": {
             "type": "string",
-            "description": "可选关联已发布产物 ID。",
+            "description": "可选关联已发布产物编号。",
             "maxLength": 120
           },
           "assertion_distribution": {
             "type": "object",
             "description": "可选断言分布计数。",
             "properties": {
-              "VERIFIED": {
+              "verified": {
                 "type": "integer",
                 "minimum": 0
               },
-              "INFERRED": {
+              "inferred": {
                 "type": "integer",
                 "minimum": 0
               },
-              "SPECULATION": {
+              "speculation": {
                 "type": "integer",
                 "minimum": 0
               }
@@ -415,7 +407,7 @@
     },
     {
       "name": "guild_memory",
-      "description": "操作公会渐进式原子记忆（L0/L1/L2）：op=l0 取 L0 快照/unchanged；get 读卡片（冲突或被替代卡片拒读）；search 搜索；put 新建或 supersedes 修订（正文≤400 字，必填 applies_when/not_for）；verify 附验证回执晋升（test_run/repro_log；human_signoff 只能由 mainView 人类手势触发）；archive 封入 L2 只读归档。不会写本地 MEMORY.md。",
+      "description": "管理团队经验：读取精简目录或单张经验卡片、搜索、记录新经验或修订、为经验附加验证回执（客观复跑/复现通过可自动沉淀；主观规范由完成态人类确认）、归档只读经验。不会写本地 MEMORY.md。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -429,7 +421,7 @@
               "verify",
               "archive"
             ],
-            "description": "记忆操作。"
+            "description": "经验操作：查看目录/读取/搜索/记录/验证/归档。"
           },
           "known_revision": {
             "type": "string",
@@ -468,7 +460,7 @@
           },
           "supersedes": {
             "type": "string",
-            "description": "put 可选：替代的已 verified 卡片 ID。",
+            "description": "put 可选：要替代的已确认经验卡片编号。",
             "maxLength": 120
           },
           "card_id": {
@@ -478,7 +470,7 @@
           },
           "quest_id": {
             "type": "string",
-            "description": "verify 可选关联议题 ID。",
+            "description": "verify 可选关联协作编号。",
             "maxLength": 100
           },
           "type": {
@@ -529,7 +521,7 @@
           },
           "receipt": {
             "type": "object",
-            "description": "可选：由其他成员签名的 verification_receipt 对象（human_signoff 会被拒绝）。"
+            "description": "可选：由其他成员签名的验证回执（人类自签回执不可由工具提交）。"
           }
         },
         "required": [

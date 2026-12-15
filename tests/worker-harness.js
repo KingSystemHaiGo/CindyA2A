@@ -92,25 +92,14 @@ function spawnWorker(dataDir, extraEnv = {}) {
 
 async function confirmAnchor(worker, opts = {}) {
   const questId = opts.questId || `q_${Math.random().toString(16).slice(2, 10)}`;
-  const anchor = opts.anchor || {
-    goal: opts.text || 'test quest', in_scope: opts.text || 'test quest',
-    out_of_scope: '与目标无关的改动', done_criteria: '给出可复现的验证结果与证据',
-  };
-  const payload = { quest_id: questId, anchor, round_budget: opts.roundBudget || 6 };
+  const text = opts.text || 'test quest';
+  const payload = { quest_id: questId, text, round_budget: opts.roundBudget || 6 };
   if (opts.wallClockMs !== undefined) payload.wall_clock_ms = opts.wallClockMs;
-  if (opts.blindTimeoutMs !== undefined) payload.blind_timeout_ms = opts.blindTimeoutMs;
-  const conf = await worker.rpc('human/confirmAnchor', { ...payload, gesture: gestureFor(payload) });
-  return { questId, anchor, conf, payload };
-}
-
-async function blindFlow(workerA, memberA, workerB = null, memberB = null, questId) {
-  // Both members commit then reveal. workerA is the quest issuer.
-  await workerA.rpc('tool/guild_post', { quest_id: questId, kind: 'blind_commit', text: 'A private review' });
-  if (workerB) await workerB.rpc('tool/guild_post', { quest_id: questId, kind: 'blind_commit', text: 'B private review' });
-  await workerA.rpc('tool/guild_post', { quest_id: questId, kind: 'blind_reveal' });
-  if (workerB) await workerB.rpc('tool/guild_post', { quest_id: questId, kind: 'blind_reveal' });
-  await waitFor(async () => (await workerA.rpc('state/snapshot', {})).quests.find((q) => q.quest_id === questId)?.phase === 'critique', 5000, 'A critique');
-  if (workerB) await waitFor(async () => (await workerB.rpc('state/snapshot', {})).quests.find((q) => q.quest_id === questId)?.phase === 'critique', 5000, 'B critique');
+  if (opts.squadId !== undefined) payload.squad_id = opts.squadId;
+  if (opts.defaultAssumption !== undefined) payload.default_assumption = opts.defaultAssumption;
+  if (opts.alternatives !== undefined) payload.alternatives = opts.alternatives;
+  const conf = await worker.rpc('quest/start', payload);
+  return { questId, anchor: { goal: text }, conf, payload };
 }
 
 async function setupDualGuild(relayOpts = {}) {
@@ -150,4 +139,4 @@ async function setupDualGuild(relayOpts = {}) {
   };
 }
 
-module.exports = { spawnWorker, gestureFor, waitFor, wait, confirmAnchor, blindFlow, setupDualGuild, WORKER_PATH };
+module.exports = { spawnWorker, gestureFor, waitFor, wait, confirmAnchor, setupDualGuild, WORKER_PATH };

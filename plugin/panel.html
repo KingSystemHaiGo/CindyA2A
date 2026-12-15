@@ -8,24 +8,26 @@
 </head>
 <body class="panel-view">
   <div class="panel-card">
-    <div class="panel-title-row">
+    <div class="panel-head">
       <span class="guild-mark" id="panel-guild-mark">公</span>
-      <div class="profile-text">
+      <div class="panel-head-text">
         <strong id="panel-guild-name">伙伴公会</strong>
-        <span class="conn-label"><i class="conn-dot" id="panel-conn-dot"></i><span id="panel-connection">本地模式</span></span>
+        <span class="conn-label"><i class="conn-dot" id="panel-conn-dot"></i><span id="panel-connection">本机模式</span></span>
       </div>
       <button class="icon-btn" id="panel-open-main" title="打开伙伴公会" aria-label="打开伙伴公会">↗</button>
     </div>
     <div class="panel-section">
-      <div class="panel-muted">出战伙伴</div>
-      <div id="panel-partners" class="panel-partners"><div class="panel-muted">尚未连接伙伴</div></div>
+      <div class="panel-section-title" id="panel-partners-title">出战伙伴</div>
+      <div id="panel-partners"><div class="panel-muted">尚未连接伙伴</div></div>
     </div>
     <div class="panel-section">
-      <div class="panel-partner-row"><span class="status-dot online"></span><span id="panel-quests">攻坚中：0</span></div>
-      <div class="panel-partner-row"><span class="status-dot thinking"></span><span id="panel-inbox">待办：0</span></div>
-      <div class="panel-partner-row"><span class="status-dot afk"></span><span id="panel-routine">自动唤醒：未绑定</span></div>
+      <div class="panel-line"><span class="status-dot online"></span><span id="panel-quests">进行中：0</span></div>
+      <div class="panel-line"><span class="status-dot thinking"></span><span id="panel-changes">待确认：0</span></div>
+      <div class="panel-line"><span class="status-dot afk"></span><span id="panel-inbox">待决定：0</span></div>
+      <div class="panel-line"><span class="dot" id="panel-routine-dot"></span><span id="panel-routine">自动响应：未绑定</span></div>
     </div>
   </div>
+  <script src="/ui/i18n.js"></script>
   <script src="/ui/common.js"></script>
   <script src="/ui/panel-ui.js"></script>
 </body>

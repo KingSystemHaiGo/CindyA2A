@@ -1,6 +1,6 @@
-# CindyA2A 伙伴公会 — M2A（中继 + 核心协议与安全引擎）
+# CindyA2A 伙伴公会 — v2.1（M3.6 精简重构 + Cindy 原生体验）
 
-本仓库对应已封板的《CindyA2A 伙伴公会 P1+P2 技术契约 v2.0（终稿）》（`docs/spec-v2.0.md`），已完成 M2A 引擎层、M2B 插件接线与 M3 P2 全量接线/自动化测试/干净 Forge 打包。
+本仓库对应已封板的《CindyA2A 伙伴公会 P1+P2 技术契约 v2.0（终稿）》（`docs/spec-v2.0.md`），并已完成 M3.6 / v3.0 流程瘦身与产品化重构：一句话题直接开局、可逆默认假设推进、硬阻塞一键决定、客观验证自动沉淀团队经验、Cindy 原生扁平四栏界面与完整双语产品文案；全部安全底线（签名收口、人类手势、DLP、隔离、防藏包/分叉、L0/L1/Epoch）保持通过。
 
 ## 目录结构
 
@@ -24,14 +24,15 @@ CindyA2A/
 │  │  ├─ dlp.js                    # Egress DLP（归一化/解码/高熵豁免/分片复检）
 │  │  ├─ quarantine.js             # Ingress Quarantine
 │  │  ├─ governor.js               # 配额/冷却/因果深度/idle_suspect→AFK/法定人数
-│  │  ├─ state-machine.js          # P2 状态机 reducer（盲审、沙漏三段、人类干预）
+│  │  ├─ state-machine.js          # v3.0 状态机 reducer（直接协作、三段轮次、硬阻塞一键决定、自动收敛）
 │  │  ├─ assertions.js             # 三级断言硬校验
 │  │  ├─ receipts.js               # verification_receipt 绑定校验与双轨晋升
 │  │  └─ memory.js                 # L0/L1/L2 原子记忆、Epoch 冻结、suppression delta
 │  ├─ node/
 │  │  ├─ identity-store.js         # 宿主 /secrets 优先，回落 Worker 私有 0600 文件
 │  │  └─ index.js                  # Node 侧核心聚合导出
-│  └─ tests/                       # node:test 自动化测试（含红队反例）
+├─ tests/                       # node:test 自动化测试（含红队反例与 v3.0 静态断言）
+├─ docs/screenshots/            # 无头 Chrome 真实渲染截图（不打进 .cindy 包）
 ├─ package.json                    # 根级统一 `npm test`
 └─ README.md
 ```
@@ -74,7 +75,7 @@ curl -X POST http://127.0.0.1:8787/admin/token \
 6. **`seen_heads` 防藏包**：事件携带本机已知 head 映射，收到后交叉比对，发现“别人见过、自己未见”即记录 `WITHHOLD_SUSPECT` 并调度 `pull` 修复；真实中继测试用可配置 `streamVisible` 模拟保留策略隐藏，验证 A 能检出 B 流被藏。
 7. **DLP 归一化/解码/高熵豁免**：NFKC、去零宽、空白/分隔符压缩、base64/hex/percent/HTML 实体/`\x`/`\u` 解码（递归 2 层）；对压缩后文本匹配禁用词，破解空格/连字符/零宽拆分；公开的 64 位 sha256 / 43 位 base64url 高熵标识在密钥启发式扫描中豁免，但显式密钥模式仍命中；`scanFragments` 对分片拼接复检。
 8. **中继限制**：默认每成员每分钟 120 次发布（可配）、最大帧 1 MiB、最大事件 128 KiB（可配），超限返回 `E_RATE_LIMITED (retryable)` 或 `E_FRAME_TOO_LARGE`。每流内存保留窗口默认 1 万条，超出只裁剪内存回放窗口（WAL 保留全量），旧缺口会以 `gap_detected` 暴露并可用签名日志包补齐。
-9. **P2 骨架无 UI 依赖**：状态机纯函数 `reduce(state,event)`；断言/回执/记忆/配额/隔离均为纯数据模块，可直接在 Node 单测驱动，M2B 只需接宿主工具与视图。
+9. **v3.0 精简协作流**：取消盲审与四要素锁死表单；一句主题即进入 active 协作，结论画布承载 summary / artifact / default_assumption / alternatives[]；只有真正硬阻塞才进入 awaiting_human 并给出最多 4 个一键选项；轮次耗尽或截止时间到达自动收敛。全部安全不变量与防藏包/分叉验证保持不变。
 
 ## 自动化测试覆盖
 

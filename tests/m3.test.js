@@ -9,7 +9,7 @@ const {
   Identity, jcsHash, tmpDir,
 } = require('./helpers');
 const {
-  spawnWorker, gestureFor, wait, waitFor, confirmAnchor, blindFlow, setupDualGuild,
+  spawnWorker, gestureFor, wait, waitFor, confirmAnchor, setupDualGuild,
 } = require('./worker-harness');
 
 function listZipEntries(buf) {
@@ -44,75 +44,51 @@ function signReceiptFor(clientId, memberId, card, extra = {}) {
   return clientId.signReceipt(fields, { memberId });
 }
 
-test('M3 dual-worker real relay: quest -> remote absorption/routineEvents -> blind commit-reveal -> claims/hourglass/wall-clock', async () => {
+test('M3 v3 dual-worker real relay: one-sentence start -> remote absorption/routineEvents -> claims/hourglass/wall-clock/canvas', async () => {
   const g = await setupDualGuild();
   try {
     const aId = g.aInfo.member_id, bId = g.bInfo.member_id;
     const questId = 'q_p2_dual';
     const { conf } = await confirmAnchor(g.A, {
-      questId, text: 'overlay shield mechanic', wallClockMs: 5000, blindTimeoutMs: 5000,
+      questId, text: 'overlay shield mechanic', wallClockMs: 5000,
+      defaultAssumption: 'shield absorbs one hit', alternatives: ['shield blocks all damage'],
     });
-    assert.equal(conf.quest.phase, 'blind_commit');
-    assert.ok(conf.quest.epoch_id, 'anchor.locked must freeze L0 epoch');
-    await waitFor(async () => (await g.B.rpc('state/snapshot', {})).quests.find((q) => q.quest_id === questId)?.phase === 'blind_commit', 5000, 'B absorbs quest lock');
+    assert.equal(conf.quest.phase, 'active');
+    assert.ok(conf.quest.epoch_id, 'quest start must freeze L0 epoch');
+    await waitFor(async () => (await g.B.rpc('state/snapshot', {})).quests.find((q) => q.quest_id === questId)?.phase === 'active', 5000, 'B absorbs quest start');
     await waitFor(() => g.B.routineEvents().some((e) => e.type === 'quest.created' && e.data.quest_id === questId), 5000, 'B remote quest.created routine');
     const bQuestCreated = g.B.routineNotes().find((n) => n.event.type === 'quest.created' && n.event.data.quest_id === questId);
-    assert.match(bQuestCreated.attrs.next_action, /blind_commit/);
-    assert.equal(bQuestCreated.attrs.quest_state.phase, 'blind_commit');
+    assert.match(bQuestCreated.attrs.next_action, /start_collaboration/);
+    assert.equal(bQuestCreated.attrs.quest_state.phase, 'active');
     assert.ok(Array.isArray(bQuestCreated.attrs.suppressed_card_ids));
-    // Publisher never receives its own routine wake.
     assert.equal(g.A.routineEvents().some((e) => e.type === 'quest.created' && e.data.quest_id === questId), false);
-    // Remote B snapshot includes full quest state and commits/reveals progress.
     const bSnap0 = await g.B.rpc('state/snapshot', {});
-    assert.ok(bSnap0.quests.find((q) => q.quest_id === questId).participants.includes(aId));
-    assert.ok(bSnap0.quests.find((q) => q.quest_id === questId).participants.includes(bId));
+    const bq0 = bSnap0.quests.find((q) => q.quest_id === questId);
+    assert.ok(bq0.participants.includes(aId));
+    assert.ok(bq0.participants.includes(bId));
+    assert.equal(bq0.conclusion.default_assumption, 'shield absorbs one hit');
+    assert.deepEqual(bq0.conclusion.alternatives, ['shield blocks all damage']);
 
-    // Blind commit: plaintext and nonce stay local; relay only sees commitment.
-    const commitA = await g.A.rpc('tool/guild_post', { quest_id: questId, kind: 'blind_commit', text: 'A_SECRET_REVIEW' });
-    assert.equal(commitA.ok, true);
-    assert.equal(commitA.commitment.length, 64);
-    assert.equal(JSON.stringify(commitA).includes('A_SECRET_REVIEW'), false);
-    await waitFor(async () => (await g.B.rpc('state/snapshot', {})).quests.find((q) => q.quest_id === questId)?.commits_count === 1, 5000, 'B sees A commitment');
-    const bSnapCommit = await g.B.rpc('state/snapshot', {});
-    assert.equal(bSnapCommit.quests.find((q) => q.quest_id === questId).reveals_count, 0);
-    assert.equal(JSON.stringify(bSnapCommit).includes('A_SECRET_REVIEW'), false, 'blind commit plaintext must not reach peer before reveal');
-    const relayEvents = [...g.server.relay.streams.values()].flatMap((stream) => [...stream.values()].flat());
-    const commitEv = relayEvents.find((e) => e.type === 'blind.commit' && e.member_id === aId);
-    assert.ok(commitEv);
-    assert.deepEqual(Object.keys(commitEv.payload).sort(), ['commitment', 'quest_id']);
-    const stateFileA = JSON.parse(fs.readFileSync(path.join(g.dirA, 'state.json'), 'utf8'));
-    const localCommitEv = stateFileA.events.find((e) => e.type === 'blind.commit' && e.member_id === aId);
-    assert.deepEqual(Object.keys(localCommitEv.payload).sort(), ['commitment', 'quest_id']);
-    // B commits, both reveal; auto unlock when all revealed (issuer A).
-    await g.B.rpc('tool/guild_post', { quest_id: questId, kind: 'blind_commit', text: 'B_SECRET_REVIEW' });
-    await waitFor(async () => (await g.A.rpc('state/snapshot', {})).quests.find((q) => q.quest_id === questId)?.commits_count === 2, 5000, 'A sees both commitments');
-    await g.A.rpc('tool/guild_post', { quest_id: questId, kind: 'blind_reveal' });
-    await waitFor(async () => (await g.B.rpc('state/snapshot', {})).quests.find((q) => q.quest_id === questId)?.reveals_count === 1, 5000, 'B sees A reveal');
-    await g.B.rpc('tool/guild_post', { quest_id: questId, kind: 'blind_reveal' });
-    await waitFor(async () => (await g.A.rpc('state/snapshot', {})).quests.find((q) => q.quest_id === questId)?.phase === 'critique', 5000, 'A auto unlocked');
-    await waitFor(async () => (await g.B.rpc('state/snapshot', {})).quests.find((q) => q.quest_id === questId)?.phase === 'critique', 5000, 'B absorbs blind.unlocked');
-    await waitFor(() => g.B.routineEvents().some((e) => e.type === 'blind.unlocked' && e.data.quest_id === questId), 5000, 'B blind.unlocked routine');
-    assert.equal(g.A.routineEvents().some((e) => e.type === 'blind.unlocked'), false, 'issuer does not wake itself');
-
-    // Artifact + claims hard validation.
-    const art = await g.A.rpc('tool/guild_publish_artifact', { quest_id: questId, title: 'Evidence', content: 'Shield absorbs one hit.' });
+    // Artifact settles into conclusion canvas and syncs to peer.
+    const art = await g.A.rpc('tool/guild_publish_artifact', { quest_id: questId, title: 'Evidence', kind: 'diff', content: 'Shield absorbs one hit.', summary: 'Shield diff' });
     await waitFor(async () => (await g.B.rpc('state/snapshot', {})).artifacts.some((a) => a.artifact_id === art.artifact_id), 5000, 'B receives artifact');
+    await waitFor(async () => (await g.B.rpc('state/snapshot', {})).quests.find((q) => q.quest_id === questId)?.conclusion?.artifact?.artifact_id === art.artifact_id, 5000, 'B canvas includes artifact');
+
+    // Claims hard validation.
     const validClaim = { id: 'c_valid', text: 'Shield absorbs one hit', level: 'VERIFIED', evidence_refs: [{ id: art.artifact_id, digest: art.hash }], derived_from: [] };
     const p1 = await g.A.rpc('tool/guild_post', { quest_id: questId, kind: 'proposal', text: 'proposal one', claims: [validClaim] });
     assert.equal(p1.ok, true);
     assert.equal(p1.claims_count, 1);
+    assert.equal(p1.state.rounds_used, 1);
     await waitFor(async () => (await g.B.rpc('state/snapshot', {})).quests.find((q) => q.quest_id === questId)?.claims?.some((c) => c.id === 'c_valid'), 5000, 'B stores synced claim');
-    // No-evidence VERIFIED rejected.
     await assert.rejects(() => g.A.rpc('tool/guild_post', {
       quest_id: questId, kind: 'proposal', text: 'bad verified',
       claims: [{ id: 'c_bad1', text: 'unsupported', level: 'VERIFIED', evidence_refs: [], derived_from: [] }],
     }), (e) => e.code === 'E_EVIDENCE_INVALID');
-    // Evidence digest mismatch rejected.
     await assert.rejects(() => g.A.rpc('tool/guild_post', {
       quest_id: questId, kind: 'proposal', text: 'bad digest',
       claims: [{ id: 'c_bad2', text: 'bad digest', level: 'VERIFIED', evidence_refs: [{ id: art.artifact_id, digest: '0'.repeat(64) }] }],
     }), (e) => e.code === 'E_EVIDENCE_INVALID');
-    // B publishes a SPECULATION claim; A cannot upgrade it to VERIFIED without direct evidence.
     const pB = await g.B.rpc('tool/guild_post', {
       quest_id: questId, kind: 'proposal', text: 'speculation from B',
       claims: [{ id: 'spec_B', text: 'maybe reflect crits', level: 'SPECULATION', evidence_refs: [], derived_from: [] }],
@@ -123,79 +99,87 @@ test('M3 dual-worker real relay: quest -> remote absorption/routineEvents -> bli
       quest_id: questId, kind: 'proposal', text: 'illegal upgrade',
       claims: [{ id: 'c_up_bad', text: 'reflects crits', level: 'VERIFIED', evidence_refs: [], derived_from: ['spec_B'] }],
     }), (e) => e.code === 'E_ASSERTION_UPGRADE');
-    // pass does not consume round budget.
-    const beforePassSnap = await g.A.rpc('state/snapshot', {});
-    const beforePass = beforePassSnap.quests.find((q) => q.quest_id === questId);
+    const beforePass = (await g.A.rpc('state/snapshot', {})).quests.find((q) => q.quest_id === questId);
     const passRes = await g.A.rpc('tool/guild_post', { quest_id: questId, kind: 'pass', text: 'nothing new' });
     assert.equal(passRes.state.rounds_used, beforePass.rounds_used);
-    // Valid upgraded claim with new direct evidence is accepted.
     const p3 = await g.A.rpc('tool/guild_post', {
       quest_id: questId, kind: 'proposal', text: 'verified reflection',
       claims: [{ id: 'c_ok_up', text: 'reflects crit with evidence', level: 'VERIFIED', evidence_refs: [{ id: art.artifact_id, digest: art.hash }], derived_from: ['spec_B'] }],
     });
     assert.equal(p3.ok, true);
-    // Round exhaustion: currently rounds_used=3; add one more proposal -> 4, then convergence round 5 rejects proposal.
-    const p4 = await g.A.rpc('tool/guild_post', { quest_id: questId, kind: 'proposal', text: 'last falsification proposal' });
+    const p4 = await g.A.rpc('tool/guild_post', { quest_id: questId, kind: 'proposal', text: 'last falsification proposal', default_assumption: 'shield absorbs one hit', alternatives: ['shield blocks all damage', 'shield reflects'] });
     assert.equal(p4.ok, true);
     assert.equal(p4.state.rounds_used, 4);
     assert.equal(p4.state.stage, 'falsification');
     await assert.rejects(() => g.A.rpc('tool/guild_post', { quest_id: questId, kind: 'proposal', text: 'too late' }), (e) => e.code === 'E_PHASE_CLOSED');
-    // Synthesis allowed in convergence; second synthesis exhausts budget -> draft_report.
-    const sy1 = await g.A.rpc('tool/guild_post', { quest_id: questId, kind: 'synthesis', text: 'synthesis 1' });
+    // Convergence: synthesis updates final canvas summary/default/alternatives, budget exhaustion auto resolves.
+    const sy1 = await g.A.rpc('tool/guild_post', { quest_id: questId, kind: 'synthesis', text: 'synthesis 1', default_assumption: 'shield absorbs one hit', alternatives: ['shield reflects'] });
     assert.equal(sy1.ok, true);
     assert.equal(sy1.state.round, 5);
     const sy2 = await g.A.rpc('tool/guild_post', { quest_id: questId, kind: 'synthesis', text: 'synthesis 2' });
     assert.equal(sy2.ok, true);
-    assert.equal(sy2.state.phase, 'draft_report');
-    await waitFor(async () => (await g.B.rpc('state/snapshot', {})).quests.find((q) => q.quest_id === questId)?.phase === 'draft_report', 5000, 'B receives draft_report');
-    // B received round.advanced only for its own turn (A proposals targeting B).
+    assert.equal(sy2.state.phase, 'resolved');
+    const aFinal = (await g.A.rpc('state/snapshot', {})).quests.find((q) => q.quest_id === questId);
+    assert.equal(aFinal.conclusion.summary, 'synthesis 2');
+    assert.equal(aFinal.conclusion.default_assumption, 'shield absorbs one hit');
+    assert.deepEqual(aFinal.conclusion.alternatives, ['shield reflects']);
+    assert.equal(aFinal.conclusion.artifact.artifact_id, art.artifact_id);
+    assert.equal(aFinal.conclusion.status, 'ready');
+    await waitFor(async () => {
+      const sq = (await g.B.rpc('state/snapshot', {})).quests.find((q) => q.quest_id === questId);
+      return sq && sq.phase === 'resolved' && sq.conclusion && sq.conclusion.summary === 'synthesis 2';
+    }, 5000, 'B receives auto-converged resolved canvas');
+    const bFinal = (await g.B.rpc('state/snapshot', {})).quests.find((q) => q.quest_id === questId);
+    assert.equal(bFinal.conclusion.artifact.artifact_id, art.artifact_id);
+    await assert.rejects(() => g.A.rpc('tool/guild_post', { quest_id: questId, kind: 'proposal', text: 'after finish' }), (e) => e.code === 'E_QUEST_FINISHED');
     const roundNotes = g.B.routineNotes().filter((n) => n.event.type === 'round.advanced' && n.event.data.quest_id === questId);
     assert.ok(roundNotes.length >= 1);
     for (const n of roundNotes) {
       assert.equal(n.event.data.to_member_id, bId);
       assert.equal(n.event.data.next_member, bId);
-      assert.ok(n.attrs.next_action.includes('critique_round'));
+      assert.ok(n.attrs.next_action.includes('next_turn'));
     }
 
-    // Wall-clock deadline on a second quest (issuer A publishes draft.report; B receives human.needed + awaits human).
+    // Wall-clock deadline auto-converges on a second quest (no foreground action-needed noise).
     const wallQuest = 'q_wall_clock';
-    await confirmAnchor(g.A, { questId: wallQuest, text: 'wall clock quest', wallClockMs: 1400, blindTimeoutMs: 5000 });
-    await waitFor(async () => (await g.B.rpc('state/snapshot', {})).quests.some((q) => q.quest_id === wallQuest && q.phase === 'blind_commit'), 5000, 'B wall quest lock');
-    await blindFlow(g.A, aId, g.B, bId, wallQuest);
+    await confirmAnchor(g.A, { questId: wallQuest, text: 'wall clock quest', wallClockMs: 400 });
+    await waitFor(async () => (await g.B.rpc('state/snapshot', {})).quests.some((q) => q.quest_id === wallQuest && q.phase === 'active'), 5000, 'B absorbs wall quest');
     const aWall = (await g.A.rpc('state/snapshot', {})).quests.find((q) => q.quest_id === wallQuest);
     const waitMs = Math.max(0, (aWall.deadline_at || 0) - Date.now() + 120);
     if (waitMs > 0) await wait(waitMs);
     await g.A.rpc('state/snapshot', {});
-    await waitFor(async () => (await g.B.rpc('state/snapshot', {})).quests.find((q) => q.quest_id === wallQuest)?.phase === 'awaiting_human', 5000, 'B absorbs wall-clock deadline');
-    const bDeadlineNote = await waitFor(() => g.B.routineNotes().find((n) => n.event.type === 'human.needed' && n.event.data.quest_id === wallQuest && n.event.data.need_id === `deadline:${wallQuest}`), 5000, 'B deadline human.needed routine');
-    assert.match(bDeadlineNote.attrs.next_action, /human_decision/);
-    await assert.rejects(() => g.A.rpc('tool/guild_post', { quest_id: wallQuest, kind: 'proposal', text: 'after deadline' }), (e) => e.code === 'E_DEADLINE_REACHED');
+    await waitFor(async () => (await g.B.rpc('state/snapshot', {})).quests.find((q) => q.quest_id === wallQuest)?.phase === 'resolved', 5000, 'B absorbs wall-clock auto resolution');
+    const aWallFinal = (await g.A.rpc('state/snapshot', {})).quests.find((q) => q.quest_id === wallQuest);
+    assert.equal(aWallFinal.conclusion.status, 'ready');
+    await assert.rejects(() => g.A.rpc('tool/guild_post', { quest_id: wallQuest, kind: 'proposal', text: 'after deadline' }), (e) => e.code === 'E_QUEST_FINISHED');
 
     // Third quest exercises all remaining remote routine types (ask.peer / human.decision / human.constraint / human.needed).
     const qR = 'q_routine_matrix';
-    await confirmAnchor(g.A, { questId: qR, text: 'routine matrix quest', wallClockMs: 60000, blindTimeoutMs: 5000 });
-    await waitFor(async () => (await g.B.rpc('state/snapshot', {})).quests.some((q) => q.quest_id === qR && q.phase === 'blind_commit'), 5000, 'B qR lock');
-    await blindFlow(g.A, aId, g.B, bId, qR);
-    const need = await g.A.rpc('tool/guild_post', { quest_id: qR, kind: 'need_human', text: 'pick a rule' });
+    await confirmAnchor(g.A, { questId: qR, text: 'routine matrix quest', wallClockMs: 60000 });
+    await waitFor(async () => (await g.B.rpc('state/snapshot', {})).quests.some((q) => q.quest_id === qR && q.phase === 'active'), 5000, 'B qR start');
+    const ask = await g.A.rpc('tool/guild_ask_peer', { quest_id: qR, to_member_id: bId, question: 'help with edge case' });
+    assert.equal(ask.ok, true);
+    const need = await g.A.rpc('tool/guild_post', { quest_id: qR, kind: 'need_human', text: 'pick a rule', options: ['rule A', 'rule B'] });
     assert.equal(need.ok, true);
     await waitFor(() => g.B.routineEvents().some((e) => e.type === 'human.needed' && e.data.need_id === need.need_id), 5000, 'B human.needed');
     const decP = { quest_id: qR, target: need.need_id, resolution: 'rule A' };
     const dec = await g.A.rpc('human/decision', { ...decP, gesture: gestureFor(decP) });
     assert.equal(dec.ok, true);
+    await waitFor(() => g.B.routineEvents().some((e) => e.type === 'human.decision' && e.data.quest_id === qR), 5000, 'B human.decision');
     const conP = { quest_id: qR, constraint: 'no crit chain' };
     const con = await g.A.rpc('human/constraint', { ...conP, gesture: gestureFor(conP) });
     assert.equal(con.ok, true);
-    const ask = await g.A.rpc('tool/guild_ask_peer', { quest_id: qR, to_member_id: bId, question: 'help with edge case' });
-    assert.equal(ask.ok, true);
+    await waitFor(() => g.B.routineEvents().some((e) => e.type === 'human.constraint' && e.data.quest_id === qR), 5000, 'B human.constraint');
+    await g.A.rpc('tool/guild_post', { quest_id: qR, kind: 'proposal', text: 'proposal after decision' });
     await waitFor(() => {
-      const types = new Set(g.B.routineEvents().map((e) => e.type));
-      return ['human.decision', 'human.constraint', 'ask.peer'].every((t) => types.has(t));
-    }, 5000, 'B remaining routine types');
+      const types = new Set(g.B.routineEvents().filter((e) => e.data.quest_id === qR || e.data.need_id === need.need_id).map((e) => e.type));
+      return ['quest.created', 'round.advanced', 'ask.peer', 'human.needed', 'human.decision', 'human.constraint'].every((t) => types.has(t));
+    }, 5000, 'B all remote routine types');
     const allTypes = new Set(g.B.routineEvents().map((e) => e.type));
-    for (const t of ['quest.created', 'blind.unlocked', 'round.advanced', 'ask.peer', 'human.needed', 'human.decision', 'human.constraint']) {
+    for (const t of ['quest.created', 'round.advanced', 'ask.peer', 'human.needed', 'human.decision', 'human.constraint']) {
       assert.ok(allTypes.has(t), `B should receive remote routine type ${t}`);
     }
-    // A (publisher) must not receive its own ask.peer/human.* routine wakes.
+    assert.equal(allTypes.has('blind.unlocked'), false, 'no blind-review routine type');
     const aTypes = new Set(g.A.routineEvents().map((e) => e.type));
     assert.equal(aTypes.has('ask.peer'), false);
     assert.equal(aTypes.has('human.decision'), false);
@@ -203,79 +187,90 @@ test('M3 dual-worker real relay: quest -> remote absorption/routineEvents -> bli
   } finally { await g.close(); }
 });
 
-test('M3 chat-side 10-second draft entry: guild_post anchor_draft only drafts; locking still requires mainView human gesture', async () => {
-  const dir = tmpDir('cindy-m3-draft-');
+test('M3 v3 zero-form start: one-sentence guild_post starts active collaboration; DLP and safety gates still apply', async () => {
+  const dir = tmpDir('cindy-m3-start-');
   const w = spawnWorker(dir);
   try {
     await w.rpc('identity/bootstrapLocal', {});
-    const before = JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8')).events.length;
-    const draft = await w.rpc('tool/guild_post', {
-      kind: 'anchor_draft', text: 'add overload shield mechanic',
-      in_scope: 'combat system', out_of_scope: 'UI redesign', done_criteria: 'unit tests and playable check',
+    const started = await w.rpc('tool/guild_post', {
+      text: 'add overload shield mechanic',
+      default_assumption: 'shield absorbs one hit', alternatives: ['shield blocks all damage'],
     });
-    assert.equal(draft.ok, true);
-    assert.equal(draft.kind, 'anchor_draft');
-    assert.equal(draft.draft_only, true);
-    assert.equal(draft.requires_human_confirm, true);
-    assert.equal(draft.anchor.goal, 'add overload shield mechanic');
-    assert.equal(draft.anchor.done_criteria, 'unit tests and playable check');
+    assert.equal(started.ok, true);
+    assert.equal(started.kind, 'start');
+    assert.ok(started.quest_id);
+    assert.equal(started.quest.phase, 'active');
+    assert.equal(started.quest.topic, 'add overload shield mechanic');
+    assert.equal(started.conclusion.default_assumption, 'shield absorbs one hit');
+    assert.deepEqual(started.conclusion.alternatives, ['shield blocks all damage']);
     const snap = await w.rpc('state/snapshot', {});
-    const q = snap.quests.find((x) => x.quest_id === draft.quest_id);
-    assert.equal(q.phase, 'anchor_draft');
-    assert.equal(q.draft.goal, 'add overload shield mechanic');
-    const stateDoc = JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8'));
-    assert.equal(stateDoc.events.length, before, 'anchor_draft must not sign/lock any event');
-    // Agent cannot lock the draft via tool operations.
-    await assert.rejects(() => w.rpc('tool/guild_post', { quest_id: draft.quest_id, kind: 'need_human', text: 'jump phase' }), (e) => e.code === 'E_STATE_TRANSITION');
-    // DLP applies to the draft too.
-    await assert.rejects(() => w.rpc('tool/guild_post', { kind: 'anchor_draft', text: 'C:\\Users\\alice\\.ssh\\id_rsa' }), (e) => e.code === 'E_DLP_BLOCKED');
-    // Human in mainView confirms the draft (worker gesture validation proves the gate).
-    const payload = { quest_id: draft.quest_id, anchor: draft.anchor, round_budget: 6 };
-    const conf = await w.rpc('human/confirmAnchor', { ...payload, gesture: gestureFor(payload) });
-    assert.equal(conf.ok, true);
-    assert.equal(conf.quest.phase, 'blind_commit');
-    assert.ok(conf.quest.epoch_id);
+    const q = snap.quests.find((x) => x.quest_id === started.quest_id);
+    assert.equal(q.phase, 'active');
+    assert.equal(q.topic, 'add overload shield mechanic');
+    // Agent can immediately contribute without any human confirmation step.
+    const prop = await w.rpc('tool/guild_post', { quest_id: started.quest_id, kind: 'proposal', text: 'overload shield first pass' });
+    assert.equal(prop.ok, true);
+    assert.equal(prop.state.rounds_used, 1);
+    // DLP still applies at the entry.
+    await assert.rejects(() => w.rpc('tool/guild_post', { text: 'C:\\Users\\alice\\.ssh\\id_rsa' }), (e) => e.code === 'E_DLP_BLOCKED');
+    await assert.rejects(() => w.rpc('tool/guild_post', { text: '' }), (e) => e.code === 'E_INVALID_ARGS');
+    // Old draft/anchor method names are gone.
+    await assert.rejects(() => w.rpc('ui/questDraft', { text: 'x' }), (e) => e.code === 'E_METHOD_NOT_FOUND');
+    await assert.rejects(() => w.rpc('human/confirmAnchor', { quest_id: 'x' }), (e) => e.code === 'E_METHOD_NOT_FOUND');
   } finally {
     await w.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('M3 blind timeout auto-unlock, need_human tool + human decision/constraint, remote routine matrix', async () => {
-  const dir = tmpDir('cindy-m3-blind-');
+test('M3 v3 need_human one-tap options, default assumption promotion, human decision/constraint, gesture gate', async () => {
+  const dir = tmpDir('cindy-m3-human-');
   const w = spawnWorker(dir);
   try {
     await w.rpc('identity/bootstrapLocal', {});
-    // Confirm with short blind timeout; only commit (no reveal) -> timeout auto unlocks.
-    const q = await confirmAnchor(w, { questId: 'q_timeout', text: 'timeout quest', blindTimeoutMs: 180, wallClockMs: 60000 });
-    assert.equal(q.conf.quest.phase, 'blind_commit');
-    await w.rpc('tool/guild_post', { quest_id: 'q_timeout', kind: 'blind_commit', text: 'secret timeout review' });
-    const stateFile = JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8'));
-    const ev = stateFile.events.find((e) => e.type === 'blind.commit' && e.payload.commitment);
-    assert.deepEqual(Object.keys(ev.payload).sort(), ['commitment', 'quest_id']);
-    const rawState = fs.readFileSync(path.join(dir, 'state.json'), 'utf8');
-    // Local blind secret is stored locally (allowed) but the signed event payload has no plaintext.
-    assert.equal(JSON.stringify(ev).includes('secret timeout review'), false);
-    assert.ok(rawState.includes('secret timeout review'));
-    await wait(240);
-    const snap = await w.rpc('state/snapshot', {});
-    assert.equal(snap.quests.find((x) => x.quest_id === 'q_timeout').phase, 'critique');
-
-    // Tool need_human + human decision/constraint on a fresh quest.
-    const q2 = await confirmAnchor(w, { questId: 'q_human', text: 'human quest', blindTimeoutMs: 5000, wallClockMs: 60000 });
-    await w.rpc('tool/guild_post', { quest_id: 'q_human', kind: 'blind_commit', text: 'review' });
-    await w.rpc('tool/guild_post', { quest_id: 'q_human', kind: 'blind_reveal' });
-    await waitFor(async () => (await w.rpc('state/snapshot', {})).quests.find((x) => x.quest_id === 'q_human')?.phase === 'critique', 5000, 'q_human critique');
-    const need = await w.rpc('tool/guild_post', { quest_id: 'q_human', kind: 'need_human', text: 'which rule?' });
+    const started = await w.rpc('tool/guild_post', {
+      kind: 'start', quest_id: 'q_human', text: 'human quest',
+      default_assumption: 'default shield rule', alternatives: ['block all', 'reflect'],
+    });
+    assert.equal(started.quest.phase, 'active');
+    const need = await w.rpc('tool/guild_post', {
+      quest_id: 'q_human', kind: 'need_human', text: 'which rule?', options: ['rule A', 'rule B'],
+    });
     assert.equal(need.ok, true);
     assert.ok(need.need_id);
+    const waiting = (await w.rpc('state/snapshot', {})).quests.find((x) => x.quest_id === 'q_human');
+    assert.equal(waiting.phase, 'awaiting_human');
+    assert.deepEqual(waiting.needs_human[0].options, ['rule A', 'rule B']);
+    assert.equal(waiting.conclusion.pending_decision.question, 'which rule?');
+    assert.deepEqual(waiting.conclusion.pending_decision.options, ['rule A', 'rule B']);
+    await assert.rejects(() => w.rpc('tool/guild_post', { quest_id: 'q_human', kind: 'proposal', text: 'blocked while waiting' }), (e) => e.code === 'E_AWAITING_HUMAN');
     const decPayload = { quest_id: 'q_human', target: need.need_id, resolution: 'rule A' };
+    await assert.rejects(() => w.rpc('human/decision', decPayload), (e) => e.code === 'E_HUMAN_GESTURE');
     const dec = await w.rpc('human/decision', { ...decPayload, gesture: gestureFor(decPayload) });
     assert.equal(dec.ok, true);
+    assert.equal(dec.quest.phase, 'active');
+    const afterDec = (await w.rpc('state/snapshot', {})).quests.find((x) => x.quest_id === 'q_human');
+    assert.equal(afterDec.conclusion.default_assumption, 'rule A');
+    assert.equal(afterDec.conclusion.pending_decision, null);
     const consPayload = { quest_id: 'q_human', constraint: 'no crit reflect' };
     const cons = await w.rpc('human/constraint', { ...consPayload, gesture: gestureFor(consPayload) });
     assert.equal(cons.ok, true);
     assert.ok(cons.quest.constraints.length >= 1);
+    // Converge the quest, then accept-conclusion human action stays gesture-gated.
+    for (let i = 0; i < 4; i++) {
+      const r = await w.rpc('tool/guild_post', { quest_id: 'q_human', kind: 'proposal', text: `filling round ${i + 1}` });
+      assert.equal(r.ok, true);
+    }
+    await w.rpc('tool/guild_post', { quest_id: 'q_human', kind: 'synthesis', text: 'synthesis 1' });
+    const fin = await w.rpc('tool/guild_post', { quest_id: 'q_human', kind: 'synthesis', text: 'final shield rule' });
+    assert.equal(fin.state.phase, 'resolved');
+    await assert.rejects(() => w.rpc('human/acceptConclusion', { quest_id: 'q_human' }), (e) => e.code === 'E_HUMAN_GESTURE');
+    const acceptPayload = { quest_id: 'q_human' };
+    const accepted = await w.rpc('human/acceptConclusion', { ...acceptPayload, gesture: gestureFor(acceptPayload) });
+    assert.equal(accepted.ok, true);
+    assert.ok(accepted.quest.accepted_at);
+    const acceptedSnap = await w.rpc('state/snapshot', {});
+    assert.equal(acceptedSnap.quests.find((x) => x.quest_id === 'q_human').conclusion.summary, 'final shield rule');
   } finally {
     await w.close();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -403,15 +398,16 @@ test('M3 memory: local_verified stays out of L0, independent receipt enters L0, 
 
     // Lock quest -> automatic L0 Epoch snapshot.
     const questId = 'q_epoch_m3';
-    const confWrap = await confirmAnchor(g.A, { questId, text: 'epoch quest', wallClockMs: 60000, blindTimeoutMs: 5000 });
+    const confWrap = await confirmAnchor(g.A, { questId, text: 'epoch quest', wallClockMs: 60000 });
     const epochId = confWrap.conf.quest.epoch_id;
     assert.ok(epochId);
     const ep0 = await g.A.rpc('memory/epoch', { epoch_id: epochId });
     assert.equal(ep0.deltas.length, 0);
     const lo0 = (await g.A.rpc('state/snapshot', {})).memories.l0;
-    // Run blind flow; epoch snapshot prefix bytes must stay identical.
-    await waitFor(async () => (await g.B.rpc('state/snapshot', {})).quests.some((q) => q.quest_id === questId && q.phase === 'blind_commit'), 5000, 'B absorbs epoch quest');
-    await blindFlow(g.A, aId, g.B, bId, questId);
+    // Collaboration proceeds directly; epoch snapshot prefix bytes must stay identical.
+    await waitFor(async () => (await g.B.rpc('state/snapshot', {})).quests.some((q) => q.quest_id === questId && q.phase === 'active'), 5000, 'B absorbs epoch quest');
+    await g.A.rpc('tool/guild_post', { quest_id: questId, kind: 'proposal', text: 'collaboration step' });
+    await g.B.rpc('tool/guild_post', { quest_id: questId, kind: 'proposal', text: 'peer collaboration step' });
     const ep1 = await g.A.rpc('memory/epoch', { epoch_id: epochId });
     assert.equal(ep1.snapshot_hash, ep0.snapshot_hash);
     assert.equal(ep1.snapshot, ep0.snapshot);

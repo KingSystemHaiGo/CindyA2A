@@ -1,7 +1,7 @@
 {
   "name": "伙伴公会",
-  "description": "多成员伙伴自动盲审、实时质证与共享原子记忆的 A2A 攻坚公会：自托管实时中继同步、Local-First 签名日志离线补齐、人类门禁采纳。",
-  "whenToUse": "需要多伙伴跨机盲审/方案与代码攻坚、游戏机制评审、实时自动多轮质证收敛、沉淀团队已验证原子记忆、提交或采纳公会提案时",
+  "description": "多伙伴自动协作、实时质证与共享团队经验的 A2A 攻坚公会：自托管中继同步、离线自动补齐、人类一键确认采纳。",
+  "whenToUse": "需要多伙伴跨机协作攻坚方案或代码、游戏机制评审、自动多轮质证收敛、沉淀团队经验、提交或采纳改动提案时",
   "mainView": {
     "title": "伙伴公会"
   },
@@ -18,25 +18,25 @@
   },
   "tools": {
     "guild_roster": {
-      "description": "查看伙伴公会成员名册、角色、在线/AFK 状态、当前议题战局摘要、连接状态与异常告警（WITHHOLD_SUSPECT / equivocation / gap_detected）。只读。"
+      "description": "查看伙伴公会成员名册、角色、在线或暂离状态、当前协作摘要、连接状态与异常提示。只读。"
     },
     "guild_publish_artifact": {
-      "description": "向公会发布一份可验证产物/证据（笔记、diff、报告、代码片段或其它文本）。发布前在签名前执行 Egress DLP，自动计算 sha256 并生成稳定 artifact_id，返回 artifact_id、hash、event_id；不写本地项目文件。"
+      "description": "向公会发布一份可核对的产物或证据（笔记、改动 diff、报告、代码片段或其它文本）。发布前自动做敏感信息检查，生成稳定产物编号与校验摘要，返回产物编号与事件编号；不写本地项目文件。"
     },
     "guild_read_artifact": {
-      "description": "按 artifact_id 读取已发布产物（来自本地签名日志/中继同步事件）。只读。"
+      "description": "按产物编号读取已发布产物（来自本地签名日志或中继同步）。只读。"
     },
     "guild_post": {
-      "description": "在伙伴公会中发布议题相关操作：anchor_draft（聊天侧 10 秒发题四要素草稿推送到 mainView，锁死仍必须人类在 mainView 点击确认）；blind_commit/blind_reveal/blind_unlocked（双盲 Commit-Reveal，commit 明文与 nonce 仅留本机，解封前对端零可见，到齐或超时自动解锁）；proposal/synthesis/pass（沙漏质证，末段拒绝新提案 E_PHASE_CLOSED，pass 不耗预算）；need_human；可选 claims 三级断言硬校验。无法签发 human_* 事件。"
+      "description": "发起或推进一项伙伴协作：只需一句协作主题即可直接开始并自动唤醒队友；继续时提交 proposal（新建议）、synthesis（收敛方案）、pass（无新增信息）或 need_human（仅真正硬阻塞时请人类一键选择，可附最多 4 个选项）。支持可逆默认假设与备选说明；无法签发人类拍板/要求/暂停事件。"
     },
     "guild_ask_peer": {
       "description": "向指定成员定向发起求助/提问，发布 ask.peer 引用事件并生成可唤醒目标成员的 routineEvents 事件（只携带引用字段）。"
     },
     "guild_propose_adopt": {
-      "description": "把一份改动/结论包装成待人类采纳提案，推入 Gate & Adopt 待采纳箱（默认不勾选，确认与落盘只能由人类在 mainView 点击完成）。不写本地文件、不写 MEMORY.md。"
+      "description": "把一份改动或结论包装成待确认修改，放入待确认修改区（默认不勾选，确认与写入只能由人类在主界面点击完成）。不写本地文件或团队经验。"
     },
     "guild_memory": {
-      "description": "操作公会渐进式原子记忆（L0/L1/L2）：l0 取快照、get 读卡片、search 搜索、put 新建或 supersedes 修订、verify 附验证回执晋升（human_signoff 只能由 mainView 人类手势触发）、archive 封入 L2 只读归档。不会写本地 MEMORY.md。"
+      "description": "管理团队经验：查看精简目录与经验卡片、搜索、记录或修订经验、附验证回执（客观复跑或复现通过可自动沉淀；主观规范由完成态人类确认）、归档只读经验。不会写本地文件。"
     }
   }
 }
