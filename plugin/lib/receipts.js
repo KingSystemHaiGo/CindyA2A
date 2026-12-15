@@ -44,9 +44,6 @@ function validateVerificationReceipt(receipt, card, context = {}) {
   }
   // Cross-card / cross-guild / digest binding.
   if (card.id && receipt.card_id !== card.id) return fail('E_RECEIPT_REQUIRED', 'receipt card_id mismatch');
-  if (card.guild_id && receipt.guild_id !== card.guild_id && receipt.guild_id !== 'guild_local') {
-    // Note: guild_id binding is checked against expected when provided below.
-  }
   if (card.guild_id && receipt.guild_id !== card.guild_id) return fail('E_RECEIPT_REQUIRED', 'receipt guild_id mismatch');
   const cardHash = card.content_hash || jcsHash({ text: card.text, subject_key: card.subject_key, applies_when: card.applies_when, not_for: card.not_for });
   if (receipt.card_content_hash !== cardHash) return fail('E_RECEIPT_REQUIRED', 'receipt card_content_hash mismatch');
@@ -80,10 +77,32 @@ function validateVerificationReceipt(receipt, card, context = {}) {
 
   // Two-track promotion: author-only self-proof is local_verified; shared
   // verified needs an independent member rerun, human signoff, or double sign.
+  // Compare identities in the SAME dimension (member_id vs member_id, or
+  // pubkey vs pubkey), never a pubkey string against a member_id.
   const author = card.author_member || null;
+  const signerMemberId = typeof receipt.signer_member_id === 'string' && receipt.signer_member_id
+    ? receipt.signer_member_id : null;
+  const authorPubkey = context.authorPubkey ||
+    (context.memberPubkeys && author ? context.memberPubkeys[author] : null) || null;
+  let signerIdentityKnown = false;
+  let signerIsAuthor = false;
+  if (author) {
+    if (signerMemberId) {
+      signerIdentityKnown = true;
+      signerIsAuthor = signerMemberId === author;
+    } else if (authorPubkey) {
+      signerIdentityKnown = true;
+      signerIsAuthor = receipt.signer === authorPubkey;
+    } else if (receipt.signer === author) {
+      // Legacy cards may store the author as its pubkey.
+      signerIdentityKnown = true;
+      signerIsAuthor = true;
+    }
+  }
   const independent = !!context.independentVerifier ||
     (Array.isArray(context.verifiedBy) && context.verifiedBy.some((m) => m !== author)) ||
-    (receipt.type === 'human_signoff' && context.humanGestureVerified && receipt.signer !== author);
+    (receipt.type === 'human_signoff' && context.humanGestureVerified &&
+      signerIdentityKnown && !signerIsAuthor);
   const { sig, domain, ...unsignedReceipt } = receipt;
   return {
     ok: true,

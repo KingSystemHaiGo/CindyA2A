@@ -219,6 +219,10 @@ class Identity {
     assertStructured(receiptFields, '$.receipt');
     assertClean(canonicalize(receiptFields), { bannedWords: ctx.dlpBannedWords || [] });
     const unsigned = { ...receiptFields, signer: this.pubkey };
+    // Optional same-dimension identity binding: callers that know their
+    // member id should pass ctx.memberId so receipts can be compared to
+    // card.author_member without guessing from an opaque pubkey string.
+    if (ctx.memberId && !unsigned.signer_member_id) unsigned.signer_member_id = ctx.memberId;
     return { ...unsigned, domain: 'receipt/v2', sig: this._signDomain(DOMAINS.receipt, unsigned) };
   }
 

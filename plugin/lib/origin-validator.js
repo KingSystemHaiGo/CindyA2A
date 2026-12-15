@@ -178,11 +178,20 @@ function validateRelayOrigin(origin, opts = {}) {
   };
 }
 
-/** Validate a resolved IP (DNS answer) right before opening the socket. */
-function validateResolvedAddress(ip) {
+/**
+ * Validate a resolved IP (DNS answer) right before opening the socket.
+ * A public hostname resolving to a private/loopback address is classic DNS
+ * rebinding, so by default only public unicast addresses are accepted here.
+ * (Literal private IP origins do not go through DNS resolution and remain
+ * allowed by validateRelayOrigin.)
+ */
+function validateResolvedAddress(ip, opts = {}) {
   const c = classifyAddress(ip);
   if (!c.valid || c.forbidden) {
     return { ok: false, code: 'E_ADDRESS_FORBIDDEN', reason: c.reason || 'forbidden resolved address', address: c };
+  }
+  if (opts.allowPrivate !== true && (c.private || c.loopback)) {
+    return { ok: false, code: 'E_ADDRESS_FORBIDDEN', reason: 'private_or_loopback_resolution', address: c };
   }
   return { ok: true, address: c };
 }

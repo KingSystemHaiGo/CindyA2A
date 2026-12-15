@@ -27,6 +27,8 @@ class SignedLog {
     this.pubkeys = new Map();
     /** @type {Map<string, object>} */
     this.admissions = new Map();
+    /** @type {Map<string, 'founder'|'admin'|'member'>} persisted via member.admitted payload.role */
+    this.roles = new Map();
     /** @type {Map<string, {seq:number,type:string,event_id:string,reason?:string}>} */
     this.revocations = new Map();
     /** @type {Array<{member_id:string, seq:number, events:object[], detected_at:number}>} */
@@ -194,8 +196,6 @@ class SignedLog {
     if (typeof payload.pubkey !== 'string' || !payload.pubkey) {
       return { ok: false, code: 'E_ADMISSION_INVALID', reason: 'pubkey required' };
     }
-    // Verify the admitting signature against the payload pubkey only for the
-    // very first self-bootstrap; otherwise the signer must already be admitted.
     const existing = this.pubkeys.get(payload.member_id);
     if (existing && existing !== payload.pubkey) {
       return { ok: false, code: 'E_PUBKEY_CONFLICT', reason: 'member_id already bound to another public key' };
@@ -207,17 +207,65 @@ class SignedLog {
       if (payload.pubkey !== event.pubkey) {
         return { ok: false, code: 'E_PUBKEY_CONFLICT', reason: 'bootstrap pubkey mismatch' };
       }
-      return { ok: true, pubkey: payload.pubkey, bootstrap: true };
+      const bootstrapRole = payload.role === undefined ? 'founder' : payload.role;
+      if (bootstrapRole !== 'founder') {
+        return { ok: false, code: 'E_ADMISSION_UNAUTHORIZED', reason: 'bootstrap admission must carry role founder' };
+      }
+      return { ok: true, pubkey: payload.pubkey, bootstrap: true, role: 'founder' };
     }
     const signerPub = this.pubkeys.get(event.member_id);
     if (!signerPub) return { ok: false, code: 'E_UNKNOWN_MEMBER', reason: 'admitting member is not admitted' };
     if (event.pubkey !== signerPub) return { ok: false, code: 'E_PUBKEY_CONFLICT', reason: 'signer pubkey does not match admitted key' };
     if (this.revocations.has(event.member_id)) return { ok: false, code: 'E_MEMBER_REVOKED', reason: 'admitting member is revoked' };
-    // Self-admission after bootstrap only works if signer is that member.
+    // Only founder or explicitly authorized admin may admit new members.
+    const signerRole = this.roles.get(event.member_id) || 'member';
+    if (signerRole !== 'founder' && signerRole !== 'admin') {
+      return { ok: false, code: 'E_ADMISSION_UNAUTHORIZED', reason: 'only founder/admin may admit members' };
+    }
+    const requestedRole = payload.role === undefined ? 'member' : payload.role;
+    if (requestedRole !== 'member' && requestedRole !== 'admin') {
+      return { ok: false, code: 'E_ROLE_INVALID', reason: 'admission role must be member or admin' };
+    }
+    if (requestedRole === 'admin' && signerRole !== 'founder') {
+      return { ok: false, code: 'E_ADMISSION_UNAUTHORIZED', reason: 'only founder may grant admin role' };
+    }
+    // Self-admission after bootstrap only works if signer is that member with matching key.
     if (payload.member_id === event.member_id && payload.pubkey !== signerPub) {
       return { ok: false, code: 'E_PUBKEY_CONFLICT', reason: 'self admission key mismatch' };
     }
-    return { ok: true, pubkey: payload.pubkey };
+    return { ok: true, pubkey: payload.pubkey, role: requestedRole };
+  }
+
+  _authorizeModeration(event) {
+    const target = event.payload?.member_id;
+    if (typeof target !== 'string' || !target) {
+      return { ok: false, code: 'E_REVOCATION_INVALID', reason: 'target member_id required' };
+    }
+    if (!this.pubkeys.has(target)) {
+      return { ok: false, code: 'E_UNKNOWN_MEMBER', reason: 'cannot revoke unknown member' };
+    }
+    const signerRole = this.roles.get(event.member_id) || 'member';
+    const targetRole = this.roles.get(target) || 'member';
+    if (this.revocations.has(event.member_id) && target !== event.member_id) {
+      return { ok: false, code: 'E_MEMBER_REVOKED', reason: 'revoked member cannot moderate others' };
+    }
+    if (signerRole === 'founder') return { ok: true };
+    if (signerRole === 'admin') {
+      if (targetRole === 'founder') {
+        return { ok: false, code: 'E_MODERATION_FORBIDDEN', reason: 'admin cannot revoke/tombstone founder' };
+      }
+      return { ok: true };
+    }
+    // Ordinary members may only tombstone/revoke themselves (their own member id).
+    if (target === event.member_id) return { ok: true };
+    return { ok: false, code: 'E_MODERATION_FORBIDDEN', reason: 'ordinary member can only revoke/tombstone self' };
+  }
+
+  _isHistoricalEvent(event, rev) {
+    if (!rev) return false;
+    if (Number.isInteger(rev.effective_seq)) return event.seq <= rev.effective_seq;
+    if (typeof rev.effective_ts === 'number' && typeof event.ts === 'number') return event.ts <= rev.effective_ts;
+    return false;
   }
 
   _pubkeyFor(event) {
@@ -314,18 +362,19 @@ class SignedLog {
       }
       const rev = this.revocations.get(event.member_id);
       if (rev && !REVOCATION_TYPES.has(event.type)) {
-        return { ok: false, status: 'rejected', code: 'E_MEMBER_REVOKED', reason: `member revoked/tombstoned at seq ${rev.seq}` };
+        // Historical events produced before the revocation effective point are
+        // still accepted for catch-up/chain completion; later events are not.
+        if (!this._isHistoricalEvent(event, rev)) {
+          return { ok: false, status: 'rejected', code: 'E_MEMBER_REVOKED', reason: `member revoked/tombstoned at seq ${rev.seq}` };
+        }
       }
     }
     const verify = verifySignedEvent(event, pubkey);
     if (!verify.ok) return { ok: false, status: 'rejected', code: verify.code, reason: verify.reason };
 
     if (REVOCATION_TYPES.has(event.type)) {
-      const target = event.payload?.member_id;
-      if (typeof target !== 'string' || !target) return { ok: false, status: 'rejected', code: 'E_REVOCATION_INVALID', reason: 'target member_id required' };
-      if (!this.pubkeys.has(target)) return { ok: false, status: 'rejected', code: 'E_UNKNOWN_MEMBER', reason: 'cannot revoke unknown member' };
-      // Signer must be an admitted member (already checked above for non-admission).
-      if (!this.pubkeys.has(event.member_id)) return { ok: false, status: 'rejected', code: 'E_UNKNOWN_MEMBER', reason: 'revoker not admitted' };
+      const authz = this._authorizeModeration(event);
+      if (!authz.ok) return { ok: false, status: 'rejected', ...authz };
     }
 
     // Chain validation.
@@ -349,12 +398,29 @@ class SignedLog {
       if (!this.pubkeys.has(event.payload.member_id)) {
         this.pubkeys.set(event.payload.member_id, event.payload.pubkey);
       }
+      if (!this.roles.has(event.payload.member_id)) {
+        this.roles.set(event.payload.member_id, admission.bootstrap ? 'founder' : (admission.role || 'member'));
+      }
       this.admissions.set(event.payload.member_id, event);
     }
     if (REVOCATION_TYPES.has(event.type)) {
       const target = event.payload.member_id;
       if (!this.revocations.has(target)) {
-        this.revocations.set(target, { seq: event.seq, type: event.type, event_id: event.event_id, reason: event.payload.reason || '' });
+        const explicitSeq = event.payload.revoked_at_seq !== undefined ? event.payload.revoked_at_seq
+          : (event.payload.effective_seq !== undefined ? event.payload.effective_seq : null);
+        if (explicitSeq !== null && (!Number.isInteger(explicitSeq) || explicitSeq < 0)) {
+          return { ok: false, status: 'rejected', code: 'E_REVOCATION_INVALID', reason: 'revoked_at_seq must be a non-negative integer' };
+        }
+        this.revocations.set(target, {
+          seq: event.seq,
+          type: event.type,
+          event_id: event.event_id,
+          reason: event.payload.reason || '',
+          revoker: event.member_id,
+          effective_seq: explicitSeq,
+          effective_ts: typeof event.ts === 'number' ? event.ts : this.now(),
+          revoked_at_seq: explicitSeq,
+        });
       }
     }
 
@@ -446,11 +512,11 @@ class SignedLog {
     return report;
   }
 
-  /** Helper for tests / admission flow. */
+  /** Helper for admission flow. role: 'member' (default) or 'admin' (founder only). */
   admitMember(memberId, pubkey, opts = {}) {
     const founder = this.memberId || this._autoMemberId();
     return this.appendLocal('member.admitted', {
-      member_id: memberId, pubkey, admitted_by: founder, role: 'member',
+      member_id: memberId, pubkey, admitted_by: founder, role: opts.role || 'member',
     }, opts);
   }
 }

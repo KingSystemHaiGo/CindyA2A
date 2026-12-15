@@ -4,11 +4,10 @@ const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const {
   Identity, SignedLog, SyncEngine, RelayWsTransport, GENESIS_HASH, verifySignedEvent,
-  startRelay, inviteFor, spkiFingerprintFromCert, tmpDir,
+  startRelay, inviteFor, spkiFingerprintFromCert,
 } = require('./helpers');
 const fs = require('node:fs');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
 
 async function setupGuild(memberCount = 2, relayOpts = {}) {
   const guildId = `guild_${crypto.randomBytes(4).toString('hex')}`;
@@ -260,6 +259,53 @@ test('real relay: selective withholding (relay hides B stream from A) triggers W
   } finally { await g.cleanup(); }
 });
 
+test('real relay: revoked member historical events (revoked_at_seq) catch up without gap, later events rejected', async () => {
+  const g = await setupGuild(3);
+  try {
+    const aId = g.memberIds[0], bId = g.memberIds[1];
+    const aLog = g.logs[0], bLog = g.logs[1], cLog = g.logs[2];
+    // B goes offline and produces 3 local events before being revoked.
+    await g.engines[1].disconnect();
+    for (let i = 1; i <= 3; i++) {
+      const res = await g.engines[1].publish('critique.proposal', { quest_id: 'q1', text: `historical ${i}` }, { ts: 1000 * i });
+      assert.equal(res.queued, true);
+      assert.equal(res.event.seq, i);
+    }
+    // A revokes B with explicit effective seq = 3 (revocation event ts later).
+    const revRes = await g.engines[0].publish('member.revoked', { member_id: bId, reason: 'spam', revoked_at_seq: 3 }, { ts: 4000 });
+    assert.equal(revRes.event.type, 'member.revoked');
+    assert.equal(aLog.revocations.get(bId).effective_seq, 3);
+    await waitFor(() => cLog.revocations.has(bId), 2000, 'C receives revocation');
+    // C also goes offline before B's historical events reach the relay.
+    await g.engines[2].disconnect();
+    // B reconnects: catches up revocation, flushes its 3 queued pre-revocation events.
+    await g.engines[1].connect(g.invites[1]);
+    await waitFor(() => aLog.contiguousHead(bId) === 3, 2000, 'A accepts B historical events');
+    assert.equal(aLog.maxSeq(bId), 3);
+    assert.deepEqual(aLog.gaps(), []);
+    assert.deepEqual(aLog.verifyChains(), []);
+    assert.deepEqual(aLog.verifyAllSignatures(), []);
+    assert.equal(aLog.streams.get(bId).get(1).payload.text, 'historical 1');
+    assert.equal(aLog.streams.get(bId).get(3).payload.text, 'historical 3');
+    // C reconnects after revocation and pulls B's pre-revocation history -> accepted, no gap.
+    await g.engines[2].connect(g.invites[2]);
+    await waitFor(() => cLog.contiguousHead(bId) === 3, 2000, 'C catches up historical B stream after revocation');
+    assert.deepEqual(cLog.gaps(), []);
+    assert.deepEqual(cLog.verifyChains(), []);
+    assert.deepEqual(cLog.verifyAllSignatures(), []);
+    // A post-revocation event (seq 4) from B is rejected by A.
+    const ev4 = g.identities[1].signEventAsAgent('pass', { quest_id: 'q1', text: 'after revocation' }, {
+      guildId: g.guildId, memberId: bId, seq: 4, prevHash: aLog.streams.get(bId).get(3).event_id, ts: 5000,
+    });
+    const beforeRejected = g.engines[0].stats.rejected;
+    await g.transports[1].publish(ev4);
+    await waitFor(() => g.engines[0].stats.rejected > beforeRejected, 2000, 'A rejects post-revocation event');
+    assert.equal(aLog.maxSeq(bId), 3);
+    assert.equal(aLog.ingest(ev4).code, 'E_MEMBER_REVOKED');
+    assert.equal(aLog.verifyAllSignatures().length, 0);
+  } finally { await g.cleanup(); }
+});
+
 test('real relay: rate limit and frame/event size limits return retryable errors', async () => {
   const server = await startRelay({ guildId: 'guild_limits', publishLimitPerMinute: 2, maxEventBytes: 800 });
   try {
@@ -346,16 +392,11 @@ test('offline signed log bundle fills gaps, rejects tampering, and preserves sig
 });
 
 
-test('TLS relay: wss:// connects only with matching certificate SPKI pin', async (t) => {
-  let opensslOk = true;
-  try { execFileSync('openssl', ['version'], { stdio: 'ignore' }); } catch { opensslOk = false; }
-  if (!opensslOk) { t.skip('openssl not available to generate a test certificate'); return; }
-  const dir = tmpDir('cindy-a2a-tls-');
-  const keyPath = path.join(dir, 'key.pem');
-  const certPath = path.join(dir, 'cert.pem');
-  execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-keyout', keyPath, '-out', certPath, '-days', '1', '-nodes', '-subj', '/CN=localhost'], { stdio: 'ignore' });
+test('TLS relay: wss:// connects only with matching certificate SPKI pin (fixture cert, no openssl needed)', async () => {
+  const certPath = path.join(__dirname, 'fixtures', 'tls-test-cert.pem');
+  const keyPath = path.join(__dirname, 'fixtures', 'tls-test-key.pem');
+  assert.ok(fs.existsSync(certPath) && fs.existsSync(keyPath), 'test TLS fixtures must exist in repo');
   const certPem = fs.readFileSync(certPath, 'utf8');
-  const keyPem = fs.readFileSync(keyPath, 'utf8');
   const fp = spkiFingerprintFromCert(certPem);
   const server = await startRelay({ guildId: 'guild_tls', tlsCert: certPath, tlsKey: keyPath });
   try {
@@ -371,13 +412,15 @@ test('TLS relay: wss:// connects only with matching certificate SPKI pin', async
     const ev = log.appendLocal('member.admitted', { member_id: memberId, pubkey: id.publicKeyBase64, admitted_by: memberId, role: 'founder' });
     assert.equal((await tr.publish(ev)).status, 'accepted');
     await tr.close();
-    // Wrong SPKI pin is rejected before any relay frame is sent.
+    // Wrong SPKI pin is rejected at the TLS layer before any relay frame is sent.
     const tokBad = server.relay.issueToken();
     const trBad = new RelayWsTransport({ identity: id });
     const wrongPin = 'sha256:' + Buffer.alloc(32, 7).toString('base64');
-    await assert.rejects(() => trBad.connect({ ...inv, joinToken: tokBad.join_token, spkiFingerprint: wrongPin }), /E_SPKI_MISMATCH|E_ORIGIN_PINNED/);
+    await assert.rejects(() => trBad.connect({ ...inv, joinToken: tokBad.join_token, spkiFingerprint: wrongPin }), (e) => e.code === 'E_SPKI_MISMATCH');
+    // Valid pin but wrong port/protocol still validates origin shape.
+    const trBadPin = new RelayWsTransport({ identity: id });
+    await assert.rejects(() => trBadPin.connect({ ...inv, joinToken: tokBad.join_token, spkiFingerprint: 'not-a-valid-pin' }), (e) => e.code === 'E_SPKI_INVALID');
   } finally {
     await server.close();
-    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

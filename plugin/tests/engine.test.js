@@ -172,6 +172,49 @@ test('verification receipts: bound fields, signature, cross-card reuse, dual-tra
   assert.equal(validateVerificationReceipt(repro, card, {}).ok, true);
 });
 
+test('author self-signed human_signoff stays local_verified and never enters shared verified/L0', () => {
+  const authorId = Identity.generate();
+  const reviewerId = Identity.generate();
+  const store = new AtomicMemoryStore({ now: () => 1_700_000_000_000 });
+  const card = {
+    id: 'hs1', subject_key: 'signoff.test', text: 'Human signoff independence check.',
+    applies_when: 'when testing', not_for: 'unverified claims', author_member: 'm_author', status: 'draft',
+  };
+  store.put(card);
+  const storedCard = store.get('hs1');
+  const receiptFields = {
+    type: 'human_signoff', guild_id: 'guild_local', quest_id: 'q1', card_id: 'hs1',
+    card_content_hash: storedCard.content_hash, artifact_hash: 'a'.repeat(64),
+    created_at: 1_700_000_000_000, nonce: 'signoff-nonce-1', gesture_nonce: 'gesture-1',
+  };
+  const memberPubkeys = { m_author: authorId.publicKeyBase64, m_reviewer: reviewerId.publicKeyBase64 };
+  // Same member_id dimension: author signing their own card (even with verified gesture) is local only.
+  const authorSignoff = authorId.signReceipt(receiptFields, { memberId: 'm_author' });
+  const vrSelf = validateVerificationReceipt(authorSignoff, storedCard, { humanGestureVerified: true, memberPubkeys });
+  assert.equal(vrSelf.ok, true);
+  assert.equal(vrSelf.level, 'local_verified');
+  assert.equal(vrSelf.scope, 'local_only');
+  // Also via public-key mapping when signer_member_id is absent.
+  const authorSignoffNoId = authorId.signReceipt(receiptFields, {});
+  const vrNoId = validateVerificationReceipt(authorSignoffNoId, storedCard, { humanGestureVerified: true, memberPubkeys });
+  assert.equal(vrNoId.level, 'local_verified');
+  assert.equal(vrNoId.scope, 'local_only');
+  // Unguessable identity falls back conservatively to local_verified, not shared.
+  const vrUnknown = validateVerificationReceipt(authorSignoffNoId, storedCard, { humanGestureVerified: true });
+  assert.equal(vrUnknown.level, 'local_verified');
+  const applyRes = store.verify('hs1', authorSignoff, { humanGestureVerified: true, memberPubkeys });
+  assert.equal(applyRes.level, 'local_verified');
+  assert.equal(applyRes.shared_l0, false);
+  assert.equal(store.l0().entries.length, 0);
+  assert.equal(store.get('hs1').status, 'draft');
+  // Independent reviewer human_signoff is same-dimension non-author -> shared verified.
+  const reviewerSignoff = reviewerId.signReceipt({ ...receiptFields, nonce: 'signoff-nonce-2' }, { memberId: 'm_reviewer' });
+  const vrReview = validateVerificationReceipt(reviewerSignoff, storedCard, { humanGestureVerified: true, memberPubkeys });
+  assert.equal(vrReview.ok, true);
+  assert.equal(vrReview.level, 'verified');
+  assert.equal(vrReview.scope, 'shared_l0');
+});
+
 test('atomic memory: L1 validation, unchanged, dual-track promotion, subject_key conflict, L0 overflow, epoch suppression, supersedes, L2', () => {
   const authorId = Identity.generate();
   const reviewerId = Identity.generate();

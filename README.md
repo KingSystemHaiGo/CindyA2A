@@ -78,17 +78,18 @@ curl -X POST http://127.0.0.1:8787/admin/token \
 
 ## 自动化测试覆盖
 
-`npm test` 当前 **30/30 通过**，覆盖：
+`npm test` 当前 **35/35 通过（0 fail / 0 skipped）**，覆盖：
 
 - 双节点经真实本地中继收发 ≤2s、`/healthz`、WAL 中 token 只存哈希；
 - 断线 50 条事件重连按游标补齐 50/50，零丢包零重复、链与签名全通过；
 - 离线签名日志包导出/导入、重复导入幂等、篡改/改包签名拒绝、缺失区间 `gap_detected`；
 - `WITHHOLD_SUSPECT` 中继藏包检测、同 seq 双签名 `equivocation` 双证落盘冻结；
 - 伪造 `human.decision`、套签任意 digest、raw bytes、未授权 `human_*` 全拒；手势 nonce 一次性/绑定 payload_hash/过期；
-- 公网明文 `ws://`、云元数据 IP（含映射形式）、链路本地/组播全拒；wss 必须带 SPKI 指纹且 TLS 实连校验匹配/不匹配；
-- 一次性 token 重放、过期、吊销、公钥冲突全拒；入会公钥绑定、墓碑/吊销；
-- DLP 正反例（直写、零宽/全角/分隔符混淆、base64/percent/hex 解码、密钥模式、分片复检、高熵公开摘要豁免）；
+- 公网明文 `ws://`、云元数据 IP（含映射形式）、链路本地/组播全拒；wss 必须带 SPKI 指纹且 TLS 实连校验匹配/不匹配（随仓自签证书 fixture，无 openssl 依赖、零 skipped）；DNS rebinding（公网域名解析到内网/回环/混合答案）在连接前拒绝；
+- 一次性 token 重放、过期、吊销、公钥冲突全拒；入会公钥绑定、墓碑/吊销；成员 `role` 持久化，仅 founder/admin 可准入/吊销他人，普通成员越权拉人/踢人被拒且仅可自墓碑；
+- 吊销按 `revoked_at_seq`/生效时间区分历史与新增：断网节点重连后补拉吊销前历史事件通过验签与链校验、零 gap，吊销后新事件仍被拒；
+- DLP 正反例（直写、零宽/全角/分隔符混淆、base64/percent/hex 解码、密钥模式、分片复检、高熵公开摘要豁免）；明确密钥/绝对路径/JWT 规则先于高熵豁免（43 位 base64url 的 `sk-`/`ghp_` 密钥仍命中），覆盖 `C:\Users\...`、UNC、`/Users/`、`/home/`、`AppData`；
 - 状态机 12/6 轮沙漏、收敛段新提案 `E_PHASE_CLOSED`、`pass` 不耗预算、预算耗尽转 `draft_report`、人类加轮一次；
-- 断言三级校验、回执绑定与双轨晋升、原子记忆 L0 2KB 溢出拒绝、Epoch 冻结与 suppression delta、`subject_key` 冲突、`supersedes`、L2 只读；
+- 断言三级校验、回执绑定与双轨晋升（作者自签 `human_signoff` 仅 `local_verified`，不进共享 L0，非作者同维度比对才共享 `verified`）、原子记忆 L0 2KB 溢出拒绝、Epoch 冻结与 suppression delta、`subject_key` 冲突、`supersedes`、L2 只读；
 - 配额/冷却/因果深度/idle_suspect→AFK/法定人数人工选项/Ingress Quarantine；
 - 术语扫描（全仓文本文件零违规）。

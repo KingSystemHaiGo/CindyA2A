@@ -10,6 +10,15 @@ const crypto = require('node:crypto');
 const { EventEmitter } = require('node:events');
 const { validateRelayOrigin, validateResolvedAddress, spkiFingerprintFromCert } = require('./origin-validator');
 
+function constantTimeEqualHex(aHex, bHex) {
+  try {
+    if (typeof aHex !== 'string' || typeof bHex !== 'string') return false;
+    const a = Buffer.from(aHex, 'hex');
+    const b = Buffer.from(bHex, 'hex');
+    return a.length === 32 && b.length === 32 && crypto.timingSafeEqual(a, b);
+  } catch { return false; }
+}
+
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
 function encodeFrame(opcode, payload, mask = true) {
@@ -137,7 +146,7 @@ class WsClient extends EventEmitter {
 }
 
 function connectWs(origin, options = {}) {
-  const { spkiFingerprint, timeoutMs = 5000, maxFrameBytes = 1_048_576 } = options;
+  const { spkiFingerprint, timeoutMs = 5000, maxFrameBytes = 1_048_576, lookup = null } = options;
   const v = validateRelayOrigin(origin, { spkiFingerprint });
   if (!v.ok) {
     const err = new Error(`${v.code}: ${v.reason}`);
@@ -163,7 +172,7 @@ function connectWs(origin, options = {}) {
         socket = net.connect({ host: v.host, port: v.port });
       } else {
         if (net.isIP(v.host) === 0) {
-          const answers = await dns.lookup(v.host, { all: true, verbatim: true });
+          const answers = await (lookup ? lookup(v.host, { all: true, verbatim: true }) : dns.lookup(v.host, { all: true, verbatim: true }));
           if (!answers || answers.length === 0) return fail(Object.assign(new Error('E_DNS_FAILED: no address'), { code: 'E_DNS_FAILED' }));
           // Every resolved answer must be a permitted unicast address.
           for (const a of answers) {
@@ -183,7 +192,8 @@ function connectWs(origin, options = {}) {
             const cert = socket.getPeerCertificate(true);
             if (!cert || !cert.raw) return fail(Object.assign(new Error('E_SPKI_MISSING: no peer certificate'), { code: 'E_SPKI_MISSING' }));
             const fp = spkiFingerprintFromCert(cert.raw);
-            if (fp.canonical !== v.spki.canonical) {
+            // Constant-time comparison of the 32-byte SPKI SHA-256 digest.
+            if (!constantTimeEqualHex(fp.hex, v.spki.hex)) {
               return fail(Object.assign(new Error('E_SPKI_MISMATCH: certificate SPKI pin mismatch'), { code: 'E_SPKI_MISMATCH' }));
             }
           } catch (e) {
@@ -248,4 +258,4 @@ function connectWs(origin, options = {}) {
   });
 }
 
-module.exports = { connectWs, WsClient, encodeFrame };
+module.exports = { connectWs, WsClient, encodeFrame, constantTimeEqualHex };

@@ -1,9 +1,13 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const {
   validateRelayOrigin, validateResolvedAddress, parseInvite, scan, scanFragments, normalize,
+  spkiFingerprintFromCert,
 } = require('./helpers');
+const { connectWs, constantTimeEqualHex } = require('../lib/ws-client');
 
 test('origin validator: public plaintext ws://, link-local, multicast and cloud metadata IPs are all rejected', () => {
   const rejected = [
@@ -108,4 +112,96 @@ test('Egress DLP: detects direct/obfuscated/encoded banned terms and secrets, al
   assert.equal(frag.violations.some((v) => v.rule.startsWith('banned_word')), true);
   // Normalization is idempotent
   assert.equal(normalize('  a\u200Bb  '), 'ab');
+});
+
+
+test('Egress DLP ordering: explicit key/path/JWT rules run before high-entropy exemption (43-char keys still caught)', () => {
+  // 43-char base64url-shaped explicit keys must NOT be swallowed by SAFE_HIGH_ENTROPY.
+  const sk43 = 'sk-' + 'A'.repeat(40);
+  assert.equal(sk43.length, 43);
+  const r1 = scan(`token ${sk43} end`, { bannedWords: [] });
+  assert.equal(r1.ok, false);
+  assert.ok(r1.violations.some((v) => v.rule === 'openai_key'));
+  const ghp43 = 'ghp_' + 'B'.repeat(39);
+  assert.equal(ghp43.length, 43);
+  const r2 = scan(`token ${ghp43} end`);
+  assert.equal(r2.ok, false);
+  assert.ok(r2.violations.some((v) => v.rule === 'github_token'));
+
+  // JWT (three base64url segments, first starts eyJ)
+  const jwt = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4ifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c';
+  const rj = scan(`bearer ${jwt}`);
+  assert.equal(rj.ok, false);
+  assert.ok(rj.violations.some((v) => v.rule === 'jwt'));
+
+  // Local absolute paths: Windows drive, UNC, /Users/, /home/, AppData
+  const pathCases = [
+    ['C:\\Users\\alice\\project\\.env', 'windows_abs_path'],
+    ['\\\\fileserver\\share\\secrets.txt', 'unc_path'],
+    ['/Users/alice/.ssh/id_rsa', 'posix_home_path'],
+    ['/home/bob/keys/deploy.pem', 'posix_home_path'],
+    ['C:\\Users\\alice\\AppData\\Local\\Temp\\a2a.log', 'appdata_path'],
+    ['\\AppData\\Roaming\\Cindy\\token.json', 'appdata_path'],
+  ];
+  for (const [p, rule] of pathCases) {
+    const r = scan(`see ${p} please`);
+    assert.equal(r.ok, false, `${p} should be flagged`);
+    assert.ok(r.violations.some((v) => v.rule === rule), `${p} expected ${rule}, got ${r.violations.map((v) => v.rule)}`);
+  }
+  // Negative controls: normal prose/URLs and public sha256 digests stay clean.
+  for (const clean of [
+    'The user profile at home has 12% crit resist.',
+    'Docs: https://example.com/home/page and https://example.com/users/list',
+    'sha256 ' + 'a'.repeat(64),
+  ]) {
+    const r = scan(clean, { bannedWords: ['forbiddenword'] });
+    assert.equal(r.ok, true, `false positive on: ${clean} -> ${JSON.stringify(r.violations)}`);
+  }
+  // Fragment re-check catches a split sk- key across chunks.
+  const splitKey = scanFragments(['prefix sk-' + 'C'.repeat(20), 'D'.repeat(20) + ' suffix']);
+  assert.equal(splitKey.ok, false);
+  assert.ok(splitKey.violations.some((v) => v.rule === 'openai_key'));
+});
+
+test('ws-client DNS rebinding guard: public hostname resolving to private/loopback/metadata IP is rejected before connect', async () => {
+  // Direct helper checks: DNS answers must be public unicast by default.
+  assert.equal(validateResolvedAddress('127.0.0.1').ok, false);
+  assert.equal(validateResolvedAddress('10.0.0.5').ok, false);
+  assert.equal(validateResolvedAddress('192.168.1.5').ok, false);
+  assert.equal(validateResolvedAddress('::1').ok, false);
+  assert.equal(validateResolvedAddress('169.254.169.254').ok, false);
+  assert.equal(validateResolvedAddress('93.184.216.34').ok, true);
+
+  const certPem = fs.readFileSync(path.join(__dirname, 'fixtures', 'tls-test-cert.pem'), 'utf8');
+  const fp = spkiFingerprintFromCert(certPem);
+  const origin = 'wss://relay.example.com';
+  // Public-looking hostname resolves to loopback -> rejected before TLS connect.
+  await assert.rejects(
+    () => connectWs(origin, {
+      spkiFingerprint: fp.canonical, timeoutMs: 800,
+      lookup: async () => [{ address: '127.0.0.1', family: 4 }],
+    }),
+    (e) => e.code === 'E_ADDRESS_FORBIDDEN',
+  );
+  // Resolves to cloud metadata -> rejected.
+  await assert.rejects(
+    () => connectWs(origin, {
+      spkiFingerprint: fp.canonical, timeoutMs: 800,
+      lookup: async () => [{ address: '169.254.169.254', family: 4 }],
+    }),
+    (e) => e.code === 'E_ADDRESS_FORBIDDEN',
+  );
+  // Mixed public + private answers: every answer must be safe, so reject.
+  await assert.rejects(
+    () => connectWs(origin, {
+      spkiFingerprint: fp.canonical, timeoutMs: 800,
+      lookup: async () => [{ address: '93.184.216.34', family: 4 }, { address: '10.0.0.8', family: 4 }],
+    }),
+    (e) => e.code === 'E_ADDRESS_FORBIDDEN',
+  );
+  // Constant-time SPKI digest comparison helper sanity.
+  const a = 'ab'.repeat(32);
+  assert.equal(constantTimeEqualHex(a, a), true);
+  assert.equal(constantTimeEqualHex(a, 'ac' + 'ab'.repeat(31)), false);
+  assert.equal(constantTimeEqualHex(a, 'ab'), false);
 });

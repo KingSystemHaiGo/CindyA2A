@@ -7,14 +7,28 @@
 const ZERO_WIDTH = /[\u200B-\u200D\u2060\uFEFF]/g;
 const SEPARATORS = /[\s\-_.*~`|/\\]+/g;
 
-const SECRET_PATTERNS = [
+// Explicit, high-confidence rules run BEFORE any high-entropy exemption.
+// This prevents a 43-char base64url-shaped key (sk-..., ghp_...) from being
+// swallowed by the public-digest masking heuristic.
+const EXPLICIT_SECRET_PATTERNS = [
   { name: 'pem_private_key', re: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
   { name: 'aws_access_key', re: /\bAKIA[0-9A-Z]{16}\b/ },
   { name: 'github_token', re: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/ },
   { name: 'openai_key', re: /\bsk-[A-Za-z0-9_-]{20,}\b/ },
   { name: 'slack_token', re: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/ },
+  { name: 'jwt', re: /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/ },
+  { name: 'windows_abs_path', re: /\b[A-Za-z]:\\[^\s"'<>|]+/ },
+  { name: 'unc_path', re: /\\\\[A-Za-z0-9_.$-]+\\[^\s"'<>|]+/ },
+  { name: 'posix_home_path', re: /(?:^|[\s"'`(=])\/(?:Users|home)\/[A-Za-z0-9._-]+(?:\/[^\s"'<>|]*)?/ },
+  { name: 'appdata_path', re: /(?:^|[\\/])AppData[\\/][^\s"'<>|]+/i },
+];
+
+// Generic heuristics may be masked for public high-entropy digests.
+const GENERIC_SECRET_PATTERNS = [
   { name: 'private_password_assignment', re: /\b(password|passwd|secret|api[_-]?key|token)\s*[:=]\s*["']?([A-Za-z0-9!@#$%^&*_\-]{8,})/i },
 ];
+
+const SECRET_PATTERNS = [...EXPLICIT_SECRET_PATTERNS, ...GENERIC_SECRET_PATTERNS];
 
 const SAFE_HIGH_ENTROPY = [
   /\b[a-f0-9]{64}\b/gi, // sha256 hex digests are public identifiers, not secrets
@@ -136,10 +150,22 @@ function scan(text, options = {}) {
     }
   }
 
-  // 2. Secret patterns. Safe public digests are masked first (high-entropy
-  // exemption) so deterministic hashes do not trip generic key heuristics.
+  // 2. Secret patterns. Explicit key/path/JWT rules always run on the
+  // unmasked view first; only then are public high-entropy digests masked
+  // before the generic heuristics (password assignments etc.).
+  const runPatterns = (patterns, view, viewName) => {
+    for (const p of patterns) {
+      const re = new RegExp(p.re.source, p.re.flags.includes('g') ? p.re.flags : p.re.flags + 'g');
+      let m;
+      while ((m = re.exec(view)) !== null) {
+        flag(p.name, viewName, m.index, m[0]);
+        if (m[0].length === 0) break;
+      }
+    }
+  };
   for (let i = 0; i < variants.length; i++) {
     const original = variants[i];
+    runPatterns(EXPLICIT_SECRET_PATTERNS, original, viewNames[i]);
     let masked = original;
     let maskedCount = 0;
     if (options.allowHighEntropy !== false) {
@@ -151,14 +177,7 @@ function scan(text, options = {}) {
       }
       if (maskedCount > 0) exemptions.push({ rule: 'public_digest', variant: viewNames[i], count: maskedCount, entropy: entropy('x') });
     }
-    for (const p of SECRET_PATTERNS) {
-      const re = new RegExp(p.re.source, p.re.flags.includes('g') ? p.re.flags : p.re.flags + 'g');
-      let m;
-      while ((m = re.exec(masked)) !== null) {
-        flag(p.name, viewNames[i], m.index, m[0]);
-        if (m[0].length === 0) break;
-      }
-    }
+    runPatterns(GENERIC_SECRET_PATTERNS, masked, viewNames[i]);
   }
 
   return { ok: violations.length === 0, violations, exemptions, normalized };
@@ -168,7 +187,6 @@ function scan(text, options = {}) {
 function scanFragments(fragments, options = {}) {
   if (!Array.isArray(fragments)) throw new TypeError('fragments must be an array');
   const joined = fragments.map((f) => (typeof f === 'string' ? f : JSON.stringify(f))).join('');
-  const joinedNoGap = fragments.map((f) => (typeof f === 'string' ? f : JSON.stringify(f))).join('');
   const res = scan(joined, options);
   if (!res.ok) return res;
   // Also check each fragment independently for cross-boundary partial tokens.
@@ -176,7 +194,7 @@ function scanFragments(fragments, options = {}) {
     const r = scan(String(f), options);
     if (!r.ok) return r;
   }
-  return scan(joinedNoGap, options);
+  return res;
 }
 
 function assertClean(text, options = {}) {
@@ -190,4 +208,4 @@ function assertClean(text, options = {}) {
   return r;
 }
 
-module.exports = { scan, scanFragments, assertClean, normalize, decodeVariants, compactForTermMatch, SECRET_PATTERNS };
+module.exports = { scan, scanFragments, assertClean, normalize, decodeVariants, compactForTermMatch, SECRET_PATTERNS, EXPLICIT_SECRET_PATTERNS, GENERIC_SECRET_PATTERNS };
