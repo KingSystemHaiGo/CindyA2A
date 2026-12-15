@@ -538,5 +538,8 @@
         "additionalProperties": false
       }
     }
-  ]
+  ],
+  "agent": {
+    "companions": true
+  }
 }

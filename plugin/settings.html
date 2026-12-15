@@ -7,31 +7,71 @@
   <link rel="stylesheet" href="/ui/main.css">
 </head>
 <body class="settings-view">
-  <div style="padding:12px">
-    <div class="card">
-      <h3>身份与私钥托管边界</h3>
-      <p class="muted" id="settings-identity">正在读取身份...</p>
-      <p class="muted" id="settings-boundary"></p>
-      <p class="muted" id="settings-pubkey"></p>
-      <p class="muted" id="settings-data-dir"></p>
-    </div>
-    <div class="card">
-      <h3>固定中继（origin + SPKI）</h3>
-      <p class="muted" id="settings-relay">未固定中继</p>
-      <p class="muted" id="settings-routine">自动唤醒未绑定</p>
-    </div>
-    <div class="card">
-      <h3>常用门禁</h3>
-      <label for="settings-hourly">每小时唤醒上限</label>
-      <input id="settings-hourly" type="number" min="1" max="200" value="15">
-      <label for="settings-banned">DLP 禁发词（每行一条）</label>
-      <textarea id="settings-banned"></textarea>
-      <div class="row" style="margin-top:8px">
-        <button id="settings-save" class="primary">保存</button>
-        <span class="muted" id="settings-saved"></span>
+  <div class="settings-wrap">
+    <div class="settings-card">
+      <h3>我的名片与出战伙伴</h3>
+      <p class="panel-muted" id="settings-companion-hint">点选一位真实 Cindy 伙伴作为你的出战伙伴；暂无授权时可手动填写昵称与伙伴名。</p>
+      <div id="settings-companion-picker" class="companion-picker"></div>
+      <div class="settings-row">
+        <div class="field">
+          <label class="field-label" for="settings-display-name">你的昵称</label>
+          <input id="settings-display-name" maxlength="40" placeholder="例如：阿澈">
+        </div>
+        <div class="field">
+          <label class="field-label" for="settings-agent-name">出战伙伴名</label>
+          <input id="settings-agent-name" maxlength="60" placeholder="例如：小栗">
+        </div>
       </div>
-      <p class="muted">凭证类输入不使用本页：身份密钥由 Worker 自动生成，无需手动粘贴。</p>
+      <div class="settings-row">
+        <button class="primary-btn" id="settings-save-profile">保存名片</button>
+        <span class="panel-muted" id="settings-profile-saved"></span>
+      </div>
     </div>
+
+    <div class="settings-card">
+      <h3>协作节奏与门禁</h3>
+      <div class="settings-row">
+        <div class="field">
+          <label class="field-label" for="settings-hourly">每小时唤醒上限</label>
+          <input id="settings-hourly" type="number" min="1" max="200" value="15">
+        </div>
+        <div class="field">
+          <label class="field-label" for="settings-cooldown">协作冷却（秒）</label>
+          <input id="settings-cooldown" type="number" min="0" max="600" value="20">
+        </div>
+        <div class="field">
+          <label class="field-label" for="settings-wall-clock">议题默认截止（分钟）</label>
+          <input id="settings-wall-clock" type="number" min="1" max="1440" value="30">
+        </div>
+        <div class="field">
+          <label class="field-label" for="settings-blind-timeout">盲审解封等待（分钟）</label>
+          <input id="settings-blind-timeout" type="number" min="1" max="1440" value="10">
+        </div>
+      </div>
+      <label class="field-label" for="settings-banned">不应外发的敏感词（每行一条）</label>
+      <textarea id="settings-banned"></textarea>
+      <div class="settings-row">
+        <button class="primary-btn" id="settings-save">保存门禁配置</button>
+        <span class="panel-muted" id="settings-saved"></span>
+      </div>
+    </div>
+
+    <div class="settings-card">
+      <h3>自动唤醒</h3>
+      <p class="panel-muted" id="settings-routine">自动唤醒未绑定</p>
+      <p class="panel-muted">在 Cindy「自动化」里新建或编辑一条自动化：事件触发选择「伙伴公会」并勾选事件，再按「本成员」过滤。</p>
+    </div>
+
+    <details class="tech-details settings-card" id="settings-tech-details">
+      <summary>安全与技术详情</summary>
+      <div class="tech-grid">
+        <p id="settings-identity">正在读取身份...</p>
+        <p id="settings-boundary"></p>
+        <p id="settings-pubkey"></p>
+        <p id="settings-relay">未固定中继</p>
+        <p id="settings-data-dir"></p>
+      </div>
+    </details>
   </div>
   <script src="/ui/common.js"></script>
   <script src="/ui/settings-ui.js"></script>

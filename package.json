@@ -8,7 +8,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "test": "node --test tests/core-crypto.test.js tests/origin-dlp.test.js tests/terminology.test.js tests/relay.test.js tests/engine.test.js tests/m2b.test.js tests/m3.test.js",
+    "test": "node --test tests/core-crypto.test.js tests/origin-dlp.test.js tests/terminology.test.js tests/relay.test.js tests/engine.test.js tests/m2b.test.js tests/m3.test.js tests/m35.test.js",
     "test:relay": "node --test tests/relay.test.js",
     "start:relay": "node relay/relay.js"
   }

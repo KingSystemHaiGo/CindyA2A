@@ -28,6 +28,8 @@
   var pendingBroadcastTimer = null;
   var booted = false;
   var badgeState = { unread: false, lastSentAt: 0 };
+  var companionState = { available: false, loading: true, companions: [], observedAt: null, reason: null, subscriptionId: null };
+  var companionRefreshTimer = null;
 
   // ---- Pure JCS canonicalize + SHA-256 (needed for human gesture payload_hash) ----
   function canonicalize(value) {
@@ -176,11 +178,76 @@
   async function broadcastState() {
     try {
       var snapshot = await workerRequest('state/snapshot', {});
-      broadcast({ type: 'state', snapshot: snapshot, routine: routineStatus });
+      broadcast({ type: 'state', snapshot: snapshot, routine: routineStatus, companions: companionState });
       await syncBadge(snapshot);
     } catch (e) {
       broadcast({ type: 'worker-error', message: e.message });
     }
+  }
+
+  async function refreshCompanions() {
+    companionState.loading = true;
+    if (!cindy.companions || typeof cindy.companions.list !== 'function') {
+      companionState = { available: false, loading: false, companions: [], observedAt: null, reason: 'unsupported', subscriptionId: companionState.subscriptionId };
+      scheduleBroadcast();
+      return companionState;
+    }
+    try {
+      var res = await cindy.companions.list();
+      var raw = (res && Array.isArray(res.companions)) ? res.companions : [];
+      var enriched = [];
+      for (var i = 0; i < raw.length; i++) {
+        var c = raw[i];
+        if (!c || typeof c.id !== 'string') continue;
+        var avatar = { src: null, fallback: (c.name || '伙').slice(0, 1) };
+        try {
+          if (typeof cindy.companions.avatar === 'function') {
+            var av = await cindy.companions.avatar({ companionId: c.id });
+            if (av) avatar = { src: av.src || null, fallback: av.fallback || avatar.fallback };
+          }
+        } catch (e) { /* keep fallback glyph */ }
+        enriched.push({
+          id: c.id, name: c.name || '伙伴', description: c.description || '',
+          status: c.status || 'idle', activity: c.activity || { phase: 'idle', summary: null },
+          home: c.home || { isSelf: true, online: true, deviceName: null },
+          interactions: Array.isArray(c.interactions) ? c.interactions : [],
+          lastReplyAt: c.lastReplyAt || null, unread: !!c.unread, avatar: avatar
+        });
+      }
+      companionState = {
+        available: true, loading: false, companions: enriched,
+        observedAt: (res && res.observedAt) || Date.now(), reason: null,
+        subscriptionId: companionState.subscriptionId
+      };
+      try {
+        await workerRequest('ui/syncCompanions', { companions: enriched, observedAt: companionState.observedAt });
+      } catch (e) { /* worker profile sync is best effort */ }
+    } catch (e) {
+      companionState = {
+        available: false, loading: false, companions: [], observedAt: null,
+        reason: (e && e.code) || 'unavailable', message: (e && e.message) || 'companions unavailable',
+        subscriptionId: companionState.subscriptionId
+      };
+    }
+    scheduleBroadcast();
+    return companionState;
+  }
+
+  async function setupCompanionWatch() {
+    if (!cindy.companions || typeof cindy.companions.watch !== 'function') return;
+    try {
+      var sub = await cindy.companions.watch();
+      if (sub && typeof sub.subscriptionId === 'string') companionState.subscriptionId = sub.subscriptionId;
+    } catch (e) { /* permission or old host: keep degraded guide */ }
+  }
+
+  function onCompanionsChanged(msg) {
+    if (!companionState.subscriptionId || msg.subscriptionId !== companionState.subscriptionId) return;
+    if (companionRefreshTimer) return;
+    companionRefreshTimer = setTimeout(function () {
+      companionRefreshTimer = null;
+      refreshCompanions();
+    }, 250);
   }
 
   async function reportRoutineStatus(status) {
@@ -245,11 +312,36 @@
     switch (action) {
       case 'state/snapshot':
         return workerRequest('state/snapshot', {});
+      case 'state/full': {
+        var snap = await workerRequest('state/snapshot', {});
+        return { snapshot: snap, routine: routineStatus, companions: companionState };
+      }
       case 'quest/draft':
         return workerRequest('ui/questDraft', {
           text: p.text,
-          ...(p.quest_id !== undefined ? { quest_id: p.quest_id } : {})
+          ...(p.quest_id !== undefined ? { quest_id: p.quest_id } : {}),
+          ...(p.squad_id !== undefined ? { squad_id: p.squad_id } : {})
         });
+      case 'guild/create':
+        return workerRequest('guild/create', { name: p.name });
+      case 'guild/switch':
+        return workerRequest('guild/switch', { guild_id: p.guild_id });
+      case 'guild/list':
+        return workerRequest('guild/list', {});
+      case 'squad/create':
+        return workerRequest('squad/create', { name: p.name });
+      case 'presence/set':
+        return workerRequest('presence/set', { status: p.status });
+      case 'profile/save': {
+        var prof = {};
+        if (p.display_name !== undefined) prof.display_name = p.display_name;
+        if (p.agent_name !== undefined) prof.agent_name = p.agent_name;
+        if (p.companion_id !== undefined) prof.companion_id = p.companion_id;
+        if (p.avatar !== undefined) prof.avatar = p.avatar;
+        return workerRequest('guild/setProfile', prof);
+      }
+      case 'companions/refresh':
+        return refreshCompanions();
       case 'quest/confirmAnchor': {
         var payload = { quest_id: p.quest_id, anchor: p.anchor };
         if (p.round_budget !== undefined) payload.round_budget = p.round_budget;
@@ -313,6 +405,7 @@
         if (p.spkiFingerprint !== undefined && p.spkiFingerprint !== '') jp.spkiFingerprint = p.spkiFingerprint;
         if (p.memberId !== undefined && p.memberId !== '') jp.memberId = p.memberId;
         if (p.createGuild === true) jp.createGuild = true;
+        if (p.guildName !== undefined && p.guildName !== '') jp.guildName = p.guildName;
         return workerRequest('relay/join', jp);
       }
       case 'relay/leave':
@@ -355,6 +448,8 @@
       } catch (e) { hostLoaded = false; }
       if (!hostLoaded) await workerRequest('identity/bootstrapLocal', {});
       try { await workerRequest('relay/restore', {}); } catch (e) { /* offline ok */ }
+      await refreshCompanions();
+      await setupCompanionWatch();
       await reportRoutineStatus('listening');
       scheduleBroadcast();
     } catch (e) {
@@ -377,13 +472,15 @@
       }
       return;
     }
+    if (msg.type === 'companions-changed') { onCompanionsChanged(msg); return; }
     if (msg.type === 'routine-subscriptions') scheduleBroadcast();
   });
 
   // Expose pure helpers for sandbox-self checks only (no secrets/gestures).
   globalThis.__cindyA2aInternals = {
     canonicalize: canonicalize, sha256Hex: sha256Hex, jcsHash: jcsHash,
-    toolMethods: Object.keys(TOOL_METHODS), routineTypes: ROUTINE_TYPES.slice()
+    toolMethods: Object.keys(TOOL_METHODS), routineTypes: ROUTINE_TYPES.slice(),
+    refreshCompanions: refreshCompanions
   };
 
   boot();

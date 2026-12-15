@@ -1,0 +1,369 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const {
+  Identity, tmpDir,
+} = require('./helpers');
+const {
+  spawnWorker, gestureFor, wait, waitFor, confirmAnchor, blindFlow, setupDualGuild,
+} = require('./worker-harness');
+
+const ROOT = path.resolve(__dirname, '..');
+const PLUGIN_DIR = path.join(ROOT, 'plugin');
+
+function zipEntries(buf) {
+  let eocd = -1;
+  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65557); i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error('zip EOCD not found');
+  const count = buf.readUInt16LE(eocd + 10);
+  let off = buf.readUInt32LE(eocd + 16);
+  const names = [];
+  for (let i = 0; i < count; i++) {
+    const nameLen = buf.readUInt16LE(off + 28);
+    const extraLen = buf.readUInt16LE(off + 30);
+    const commentLen = buf.readUInt16LE(off + 32);
+    names.push(buf.subarray(off + 46, off + 46 + nameLen).toString('utf8'));
+    off += 46 + nameLen + extraLen + commentLen;
+  }
+  return names;
+}
+
+test('M3.5 multi-guild: guilds/squads/quest channels, profiles, companion sync, guild isolation and legacy state migration', async () => {
+  const dir = tmpDir('cindy-m35-multi-');
+  let w = spawnWorker(dir);
+  try {
+    await w.rpc('identity/bootstrapLocal', {});
+    const init = await w.rpc('state/snapshot', {});
+    assert.equal(init.guilds.length, 1);
+    const initialId = init.active_guild_id;
+    assert.equal(init.guild.name, '我的公会');
+    assert.ok(Array.isArray(init.guild.squads) && init.guild.squads.length >= 1);
+    // Create a new local guild and verify it becomes active while old guild remains.
+    const created = await w.rpc('guild/create', { name: '星火游戏工坊' });
+    const g1 = created.guild.id;
+    assert.equal(created.snapshot.guild.name, '星火游戏工坊');
+    assert.equal(created.snapshot.guilds.length, 2);
+    assert.equal(created.snapshot.active_guild_id, g1);
+    // Create squad & quest channel in that squad.
+    const sq = await w.rpc('squad/create', { name: '数值与 QA 组' });
+    assert.equal(sq.squads.length, 2);
+    const draft = await w.rpc('ui/questDraft', { text: '护盾与 Boss 容错攻坚', squad_id: sq.squad.id });
+    assert.equal(draft.quest_id.length > 0, true);
+    const snapQ = await w.rpc('state/snapshot', {});
+    const q = snapQ.quests.find((x) => x.quest_id === draft.quest_id);
+    assert.equal(q.squad_id, sq.squad.id);
+    assert.equal(snapQ.guild.squads.some((x) => x.id === sq.squad.id), true);
+    // Persist human-readable member profile.
+    const prof = await w.rpc('guild/setProfile', {
+      display_name: '阿澈', agent_name: '小栗', companion_id: null,
+      avatar: { src: null, fallback: '栗' },
+    });
+    assert.equal(prof.profile.display_name, '阿澈');
+    assert.equal(prof.profile.agent_name, '小栗');
+    assert.equal(prof.profile.role, 'founder');
+    // Sync real companions from main.js -> fills companion_id/avatar if not chosen.
+    const synced = await w.rpc('ui/syncCompanions', {
+      observedAt: Date.now(),
+      companions: [
+        { id: 'comp_1', name: '小栗', description: '玩法策划', status: 'idle', activity: { phase: 'idle' }, home: { isSelf: true, online: true }, avatar: { src: null, fallback: '栗' } },
+        { id: 'comp_2', name: '小爱', description: '风险审查', status: 'running', activity: { phase: 'running', workingPhase: 'thinking', summary: '检查边界' }, home: { isSelf: true, online: true }, avatar: { src: null, fallback: '爱' } },
+      ],
+    });
+    assert.equal(synced.count, 2);
+    const snapProf = await w.rpc('state/snapshot', {});
+    const localProfile = snapProf.profiles[snapProf.identity.member_id];
+    assert.equal(localProfile.display_name, '阿澈');
+    assert.equal(localProfile.agent_name, '小栗');
+    assert.equal(localProfile.companion_id, 'comp_1');
+    assert.equal(snapProf.companions.length, 2);
+    // Per-guild memory isolation & persistence across switch.
+    const card = await w.rpc('tool/guild_memory', { op: 'put', subject_key: 'guild1.rule', text: 'guild one rule', applies_when: 'g1', not_for: 'g2' });
+    assert.equal(card.card.author_member, snapProf.identity.member_id);
+    const switched = await w.rpc('guild/switch', { guild_id: initialId });
+    assert.equal(switched.snapshot.guild.id, initialId);
+    assert.equal((await w.rpc('tool/guild_memory', { op: 'search', query: 'guild1.rule' })).results.length, 0);
+    assert.equal((await w.rpc('state/snapshot', {})).quests.length, 0);
+    await w.rpc('guild/switch', { guild_id: g1 });
+    assert.equal((await w.rpc('tool/guild_memory', { op: 'search', query: 'guild1.rule' })).results.length, 1);
+    const backSnap = await w.rpc('state/snapshot', {});
+    assert.equal(backSnap.quests.some((x) => x.quest_id === draft.quest_id), true);
+    assert.equal(backSnap.guilds.length, 2);
+    assert.equal(backSnap.guilds.find((g) => g.id === g1).name, '星火游戏工坊');
+    assert.equal(backSnap.profiles[backSnap.identity.member_id].agent_name, '小栗');
+    await w.close();
+
+    // Reload from disk: guild/profile/memory persist.
+    w = spawnWorker(dir);
+    const reloaded = await w.rpc('state/snapshot', {});
+    assert.equal(reloaded.guild.id, g1);
+    assert.equal(reloaded.guilds.length, 2);
+    assert.equal(reloaded.profiles[reloaded.identity.member_id].display_name, '阿澈');
+    assert.equal((await w.rpc('tool/guild_memory', { op: 'search', query: 'guild1.rule' })).results.length, 1);
+    await w.close();
+  } finally {
+    try { await w.close(); } catch { /* ignore */ }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  // Legacy single-guild state migration: remove guilds registry; active top-level data must survive.
+  const legacyDir = tmpDir('cindy-m35-legacy-');
+  let lw = spawnWorker(legacyDir);
+  try {
+    await lw.rpc('identity/bootstrapLocal', {});
+    await lw.rpc('tool/guild_memory', { op: 'put', subject_key: 'legacy.rule', text: 'legacy card survives', applies_when: 'old', not_for: 'new' });
+    await lw.close();
+    const statePath = path.join(legacyDir, 'state.json');
+    const st = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    delete st.guilds;
+    delete st.activeGuildId;
+    st.v = 2;
+    fs.writeFileSync(statePath, JSON.stringify(st));
+    lw = spawnWorker(legacyDir);
+    const migrated = await lw.rpc('state/snapshot', {});
+    assert.equal(migrated.guilds.length, 1);
+    assert.equal(migrated.guild.id, 'local-guild');
+    assert.equal(migrated.guild.name, '我的公会');
+    assert.equal(migrated.guild.squads.length >= 1, true);
+    assert.equal((await lw.rpc('tool/guild_memory', { op: 'search', query: 'legacy.rule' })).results.length, 1);
+    assert.equal(migrated.identity.ready, true);
+  } finally {
+    try { await lw.close(); } catch { /* ignore */ }
+    fs.rmSync(legacyDir, { recursive: true, force: true });
+  }
+});
+
+test('M3.5 activity stream: ordered structured cards with profiles, blind/flip cards, claim levels, need-human, human decisions and artifact preview', async () => {
+  const g = await setupDualGuild();
+  try {
+    const aId = g.aInfo.member_id, bId = g.bInfo.member_id;
+    await g.A.rpc('guild/setProfile', { display_name: '阿澈', agent_name: '小栗', avatar: { src: null, fallback: '栗' } });
+    await g.B.rpc('guild/setProfile', { display_name: '粟粟', agent_name: '小爱', avatar: { src: null, fallback: '爱' } });
+    const questId = 'q_activity';
+    await confirmAnchor(g.A, { questId, text: '过载护盾机制攻坚', wallClockMs: 60000, blindTimeoutMs: 5000 });
+    await waitFor(async () => (await g.B.rpc('state/snapshot', {})).quests.some((q) => q.quest_id === questId && q.phase === 'blind_commit'), 5000, 'B lock');
+    await blindFlow(g.A, aId, g.B, bId, questId);
+    const art = await g.A.rpc('tool/guild_publish_artifact', { quest_id: questId, title: '护盾数值模拟表.csv', kind: 'report', content: 'round,time\n1,38.4' });
+    await waitFor(async () => (await g.A.rpc('state/snapshot', {})).artifacts.some((a) => a.artifact_id === art.artifact_id), 5000, 'artifact');
+    const claimV = { id: 'cv', text: '吸收上限为 1 次', level: 'VERIFIED', evidence_refs: [{ id: art.artifact_id, digest: art.hash }], derived_from: [] };
+    const claimI = { id: 'ci', text: '反伤冷却 1.2 秒足够', level: 'INFERRED', evidence_refs: [{ id: art.artifact_id, digest: art.hash }], derived_from: [] };
+    const claimS = { id: 'cs', text: '可能影响 Boss 二阶段', level: 'SPECULATION', evidence_refs: [], derived_from: [] };
+    await g.A.rpc('tool/guild_post', { quest_id: questId, kind: 'proposal', text: '护盾与反伤方案', claims: [claimV, claimI, claimS] });
+    await g.B.rpc('tool/guild_post', { quest_id: questId, kind: 'pass', text: '暂无新增信息' });
+    const need = await g.A.rpc('tool/guild_post', { quest_id: questId, kind: 'need_human', text: '无敌帧是否保留？' });
+    const decP = { quest_id: questId, target: need.need_id, resolution: '保留 0.5 秒无敌帧' };
+    await g.A.rpc('human/decision', { ...decP, gesture: gestureFor(decP) });
+    const conP = { quest_id: questId, constraint: '反伤冷却固定 1.2 秒' };
+    await g.A.rpc('human/constraint', { ...conP, gesture: gestureFor(conP) });
+    await waitFor(async () => {
+      const snap = await g.A.rpc('state/snapshot', {});
+      const kinds = new Set(snap.activity.map((x) => x.kind));
+      return ['blind_commit', 'blind_reveal', 'blind_unlocked', 'critique', 'pass', 'need_human', 'human_decision', 'human_constraint', 'artifact'].every((k) => kinds.has(k));
+    }, 8000, 'activity kinds');
+    const snapA = await g.A.rpc('state/snapshot', {});
+    const acts = snapA.activity;
+    for (let i = 1; i < acts.length; i++) assert.ok(acts[i].ts >= acts[i - 1].ts, 'activity must be in time order');
+    const crit = acts.find((x) => x.kind === 'critique' && x.claims && x.claims.length === 3);
+    assert.ok(crit);
+    assert.deepEqual(crit.claims.map((c) => c.level).sort(), ['INFERRED', 'SPECULATION', 'VERIFIED']);
+    assert.equal(crit.member.agent_name, '小栗');
+    assert.equal(crit.member.display_name, '阿澈');
+    assert.equal(crit.member.role, 'founder');
+    assert.ok(crit.member.avatar && crit.member.avatar.fallback === '栗');
+    const commit = acts.find((x) => x.kind === 'blind_commit');
+    assert.ok(commit && commit.member.agent_name);
+    assert.equal(JSON.stringify(commit).includes('A private review'), false);
+    const reveal = acts.find((x) => x.kind === 'blind_reveal');
+    assert.ok(reveal && typeof reveal.content === 'string' && reveal.content.length > 0);
+    const artItem = acts.find((x) => x.kind === 'artifact');
+    assert.ok(artItem && artItem.content_preview.includes('round') && artItem.title === '护盾数值模拟表.csv');
+    const needItem = acts.find((x) => x.kind === 'need_human');
+    assert.ok(needItem && needItem.question === '无敌帧是否保留？');
+    const decItem = acts.find((x) => x.kind === 'human_decision');
+    assert.equal(decItem.resolution, '保留 0.5 秒无敌帧');
+    const conItem = acts.find((x) => x.kind === 'human_constraint');
+    assert.equal(conItem.constraint, '反伤冷却固定 1.2 秒');
+    const passItem = acts.find((x) => x.kind === 'pass');
+    assert.ok(passItem && passItem.note);
+    // B's local activity also uses B's own human profile.
+    await waitFor(async () => (await g.B.rpc('state/snapshot', {})).activity.some((x) => x.kind === 'human_decision'), 5000, 'B human_decision activity');
+    const snapB = await g.B.rpc('state/snapshot', {});
+    const bPass = snapB.activity.find((x) => x.kind === 'pass' && x.member_id === bId);
+    assert.equal(bPass.member.agent_name, '小爱');
+    assert.equal(bPass.member.display_name, '粟粟');
+  } finally { await g.close(); }
+});
+
+function createMainVm({ companionsApi, snapshot }) {
+  const sent = [];
+  let hostHandler = null;
+  const nodeCalls = [];
+  const bus = new Map();
+  class MockBC {
+    constructor(name) { this.name = name; this.onmessage = null; if (!bus.has(name)) bus.set(name, []); bus.get(name).push(this); }
+    postMessage(data) { for (const peer of bus.get(this.name) || []) { if (peer === this) continue; setTimeout(() => { try { if (peer.onmessage) peer.onmessage({ data }); } catch { /* ignore */ } }, 0); } }
+  }
+  const sandbox = {
+    console, setTimeout, clearTimeout, TextEncoder, Date, Math, JSON, Object, Array, String, Number, Boolean, Error,
+    Map, Set, Uint8Array, Uint32Array, DataView, Buffer,
+    BroadcastChannel: MockBC,
+    fetch: async () => ({ ok: true, json: async () => ({}) }),
+    crypto: { getRandomValues: (a) => require('node:crypto').randomFillSync(a) },
+    cindy: {
+      onHostMessage(fn) { hostHandler = fn; },
+      async send(msg) { sent.push(msg); return { ok: true, accepted: 1, duplicate: false }; },
+      ...(companionsApi ? { companions: companionsApi } : {}),
+      node: {
+        async request(req) {
+          nodeCalls.push({ method: req.method, params: req.params });
+          if (req.method === 'identity/bootstrapHost') return { ok: true, result: { identity_loaded: false } };
+          if (req.method === 'identity/bootstrapLocal') return { ok: true, result: { identity_loaded: true, identity: snapshot.identity } };
+          if (req.method === 'relay/restore') return { ok: true, result: { restored: false } };
+          if (req.method === 'routine/setStatus') return { ok: true, result: { ok: true } };
+          if (req.method === 'state/snapshot') return { ok: true, result: snapshot };
+          if (req.method === 'ui/syncCompanions') return { ok: true, result: { ok: true, count: (req.params.companions || []).length } };
+          if (req.method === 'ui/markRead') return { ok: true, result: { ok: true } };
+          return { ok: true, result: { ok: true } };
+        },
+      },
+    },
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(PLUGIN_DIR, 'main.js'), 'utf8'), sandbox, { filename: 'main.js' });
+  const page = new MockBC('cindy-a2a-ui');
+  const messages = [];
+  page.onmessage = (ev) => { if (ev && ev.data) messages.push(ev.data); };
+  return { sandbox, sent, nodeCalls, page, messages, getHostHandler: () => hostHandler };
+}
+
+test('M3.5 companions integration in main.js: real list/avatar/watch sync to UI/worker; graceful fallback on unsupported or denied', async () => {
+  const baseSnapshot = {
+    identity: { member_id: 'm_test', fingerprint: 'fp', pubkey: 'pk', source: 'worker_private_file', boundary: '0600' },
+    connection: { state: 'local' }, guild: { id: 'g', name: '我的公会', squads: [], members: [] },
+    profiles: {}, guilds: [], quests: [], memories: { l0: { entries: [] }, cards: [] },
+    proposals: [], inbox: { items: [], pending_count: 0 }, settings: {}, artifacts: [], alerts: {}, activity: [],
+    companions: [], unread_count: 0, meta: { data_dir: '~/.cindy-a2a/test' },
+  };
+  let listCalls = 0;
+  let avatarCalls = 0;
+  let watchCalls = 0;
+  const comps = [
+    { id: 'comp_1', name: '小栗', description: '玩法策划', status: 'idle', activity: { phase: 'idle' }, home: { isSelf: true, online: true }, interactions: [], unread: false },
+    { id: 'comp_2', name: '小爱', description: '风险审查', status: 'running', activity: { phase: 'running', workingPhase: 'thinking', summary: '检查边界' }, home: { isSelf: true, online: true }, interactions: [], unread: true },
+  ];
+  const h = createMainVm({
+    snapshot: baseSnapshot,
+    companionsApi: {
+      async list() { listCalls++; return { companions: comps, observedAt: Date.now() }; },
+      async avatar({ companionId }) { avatarCalls++; return { src: null, fallback: companionId === 'comp_1' ? '栗' : '爱' }; },
+      async watch() { watchCalls++; return { subscriptionId: 'sub_1' }; },
+    },
+  });
+  const stateMsg = await waitFor(() => h.messages.find((m) => m.type === 'state' && m.companions && m.companions.available === true && m.companions.companions.length === 2), 5000, 'companions broadcast');
+  assert.equal(listCalls, 1);
+  assert.equal(avatarCalls, 2);
+  assert.equal(watchCalls, 1);
+  assert.equal(stateMsg.companions.companions[0].name, '小栗');
+  assert.equal(stateMsg.companions.companions[0].avatar.fallback, '栗');
+  const syncCall = h.nodeCalls.find((c) => c.method === 'ui/syncCompanions');
+  assert.ok(syncCall && syncCall.params.companions.length === 2);
+  // companions-changed triggers debounced re-list.
+  h.getHostHandler()({ type: 'companions-changed', subscriptionId: 'sub_1', seq: 2 });
+  await waitFor(() => listCalls >= 2, 3000, 'companions-changed re-list');
+  // Old host: no companions entry -> no crash, degraded state broadcast, routine status still sent.
+  const hOld = createMainVm({ snapshot: baseSnapshot, companionsApi: undefined });
+  const oldState = await waitFor(() => hOld.messages.find((m) => m.type === 'state' && m.companions && m.companions.available === false), 5000, 'unsupported companions state');
+  assert.equal(oldState.companions.reason, 'unsupported');
+  assert.ok(hOld.sent.some((m) => m.type === 'routine-request' && m.action === 'status' && m.status === 'listening'));
+  // Permission error: degraded with reason, no white screen/error crash.
+  const hDenied = createMainVm({
+    snapshot: baseSnapshot,
+    companionsApi: {
+      async list() { const e = new Error('PERMISSION_DENIED'); e.code = 'PERMISSION_DENIED'; throw e; },
+      async avatar() { return { src: null, fallback: '伙' }; },
+      async watch() { throw new Error('PERMISSION_DENIED'); },
+    },
+  });
+  const deniedState = await waitFor(() => hDenied.messages.find((m) => m.type === 'state' && m.companions && m.companions.available === false), 5000, 'denied companions state');
+  assert.equal(deniedState.companions.reason, 'PERMISSION_DENIED');
+});
+
+test('M3.5 UI/i18n/static quality: four-column layout, no raw technical noise or milliseconds, complete bilingual keys, screenshots and clean package', () => {
+  const mainHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'main.html'), 'utf8');
+  // Four-column desktop product structure + modals.
+  for (const id of ['guild-rail-list', 'channel-sidebar', 'main-stage', 'member-sidebar', 'open-guild-modal-btn', 'open-settings-btn',
+    'squad-list', 'open-quest-btn', 'tab-memory', 'tab-gate', 'profile-strip', 'member-sidebar',
+    'activity-feed', 'btn-constraint-modal', 'btn-abort-modal', 'modal-quest', 'modal-guild', 'modal-settings', 'modal-constraint',
+    'companion-picker', 'tech-details', 'members-online', 'members-thinking', 'members-afk', 'companions-notice']) {
+    assert.ok(mainHtml.includes(`id="${id}"`), `main.html missing #${id}`);
+  }
+  assert.ok(mainHtml.includes('伙伴自动协作频道 · 人类仅观战不发消息'));
+  assert.equal(/毫秒|\b20000\b|\b1800000\b/.test(mainHtml), false, 'visible UI must not expose raw millisecond values');
+  assert.equal(/member_id|pubkey|SPKI/.test(mainHtml.replace(/id="[^"]*"/g, '')), false, 'raw technical identifiers must stay out of main screen copy');
+  assert.equal(/<script(?![^>]*\bsrc=)[^>]*>/i.test(mainHtml), false);
+  const visibleHtml = mainHtml.slice(0, mainHtml.indexOf('id="legacy-compat"'));
+  assert.equal(/setting-partners/.test(visibleHtml), false, 'no visible comma-separated partner input');
+  const css = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'main.css'), 'utf8');
+  assert.ok(css.includes('grid-template-columns: 68px 248px minmax(0, 1fr) 224px'));
+  assert.ok(css.includes('[data-theme="dark"]') && css.includes('prefers-color-scheme: dark') && css.includes('var(--'));
+  assert.ok(css.includes('@media (max-width: 1180px)'));
+  const mainUi = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'main-ui.js'), 'utf8');
+  assert.ok(mainUi.includes("params.get('demo') === '1'") && mainUi.includes("params.get('theme')"));
+  for (const kind of ['blind_commit', 'blind_reveal', 'critique', 'need_human', 'artifact', 'human_decision', 'human_constraint', 'pass']) {
+    assert.ok(mainUi.includes(`kind: '${kind}'`), `demo activity missing ${kind}`);
+  }
+  assert.ok(mainUi.includes('小栗') && mainUi.includes('阿澈') && mainUi.includes('星火游戏工坊'));
+  // No comma-separated technical setting inputs visible in main copy (legacy hidden field only).
+  assert.ok(mainHtml.indexOf('id="setting-partners"') > mainHtml.indexOf('id="legacy-compat"'));
+  // Bilingual dictionary key parity and non-empty strings.
+  const ctx = { window: {} };
+  vm.runInNewContext(fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'i18n.js'), 'utf8'), ctx);
+  const text = ctx.window.GuildText;
+  assert.ok(text && text.zh && text.en);
+  const zk = Object.keys(text.zh).sort();
+  const ek = Object.keys(text.en).sort();
+  assert.deepEqual(zk, ek);
+  assert.ok(zk.length >= 80);
+  for (const k of zk) {
+    assert.equal(typeof text.zh[k], 'string'); assert.ok(text.zh[k].length > 0);
+    assert.equal(typeof text.en[k], 'string'); assert.ok(text.en[k].length > 0);
+    assert.equal(text.zh[k].includes('\u4e3b\u4eba'), false);
+    assert.equal(text.zh[k].includes('\u4e3b\u4ec6'), false);
+  }
+  // Panel & settings static IDs preserved and friendly units.
+  const panelHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'panel.html'), 'utf8');
+  for (const id of ['panel-guild-name', 'panel-connection', 'panel-quests', 'panel-inbox', 'panel-routine', 'panel-partners']) {
+    assert.ok(panelHtml.includes(`id="${id}"`), `panel missing #${id}`);
+  }
+  const settingsHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'settings.html'), 'utf8');
+  assert.equal(/毫秒|\b20000\b|\b1800000\b/.test(settingsHtml), false);
+  assert.ok(settingsHtml.includes('settings-tech-details'));
+  assert.ok(settingsHtml.indexOf('id="settings-identity"') > settingsHtml.indexOf('id="settings-tech-details"'));
+  // Screenshots exist, are real 1440x900 PNGs, differ between light and dark, and stay outside plugin/.
+  const shotsDir = path.join(ROOT, 'docs', 'screenshots');
+  for (const name of ['main-light.png', 'main-dark.png']) {
+    const p = path.join(shotsDir, name);
+    assert.ok(fs.existsSync(p), `missing screenshot ${name}`);
+    const buf = fs.readFileSync(p);
+    assert.deepEqual([...buf.subarray(0, 8)], [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+    assert.equal(buf.readUInt32BE(16), 1440);
+    assert.equal(buf.readUInt32BE(20), 900);
+    assert.ok(buf.length > 50000, `${name} looks suspiciously small/blank`);
+  }
+  assert.notDeepEqual(
+    fs.readFileSync(path.join(shotsDir, 'main-light.png')),
+    fs.readFileSync(path.join(shotsDir, 'main-dark.png')),
+  );
+  assert.equal(fs.existsSync(path.join(PLUGIN_DIR, 'screenshots')), false);
+  // Clean package audit when artifact exists: no tests/fixtures/screenshots/pem.
+  for (const f of fs.readdirSync(PLUGIN_DIR)) {
+    if (!/^cindy-a2a-.*\.cindy$/.test(f)) continue;
+    const names = zipEntries(fs.readFileSync(path.join(PLUGIN_DIR, f)));
+    assert.equal(names.some((n) => /(^|\/)(tests?|fixtures|screenshots)(\/|$)/.test(n)), false, `${f} contains non-runtime test assets`);
+    assert.equal(names.some((n) => /\.(pem|png)$/.test(n)), false, `${f} contains fixture/image`);
+    assert.ok(names.includes('ghost.json') && names.includes('ui/i18n.js') && names.includes('main.html'));
+  }
+});

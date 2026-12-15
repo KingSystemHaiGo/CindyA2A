@@ -161,12 +161,237 @@ class WorkerCore {
     this._pendingBlindChecks = new Set();
     this._deadlineInFlight = new Set();
     this.routineStatus = this.state.routineStatus || { listening: false, status: 'disconnected' };
+    this.guilds = this.state.guilds && typeof this.state.guilds === 'object' ? this.state.guilds : {};
+    this.localPresence = this.state.localPresence || 'active';
+    this.companions = [];
     this.presence = new PresenceManager({ now: this.now, quorum: 2 });
     this.quarantine = new IngressQuarantine({ now: this.now });
     this.governor = new QuotaGovernor({ now: this.now, limits: { memberPerHour: this.config.hourlyLimit } });
     this.state.routine = this.routineStatus;
     this._initialized = false;
     this._notificationSeq = 0;
+    this._ensureGuildRegistry();
+  }
+
+  _ensureGuildRegistry() {
+    if (!this.guilds || typeof this.guilds !== 'object') this.guilds = {};
+    const activeId = this.config.guildId || 'local-guild';
+    if (!this.guilds[activeId]) {
+      const squads = this.state.squads || [{ id: `sq_${sha256Hex(activeId).slice(0, 8)}`, name: '核心小组' }];
+      this.guilds[activeId] = {
+        id: activeId,
+        name: this.config.guildName || (activeId === 'local-guild' ? '我的公会' : activeId),
+        kind: this.config.relay ? 'relay' : 'local',
+        createdAt: this.now(),
+        squads,
+        member_profiles: {},
+        context: null,
+      };
+    }
+    for (const g of Object.values(this.guilds)) {
+      if (!Array.isArray(g.squads) || g.squads.length === 0) {
+        g.squads = [{ id: `sq_${sha256Hex(String(g.id || 'g')).slice(0, 8)}`, name: '核心小组' }];
+      }
+      if (!g.member_profiles || typeof g.member_profiles !== 'object') g.member_profiles = {};
+    }
+    return this.guilds[activeId];
+  }
+
+  _activeGuildMeta() {
+    return this._ensureGuildRegistry();
+  }
+
+  _contextSnapshot() {
+    return {
+      guildName: this.config.guildName || this._activeGuildMeta().name,
+      relay: this.config.relay ? { ...this.config.relay } : null,
+      events: this.log ? this.log.allEvents() : [],
+      memory: this.memory.exportState(),
+      quests: Object.fromEntries(this.quests),
+      artifacts: Object.fromEntries(this.artifacts),
+      proposals: Object.fromEntries(this.proposals),
+      inbox: this.inbox,
+      notifiedEvents: Object.fromEntries(this.notifiedEvents),
+      blindSecrets: Object.fromEntries(this.blindSecrets),
+      readState: { ...this.readState },
+      validationErrors: this.validationErrors.slice(-50),
+      routineStatus: { ...this.routineStatus },
+    };
+  }
+
+  _saveActiveContextToMeta() {
+    const meta = this._activeGuildMeta();
+    meta.context = this._contextSnapshot();
+    meta.kind = this.config.relay ? 'relay' : (meta.kind || 'local');
+    meta.name = this.config.guildName || meta.name;
+  }
+
+  _unreadFromContext(ctx) {
+    if (!ctx) return 0;
+    const since = (ctx.readState && ctx.readState.last_read_at) || 0;
+    let n = 0;
+    for (const x of (ctx.inbox || [])) {
+      if ((x.status === 'pending' || x.status === 'failed') && (x.created_at || 0) > since) n++;
+    }
+    for (const p of Object.values(ctx.proposals || {})) {
+      if (p.status === 'pending' && (p.created_at || 0) > since) n++;
+    }
+    for (const q of Object.values(ctx.quests || {})) {
+      for (const need of ((q.state && q.state.needs_human) || [])) {
+        if (!need.resolved && (need.created_at || 0) > since) n++;
+      }
+    }
+    return n;
+  }
+
+  _applyContext(ctx, guildId) {
+    const meta = this.guilds[guildId] || this._ensureGuildRegistry();
+    ctx = ctx || {};
+    this.config.guildId = guildId;
+    this.config.guildName = ctx.guildName || meta.name || '我的公会';
+    this.config.relay = ctx.relay ? { ...ctx.relay } : null;
+    const memberId = this.config.memberId || (this.identity ? `m_${this.identity.fingerprint}` : null);
+    const log = new SignedLog({ guildId, identity: this.identity, now: this.now });
+    if (memberId) log.setMemberId(memberId);
+    const events = Array.isArray(ctx.events) ? ctx.events : [];
+    if (events.length) {
+      const admissions = events.filter((e) => e.type === 'member.admitted');
+      const rest = events.filter((e) => e.type !== 'member.admitted')
+        .sort((a, b) => (a.member_id === b.member_id ? a.seq - b.seq : String(a.member_id).localeCompare(String(b.member_id))));
+      for (const ev of [...admissions, ...rest]) log.ingest(ev, { evidence: true });
+    }
+    log.onWithholdSuspect = () => this._emitStateChanged();
+    log.onEquivocation = () => this._emitStateChanged();
+    this.log = log;
+    this.memory = new AtomicMemoryStore({ now: this.now });
+    if (ctx.memory) this.memory.importState(ctx.memory);
+    this.quests = new Map(Object.entries(ctx.quests || {}));
+    this.artifacts = new Map(Object.entries(ctx.artifacts || {}));
+    this.proposals = new Map(Object.entries(ctx.proposals || {}));
+    this.inbox = Array.isArray(ctx.inbox) ? ctx.inbox : [];
+    this.notifiedEvents = new Map(Object.entries(ctx.notifiedEvents || {}));
+    this.blindSecrets = new Map(Object.entries(ctx.blindSecrets || {}));
+    this.readState = ctx.readState || { last_read_at: 0 };
+    this.validationErrors = Array.isArray(ctx.validationErrors) ? ctx.validationErrors : [];
+    this.routineStatus = ctx.routineStatus || { listening: false, status: 'disconnected' };
+    this.transport = null;
+    this.engine = null;
+    this.presence = new PresenceManager({ now: this.now, quorum: 2 });
+    if (log.memberId) {
+      this.presence.addMember(log.memberId, { now: this.now() });
+      if (this.localPresence === 'afk') this.presence.members.get(log.memberId).status = 'afk';
+    }
+  }
+
+  _guildSummaries() {
+    const activeId = this.config.guildId;
+    const out = [];
+    for (const g of Object.values(this.guilds)) {
+      let unread = 0;
+      if (g.id === activeId) unread = this._computeUnread();
+      else if (g.context) unread = this._unreadFromContext(g.context);
+      let conn = 'local';
+      if (g.id === activeId) {
+        if (!this.engine) conn = this.config.relay ? 'disconnected' : 'local';
+        else conn = this.engine.connected ? 'connected' : (this.transport?.state || 'disconnected');
+      } else if (g.kind === 'relay') conn = (g.context?.relay?.sessionToken) ? 'saved' : 'offline';
+      out.push({
+        id: g.id, name: g.name, kind: g.kind || 'local', unread, connection: conn,
+        squads: (g.squads || []).map((s) => ({ ...s })),
+      });
+    }
+    return out;
+  }
+
+  _defaultProfile(memberId, index) {
+    const localId = this.log ? this.log.memberId : null;
+    const isLocal = memberId === localId;
+    return {
+      member_id: memberId,
+      display_name: isLocal ? '我' : `成员 ${index + 1}`,
+      agent_name: isLocal ? '本机伙伴' : `伙伴 ${index + 1}`,
+      companion_id: null,
+      avatar: { src: null, fallback: isLocal ? '我' : String.fromCodePoint(0x41 + (index % 26)) },
+      role: this.log ? (this.log.roles.get(memberId) || 'member') : 'member',
+    };
+  }
+
+  _resolveProfiles() {
+    const meta = this._activeGuildMeta();
+    const stored = meta.member_profiles || {};
+    const memberIds = [...(this.log ? this.log.pubkeys.keys() : [])];
+    const localId = this.log ? this.log.memberId : null;
+    const ordered = memberIds.slice().sort((a, b) => (a === localId ? -1 : b === localId ? 1 : a.localeCompare(b)));
+    const profiles = {};
+    ordered.forEach((m, i) => {
+      const base = this._defaultProfile(m, i);
+      const s = stored[m] || {};
+      profiles[m] = {
+        ...base,
+        display_name: typeof s.display_name === 'string' && s.display_name ? s.display_name : base.display_name,
+        agent_name: typeof s.agent_name === 'string' && s.agent_name ? s.agent_name : base.agent_name,
+        companion_id: s.companion_id || null,
+        avatar: s.avatar && typeof s.avatar === 'object' ? { src: s.avatar.src || null, fallback: s.avatar.fallback || base.avatar.fallback } : base.avatar,
+        role: (this.log ? this.log.roles.get(m) : null) || s.role || base.role,
+      };
+    });
+    return profiles;
+  }
+
+  _buildActivity(questId = null) {
+    const profiles = this._resolveProfiles();
+    const events = this.log ? this.log.allEvents() : [];
+    const sorted = events.slice().sort((a, b) => (a.ts === b.ts ? (a.member_id === b.member_id ? a.seq - b.seq : a.member_id.localeCompare(b.member_id)) : a.ts - b.ts));
+    const items = [];
+    for (const ev of sorted) {
+      const payload = ev.payload || {};
+      if (questId && payload.quest_id && payload.quest_id !== questId) continue;
+      if (questId && !payload.quest_id && ev.type !== 'member.admitted') continue;
+      const member = profiles[ev.member_id] || this._defaultProfile(ev.member_id, 0);
+      const base = {
+        id: ev.event_id, ts: ev.ts, member_id: ev.member_id, member,
+        quest_id: payload.quest_id || null,
+      };
+      if (ev.type === 'anchor.locked') {
+        items.push({ ...base, kind: 'anchor_locked', title: '锁定四要素锚点', anchor: payload.anchor || null });
+      } else if (ev.type === 'quest.created') {
+        items.push({ ...base, kind: 'quest_created', title: '议题发车', participants: payload.participants || [] });
+      } else if (ev.type === 'blind.commit') {
+        items.push({ ...base, kind: 'blind_commit', title: '加密盲审承诺已提交', commitment: payload.commitment || '', masked: payload.commitment ? `${String(payload.commitment).slice(0, 8)}…` : '' });
+      } else if (ev.type === 'blind.reveal') {
+        items.push({ ...base, kind: 'blind_reveal', title: '翻牌揭示盲审', content: payload.content || '' });
+      } else if (ev.type === 'blind.unlocked') {
+        items.push({ ...base, kind: 'blind_unlocked', title: '盲审解封，进入质证' });
+      } else if (ev.type === 'critique.proposal') {
+        items.push({ ...base, kind: 'critique', title: '质证发言', text: payload.text || '', claims: payload.claims || [] });
+      } else if (ev.type === 'synthesis') {
+        items.push({ ...base, kind: 'synthesis', title: '收敛综合', text: payload.summary || '', claims: payload.claims || [] });
+      } else if (ev.type === 'pass') {
+        items.push({ ...base, kind: 'pass', note: payload.note || '无新增信息，pass' });
+      } else if (ev.type === 'need.human') {
+        const q = this.quests.get(payload.quest_id);
+        const need = q && (q.state.needs_human || []).find((n) => n.id === payload.need_id);
+        items.push({ ...base, kind: 'need_human', need_id: payload.need_id, question: payload.question || '', resolved: !!(need && need.resolved), resolution: (need && need.resolution) || null });
+      } else if (ev.type === 'human.decision') {
+        items.push({ ...base, kind: 'human_decision', title: '人类拍板', resolution: payload.resolution || '', target: payload.target || null });
+      } else if (ev.type === 'human.constraint') {
+        items.push({ ...base, kind: 'human_constraint', title: '人类补充约束', constraint: payload.constraint || '', seq: payload.seq || null });
+      } else if (ev.type === 'artifact.published') {
+        const safePreview = clampStr(payload.content || '', 400);
+        items.push({
+          ...base, kind: 'artifact', artifact_id: payload.artifact_id, title: payload.title || '',
+          artifact_kind: payload.kind || 'note', summary: payload.summary || '',
+          size_bytes: payload.size_bytes || 0, content_preview: safePreview, hash: payload.hash || '',
+        });
+      } else if (ev.type === 'draft.report') {
+        items.push({ ...base, kind: 'draft_report', title: '形成待拍板草稿', summary: payload.summary || '', unresolved: !!payload.unresolved });
+      } else if (ev.type === 'ask.peer') {
+        items.push({ ...base, kind: 'ask_peer', to_member_id: payload.to_member_id || '', ask_id: payload.ask_id || '', question: payload.question || '' });
+      } else if (ev.type === 'quest.abort') {
+        items.push({ ...base, kind: 'quest_abort', title: '议题已急停', reason: payload.reason || '' });
+      }
+    }
+    return items;
   }
 
   _notify(method, params) {
@@ -181,24 +406,30 @@ class WorkerCore {
   }
 
   _saveState() {
+    this._saveActiveContextToMeta();
+    const meta = this._activeGuildMeta();
+    const ctx = meta.context || this._contextSnapshot();
     const data = {
-      v: 2,
+      v: 3,
+      activeGuildId: this.config.guildId,
+      guilds: this.guilds,
       config: { ...this.config, relay: this.config.relay ? { ...this.config.relay } : null },
       memberId: this.log ? this.log.memberId : this.config.memberId,
       identitySource: this.identitySource,
       identityBoundary: this.identityBoundary,
-      events: this.log ? this.log.allEvents() : [],
-      memory: this.memory.exportState(),
-      quests: Object.fromEntries(this.quests),
-      artifacts: Object.fromEntries(this.artifacts),
-      proposals: Object.fromEntries(this.proposals),
-      inbox: this.inbox,
-      notifiedEvents: Object.fromEntries(this.notifiedEvents),
+      events: ctx.events || [],
+      memory: ctx.memory || this.memory.exportState(),
+      quests: ctx.quests || Object.fromEntries(this.quests),
+      artifacts: ctx.artifacts || Object.fromEntries(this.artifacts),
+      proposals: ctx.proposals || Object.fromEntries(this.proposals),
+      inbox: ctx.inbox || this.inbox,
+      notifiedEvents: ctx.notifiedEvents || Object.fromEntries(this.notifiedEvents),
       usedGestures: [...this.usedGestures].slice(-2000),
-      blindSecrets: Object.fromEntries(this.blindSecrets),
-      readState: this.readState,
-      validationErrors: this.validationErrors.slice(-50),
-      routineStatus: this.routineStatus,
+      blindSecrets: ctx.blindSecrets || Object.fromEntries(this.blindSecrets),
+      readState: ctx.readState || this.readState,
+      validationErrors: ctx.validationErrors || this.validationErrors.slice(-50),
+      routineStatus: ctx.routineStatus || this.routineStatus,
+      localPresence: this.localPresence,
     };
     writeJsonAtomic(this.statePath, data, 0o600);
   }
@@ -386,6 +617,7 @@ class WorkerCore {
     for (const c of claims) if (assertionSummary[c.level] !== undefined) assertionSummary[c.level]++;
     return {
       quest_id: questId,
+      squad_id: q.squad_id || null,
       draft: q.draft || null,
       anchor: st.anchor || null,
       anchor_draft: st.anchor_draft || null,
@@ -920,13 +1152,18 @@ class WorkerCore {
       validation_errors: this.validationErrors.slice(-10),
     };
     const presenceStatuses = this.presence.statuses();
+    const profiles = this._resolveProfiles();
     const members = [...log.pubkeys.keys()].map((m) => ({
       member_id: m,
       role: log.roles.get(m) || 'member',
       pubkey_fingerprint: sha256Hex(Buffer.from(log.pubkeys.get(m), 'base64')).slice(0, 16),
       revoked: log.revocations.has(m),
-      status: presenceStatuses[m] || (m === log.memberId ? 'active' : 'active'),
+      status: m === log.memberId ? this.localPresence : (presenceStatuses[m] || 'active'),
+      profile: profiles[m],
     }));
+    const activeMeta = this._activeGuildMeta();
+    const guilds = this._guildSummaries();
+    const activity = this._buildActivity().slice(-300);
     const quests = [...this.quests.entries()].map(([id, q]) => this._questSummary(id, q));
     const memState = this.memory.exportState();
     const cards = memState.cards.map((c) => ({
@@ -976,7 +1213,21 @@ class WorkerCore {
         cursor: log.cursor(),
         alerts,
       },
-      guild: { id: this.config.guildId, members, active_count: members.filter((m) => m.status === 'active' && !m.revoked).length },
+      guild: {
+        id: this.config.guildId,
+        name: activeMeta.name,
+        kind: activeMeta.kind || 'local',
+        squads: (activeMeta.squads || []).map((s) => ({ ...s })),
+        members,
+        member_profiles: profiles,
+        active_count: members.filter((m) => m.status === 'active' && !m.revoked).length,
+      },
+      profiles,
+      guilds,
+      active_guild_id: this.config.guildId,
+      activity,
+      companions: this.companions,
+      local_presence: this.localPresence,
       quests,
       memories: { l0, cards },
       proposals,
@@ -1044,9 +1295,11 @@ class WorkerCore {
         return this._snapshot();
       }
       case 'ui/questDraft': {
-        checkKeys(p, ['text', 'quest_id'], 'params');
+        checkKeys(p, ['text', 'quest_id', 'squad_id'], 'params');
         const text = reqString(p, 'text', { max: 2000 });
         const questId = optString(p, 'quest_id', { max: 100 }) || `q_${crypto.randomBytes(4).toString('hex')}`;
+        const metaForSquad = this._activeGuildMeta();
+        const squadId = optString(p, 'squad_id', { max: 100 }) || (metaForSquad.squads[0] && metaForSquad.squads[0].id) || null;
         const dlpRes = dlpScan(text, { bannedWords: this.config.bannedWords });
         if (!dlpRes.ok) fail('E_DLP_BLOCKED', `DLP blocked: ${dlpRes.violations.map((v) => v.rule).join(',')}`);
         const anchor = {
@@ -1056,7 +1309,7 @@ class WorkerCore {
           done_criteria: '给出可复现的验证结果与证据',
         };
         if (this.quests.has(questId)) fail('E_QUEST_EXISTS', `quest ${questId} already exists`);
-        this.quests.set(questId, { draft: anchor, state: initialState({ guildId: this.config.guildId, questId, roundBudget: 6, now: this.now() }), applied: [], claims: [] });
+        this.quests.set(questId, { draft: anchor, state: initialState({ guildId: this.config.guildId, questId, roundBudget: 6, now: this.now() }), applied: [], claims: [], squad_id: squadId });
         this._saveState();
         this._emitStateChanged();
         return { quest_id: questId, anchor };
@@ -1105,6 +1358,150 @@ class WorkerCore {
         this._saveState();
         this._emitStateChanged();
         return { ok: true, settings: this._snapshot().settings };
+      }
+      case 'guild/list': {
+        this._ensureReady();
+        return { active_guild_id: this.config.guildId, guilds: this._guildSummaries() };
+      }
+      case 'guild/create': {
+        this._loadLocalIdentity();
+        this._ensureReady();
+        checkKeys(p, ['name', 'kind'], 'params');
+        const name = reqString(p, 'name', { max: 60 });
+        const kind = optString(p, 'kind', { max: 16 }) || 'local';
+        if (kind !== 'local') fail('E_INVALID_ARGS', 'guild/create only creates local guilds; use relay/join for online guilds');
+        this._saveActiveContextToMeta();
+        const newId = `g_${crypto.randomBytes(5).toString('hex')}`;
+        const meta = {
+          id: newId, name, kind: 'local', createdAt: this.now(),
+          squads: [{ id: `sq_${crypto.randomBytes(4).toString('hex')}`, name: '核心小组' }],
+          member_profiles: {}, context: null,
+        };
+        this.guilds[newId] = meta;
+        if (this.engine) await this.engine.disconnect().catch(() => {});
+        this._applyContext({ guildName: name }, newId);
+        this.config.guildName = name;
+        const log = new SignedLog({ guildId: newId, identity: this.identity, now: this.now });
+        log.setMemberId(this.config.memberId || `m_${this.identity.fingerprint}`);
+        log.bootstrapFounder();
+        log.onWithholdSuspect = () => this._emitStateChanged();
+        log.onEquivocation = () => this._emitStateChanged();
+        this.log = log;
+        this.config.memberId = log.memberId;
+        this._saveState();
+        this._emitStateChanged();
+        return { ok: true, guild: meta, snapshot: this._snapshot() };
+      }
+      case 'guild/switch': {
+        this._loadLocalIdentity();
+        this._ensureReady();
+        checkKeys(p, ['guild_id'], 'params');
+        const targetId = reqString(p, 'guild_id', { max: 120 });
+        const target = this.guilds[targetId];
+        if (!target) fail('E_GUILD_NOT_FOUND', `guild not found: ${targetId}`);
+        if (targetId === this.config.guildId) return { ok: true, snapshot: this._snapshot() };
+        this._saveActiveContextToMeta();
+        if (this.engine) await this.engine.disconnect().catch(() => {});
+        this._applyContext(target.context || { guildName: target.name }, targetId);
+        if (target.kind === 'relay' && this.config.relay && this.config.relay.sessionToken) {
+          await this._relayRestore().catch(() => {});
+        }
+        this._saveState();
+        this._emitStateChanged();
+        return { ok: true, snapshot: this._snapshot() };
+      }
+      case 'squad/create': {
+        this._ensureReady();
+        checkKeys(p, ['name', 'guild_id'], 'params');
+        const name = reqString(p, 'name', { max: 60 });
+        const targetId = optString(p, 'guild_id', { max: 120 }) || this.config.guildId;
+        const meta = this.guilds[targetId];
+        if (!meta) fail('E_GUILD_NOT_FOUND', `guild not found: ${targetId}`);
+        const squad = { id: `sq_${crypto.randomBytes(4).toString('hex')}`, name };
+        meta.squads.push(squad);
+        this._saveState();
+        this._emitStateChanged();
+        return { ok: true, squad, squads: meta.squads.map((x) => ({ ...x })) };
+      }
+      case 'guild/setProfile': {
+        this._ensureReady();
+        checkKeys(p, ['display_name', 'agent_name', 'companion_id', 'avatar'], 'params');
+        const meta = this._activeGuildMeta();
+        const localId = this.log.memberId;
+        const prev = meta.member_profiles[localId] || {};
+        const next = { ...prev };
+        if (p.display_name !== undefined) next.display_name = reqString(p, 'display_name', { max: 40 });
+        if (p.agent_name !== undefined) next.agent_name = reqString(p, 'agent_name', { max: 60 });
+        if (p.companion_id !== undefined) next.companion_id = p.companion_id === null ? null : reqString(p, 'companion_id', { max: 120 });
+        if (p.avatar !== undefined) {
+          expectObject(p.avatar, 'avatar');
+          next.avatar = {
+            src: typeof p.avatar.src === 'string' && p.avatar.src.length <= 200000 ? p.avatar.src : null,
+            fallback: typeof p.avatar.fallback === 'string' && p.avatar.fallback ? p.avatar.fallback.slice(0, 4) : '我',
+          };
+        }
+        meta.member_profiles[localId] = next;
+        this._saveState();
+        this._emitStateChanged();
+        return { ok: true, profile: this._resolveProfiles()[localId] };
+      }
+      case 'presence/set': {
+        checkKeys(p, ['status'], 'params');
+        const status = reqString(p, 'status', { max: 16 });
+        if (!['active', 'afk'].includes(status)) fail('E_INVALID_ARGS', 'status must be active or afk');
+        this.localPresence = status;
+        if (this.log && this.log.memberId && this.presence.members.has(this.log.memberId)) {
+          this.presence.members.get(this.log.memberId).status = status;
+        }
+        this._saveState();
+        this._emitStateChanged();
+        return { ok: true, status };
+      }
+      case 'ui/syncCompanions': {
+        checkKeys(p, ['companions', 'observedAt'], 'params');
+        if (!Array.isArray(p.companions)) fail('E_INVALID_ARGS', 'companions must be an array');
+        if (p.companions.length > 60) fail('E_INVALID_ARGS', 'too many companions');
+        const safeList = [];
+        for (const c of p.companions) {
+          expectObject(c, 'companion');
+          if (typeof c.id !== 'string' || !c.id || typeof c.name !== 'string') continue;
+          const act = c.activity && typeof c.activity === 'object' ? {
+            phase: typeof c.activity.phase === 'string' ? c.activity.phase : 'idle',
+            workingPhase: typeof c.activity.workingPhase === 'string' ? c.activity.workingPhase : null,
+            summary: typeof c.activity.summary === 'string' ? clampStr(c.activity.summary, 200) : null,
+          } : { phase: 'idle', workingPhase: null, summary: null };
+          const av = c.avatar && typeof c.avatar === 'object' ? {
+            src: typeof c.avatar.src === 'string' && c.avatar.src.startsWith('data:image/') && c.avatar.src.length <= 200000 ? c.avatar.src : null,
+            fallback: typeof c.avatar.fallback === 'string' && c.avatar.fallback ? c.avatar.fallback.slice(0, 4) : c.name.slice(0, 1),
+          } : { src: null, fallback: c.name.slice(0, 1) };
+          safeList.push({
+            id: c.id, name: clampStr(c.name, 80),
+            description: typeof c.description === 'string' ? clampStr(c.description, 300) : '',
+            status: typeof c.status === 'string' ? c.status : 'idle',
+            home: c.home && typeof c.home === 'object' ? { isSelf: !!c.home.isSelf, online: !!c.home.online, deviceName: typeof c.home.deviceName === 'string' ? c.home.deviceName : null } : { isSelf: true, online: true, deviceName: null },
+            activity: act, unread: !!c.unread, avatar: av,
+            interactions: Array.isArray(c.interactions) ? c.interactions.slice(0, 8).map((x) => ({ ref: x.ref, kind: x.kind, title: x.title || null })) : [],
+            lastReplyAt: typeof c.lastReplyAt === 'number' ? c.lastReplyAt : null,
+          });
+        }
+        this.companions = safeList;
+        const meta = this._activeGuildMeta();
+        if (this.log && this.log.memberId && safeList.length > 0) {
+          const localId = this.log.memberId;
+          const prev = meta.member_profiles[localId] || {};
+          if (!prev.companion_id) {
+            const chosen = safeList.find((c) => c.home.isSelf && c.home.online) || safeList[0];
+            meta.member_profiles[localId] = {
+              ...prev,
+              companion_id: chosen.id,
+              agent_name: prev.agent_name && prev.agent_name !== '本机伙伴' ? prev.agent_name : chosen.name,
+              avatar: prev.avatar && prev.avatar.src ? prev.avatar : chosen.avatar,
+            };
+          }
+        }
+        this._saveState();
+        this._emitStateChanged();
+        return { ok: true, count: safeList.length };
       }
       case 'guild/admit': {
         checkKeys(p, ['member_id', 'pubkey', 'role'], 'params');
@@ -1353,7 +1750,7 @@ class WorkerCore {
   // ---------- relay methods ----------
 
   async _relayJoin(p) {
-    checkKeys(p, ['link', 'confirmedOrigin', 'spkiFingerprint', 'memberId', 'createGuild'], 'params');
+    checkKeys(p, ['link', 'confirmedOrigin', 'spkiFingerprint', 'memberId', 'createGuild', 'guildName'], 'params');
     const link = reqString(p, 'link', { max: 2000 });
     const confirmedOrigin = reqString(p, 'confirmedOrigin', { max: 500 });
     const spki = optString(p, 'spkiFingerprint', { max: 200 });
@@ -1365,15 +1762,32 @@ class WorkerCore {
     const check = validateRelayOrigin(inv.origin, { spkiFingerprint: inv.spkiFingerprint || spki });
     if (!check.ok) fail(check.code, check.reason);
     this._loadLocalIdentity();
+    this._ensureReady();
+    this._saveActiveContextToMeta();
     if (this.engine) await this.engine.disconnect().catch(() => {});
-    if (this.config.guildId !== inv.guildId || this.config.relay === null) {
-      // New guild context: reset guild-scoped state (keep memory/settings).
-      this.log = null;
-      this.quests = new Map();
-      this.artifacts = new Map();
-      this.proposals = new Map();
-    }
+    const oldMeta = this._activeGuildMeta();
+    const guildName = optString(p, 'guildName', { max: 60 }) || inv.guildId;
+    const targetMeta = this.guilds[inv.guildId] || {
+      id: inv.guildId, name: guildName, kind: 'relay', createdAt: this.now(),
+      squads: [{ id: `sq_${sha256Hex(inv.guildId).slice(0, 8)}`, name: '核心小组' }],
+      member_profiles: {}, context: null,
+    };
+    targetMeta.kind = 'relay';
+    if (p.guildName) targetMeta.name = guildName;
+    this.guilds[inv.guildId] = targetMeta;
+    this.config.guildName = targetMeta.name;
     this.config.guildId = inv.guildId;
+    this.config.relay = null;
+    this.log = null;
+    this.memory = new AtomicMemoryStore({ now: this.now });
+    this.quests = new Map();
+    this.artifacts = new Map();
+    this.proposals = new Map();
+    this.inbox = [];
+    this.notifiedEvents = new Map();
+    this.blindSecrets = new Map();
+    this.readState = { last_read_at: 0 };
+    this.validationErrors = [];
     const memberId = p.memberId || `m_${this.identity.fingerprint}`;
     this.config.memberId = memberId;
     const log = new SignedLog({ guildId: inv.guildId, identity: this.identity, now: this.now });

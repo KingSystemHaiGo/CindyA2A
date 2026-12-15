@@ -78,7 +78,7 @@ curl -X POST http://127.0.0.1:8787/admin/token \
 
 ## 自动化测试覆盖
 
-`npm test` 当前 **47/47 通过（0 fail / 0 skipped）**，覆盖：
+`npm test` 当前 **51/51 通过（0 fail / 0 skipped）**，覆盖：
 
 - 双节点经真实本地中继收发 ≤2s、`/healthz`、WAL 中 token 只存哈希；
 - 断线 50 条事件重连按游标补齐 50/50，零丢包零重复、链与签名全通过；
@@ -109,7 +109,7 @@ curl -X POST http://127.0.0.1:8787/admin/token \
 
 ```powershell
 Set-Location '<repo-root>'
-npm test   # tests 47 / pass 47 / fail 0 / skipped 0
+npm test   # tests 51 / pass 51 / fail 0 / skipped 0
 ```
 
 
@@ -122,3 +122,13 @@ npm test   # tests 47 / pass 47 / fail 0 / skipped 0
 - **数据目录隔离**：Worker 数据目录优先读 `CINDY_A2A_DATA_DIR`，否则按宿主注入的 `CINDY_GHOST_INSTANCE_ID / CINDY_INSTANCE_ID / CINDY_OWNER_ID / CINDY_GHOST_ID` 派生 `~/.cindy-a2a/<scope>/` 独立子目录；Gate 与设置页展示实际路径。
 - **干净打包**：`tests/` 已整体移到仓库根级，`plugin/` 仅保留运行必需文件；`.cindy` 内无 `tests/`、无 fixture、无测试 PEM 私钥（测试内直接审计 ZIP 中央目录与插件树）。新增 `tests/m3.test.js` 6 个用例覆盖双 Worker 真实中继端到端 P2 闭环、聊天侧草稿入口、盲审超时解锁、回执/吊销/quarantine/badge 安全反例、记忆双轨/冲突/Epoch 与打包/数据目录隔离。
 - **重新打包**：`ghost_forge_pack` 生成 `plugin/cindy-a2a-2.0.0.cindy`；如宿主可用则 `ghost_forge_install` 原位更新 `local` 实例并实测工具。
+
+
+## M3.5（产品级四栏 UI + 多公会/分组 + 真实伙伴名片）
+
+- **真实伙伴接入**：`ghost.json` 声明 `"agent": { "companions": true }`（其余 schemaVersion 3 / node / routineEvents / mainView / panel / badge / settingsHtml / locales / 7 tools 保持不变）；`main.js` 在 `typeof cindy.companions?.list === 'function'` 时调用 `list()` / `avatar({companionId})` / `watch()` 并把真实伙伴姓名、头像、简介与实时状态同步给 Worker/UI，监听 `companions-changed` 去抖刷新；旧宿主或 `PERMISSION_DENIED` 时优雅降级为引导 + 昵称/伙伴名手动输入。
+- **多公会数据模型**：Worker 持久化 `guilds[]`（本地/联机公会、独立事件日志/记忆/议题/提案/收件箱上下文）、`squads[]` 分组、`quests[]` 攻坚频道与成员名片（`display_name` / `agent_name` / `companion_id` / `avatar` / `role`）；支持 `guild/create`（本地）、`guild/switch`、`squad/create`、`guild/setProfile`、`presence/set`；旧单公会 `state.json` 自动迁移为 `我的公会` + 默认分组，历史记忆/事件保留。
+- **结构化活动流**：Worker `activity[]` 按时间序输出 `blind_commit` 加密盲审卡、`blind_reveal` 翻牌卡、`critique/synthesis` 断言语义卡（VERIFIED/INFERRED/SPECULATION）、`pass` 轻提示、`need_human` 决策卡、`human_decision`/`human_constraint`、`artifact` 折叠预览等，全部附成员名片。
+- **Discord 风格四栏主视图**：`plugin/main.html` + `plugin/ui/main.css` + `plugin/ui/main-ui.js` 重做为 68px 公会轨 / 248px 分组与频道栏 / 自适应主舞台 / 220px 成员与伙伴栏（窄屏自动折叠）；主舞台含频道顶栏、沙漏进度条、伙伴实时活动流、[NEED_HUMAN] 内联拍板卡、只读观战条（补充约束/急停），无人类聊天输入；原子记忆库与待采纳提案箱高质感卡片；设置弹窗含真实伙伴点选、秒/分钟友好单位、可折叠「安全与技术详情」收纳原始技术值。`panel.html`/`settings.html` 同步重做；`en` / `zh-CN` 文案字典键完全对齐（`ui/i18n.js`）。
+- **演示与截图**：`main.html?demo=1&theme=light|dark` 仅演示模式注入多公会 + 分组 + 4 位伙伴示例场景，不影响正常连接逻辑；无头 Chrome 渲染 1440×900 截图保存于 `docs/screenshots/main-light.png`、`main-dark.png`（仓库根 `docs/` 下，不进 `.cindy`）。
+- **测试**：新增 `tests/m35.test.js` 4 个用例覆盖多公会/分组/名片/同伴同步/隔离与旧数据迁移、结构化活动流、main.js 真实伙伴同步与降级、UI/i18n 静态合规与截图/打包审计；共 51 用例全绿。`.cindy` 包内零 `tests/`、零 `fixtures`、零 `screenshots`、零测试 PEM 私钥。

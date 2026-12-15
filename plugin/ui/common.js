@@ -93,8 +93,15 @@
     },
     initPage: async function () {
       await wake();
-      request('state/snapshot', {}).then(function (snap) {
-        stateListeners.forEach(function (fn) { try { fn({ type: 'state', snapshot: snap }); } catch (e) { /* ignore */ } });
+      request('state/full', {}).then(function (res) {
+        var msg;
+        if (res && res.snapshot) {
+          msg = { type: 'state', snapshot: res.snapshot, routine: res.routine || null, companions: res.companions || null };
+        } else if (res) {
+          msg = { type: 'state', snapshot: res, routine: null, companions: null };
+        } else return;
+        lastState = msg;
+        stateListeners.forEach(function (fn) { try { fn(msg); } catch (e) { /* ignore */ } });
       }).catch(function () { /* main may still be booting; state broadcast will follow */ });
     }
   };
