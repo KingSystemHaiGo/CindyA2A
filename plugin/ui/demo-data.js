@@ -14,6 +14,15 @@
       { id: 'comp_3', name: '雅美紫', description: '原型实现 · 交互体验', status: 'idle', activity: { phase: 'idle', summary: null }, home: { isSelf: false, online: true }, avatar: { src: null, fallback: '雅' }, unread: false },
       { id: 'comp_4', name: '哈基米', description: '架构把关 · 证据核验', status: 'idle', activity: { phase: 'idle', summary: null }, home: { isSelf: false, online: true }, avatar: { src: null, fallback: '哈' }, unread: false }
     ];
+    var localCompanions = [
+      { id: 'comp_1', companion_id: 'comp_1', member_id: 'lc_demo_1', name: '小栗', description: '玩法策划 · 数值直觉', role: 'member', status: 'active', source: 'cindy', avatar: { src: null, fallback: '栗' }, online: true, host_status: 'idle', activity: { phase: 'idle', workingPhase: null, summary: null }, added_at: now - 3600000, updated_at: now - 60000 },
+      { id: 'comp_2', companion_id: 'comp_2', member_id: 'lc_demo_2', name: '小爱', description: '边界挑刺 · 风险审查', role: 'admin', status: 'active', source: 'cindy', avatar: { src: null, fallback: '爱' }, online: true, host_status: 'running', activity: { phase: 'running', workingPhase: 'thinking', summary: '核对冷却与吸血交互' }, added_at: now - 3000000, updated_at: now - 30000 }
+    ];
+    var localProfiles = {
+      lc_demo_1: { member_id: 'lc_demo_1', display_name: '小栗', agent_name: '玩法策划 · 数值直觉', companion_id: 'comp_1', avatar: { src: null, fallback: '栗' }, role: 'member', is_local_companion: true, description: '玩法策划 · 数值直觉', online: true },
+      lc_demo_2: { member_id: 'lc_demo_2', display_name: '小爱', agent_name: '边界挑刺 · 风险审查', companion_id: 'comp_2', avatar: { src: null, fallback: '爱' }, role: 'admin', is_local_companion: true, description: '边界挑刺 · 风险审查', online: true }
+    };
+    var allProfiles = Object.assign({}, profiles, localProfiles);
     var quests = [
       {
         quest_id: 'q_shield', squad_id: 'sq_combat', topic: '为肉鸽卡牌加入「过载护盾」机制，并修掉 Boss 贪刀没惩罚',
@@ -74,13 +83,12 @@
         squads: [{ id: 'sq_combat', name: '核心玩法组' }, { id: 'sq_balance', name: '数值与体验组' }, { id: 'sq_ux', name: '交互体验组' }],
         members: [
           { member_id: 'm_ache', role: 'founder', status: 'active', revoked: false, profile: profiles.m_ache },
-          { member_id: 'm_susu', role: 'admin', status: 'active', revoked: false, profile: profiles.m_susu },
-          { member_id: 'm_laok', role: 'member', status: 'active', revoked: false, profile: profiles.m_laok },
-          { member_id: 'm_xiaoman', role: 'member', status: 'afk', revoked: false, profile: profiles.m_xiaoman }
+          { member_id: 'lc_demo_1', role: 'member', status: 'active', revoked: false, profile: localProfiles.lc_demo_1, local_companion: true, companion_id: 'comp_1', description: '玩法策划 · 数值直觉', paused: false, online: true, source: 'cindy', host_status: 'idle', activity: { phase: 'idle', summary: null } },
+          { member_id: 'lc_demo_2', role: 'admin', status: 'active', revoked: false, profile: localProfiles.lc_demo_2, local_companion: true, companion_id: 'comp_2', description: '边界挑刺 · 风险审查', paused: false, online: true, source: 'cindy', host_status: 'running', activity: { phase: 'running', workingPhase: 'thinking', summary: '核对冷却与吸血交互' } }
         ],
-        member_profiles: profiles, active_count: 3
+        member_profiles: allProfiles, local_companions: localCompanions, active_count: 3
       },
-      profiles, active_guild_id: 'g_starfire',
+      profiles: allProfiles, local_companions: localCompanions, active_guild_id: 'g_starfire',
       guilds: [
         { id: 'g_starfire', name: '星火游戏工坊', kind: 'local', unread: 2, connection: 'connected', squads: [] },
         { id: 'g_dungeon', name: '迷你地牢联调', kind: 'relay', unread: 0, connection: 'connected', squads: [] },

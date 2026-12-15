@@ -49,15 +49,20 @@
     var partnersRoot = $('panel-partners'); while (partnersRoot.firstChild) partnersRoot.removeChild(partnersRoot.firstChild);
     var members = ((g.members || []).filter(function (m) { return !m.revoked; })).slice(0, 4);
     var companions = (msg.companions && msg.companions.companions) || snap.companions || [];
+    var local = (g.local_companions || []).slice();
+    companions = companions.concat(local.map(function (c) { return Object.assign({}, c, { id: c.id, companion_id: c.companion_id || c.id, name: c.name, avatar: c.avatar }); }));
     if (!members.length) partnersRoot.appendChild(el('div', { className: 'panel-muted', text: isZh ? '尚未连接伙伴' : 'No partners connected' }));
     members.forEach(function (m) {
       var p = (snap.profiles && snap.profiles[m.member_id]) || m.profile || { agent_name: isZh ? '伙伴' : 'Partner', display_name: isZh ? '成员' : 'Member', avatar: { fallback: '伴' } };
-      var comp = companions.find(function (c) { return c.id === p.companion_id; });
-      var statusText = m.status === 'afk' ? (T.away || 'Away') : (comp && (comp.status === 'running' || (comp.activity && comp.activity.phase === 'running'))) ? (T.thinkingGroup || 'Thinking') : (T.online || 'Online');
+      var comp = companions.find(function (c) { return c.id === p.companion_id || c.companion_id === p.companion_id; });
+      var isLocal = !!m.local_companion;
+      var statusText = isLocal
+        ? (m.paused ? (T.pausedStatus || (isZh ? '已暂停' : 'Paused')) : (m.online === false ? (T.offlineStatus || (isZh ? '离线' : 'Offline')) : (m.host_status === 'running' ? (T.thinkingGroup || 'Thinking') : (T.online || 'Online'))))
+        : (m.status === 'afk' ? (T.away || 'Away') : (comp && (comp.status === 'running' || (comp.activity && comp.activity.phase === 'running'))) ? (T.thinkingGroup || 'Thinking') : (T.online || 'Online'));
       partnersRoot.appendChild(el('div', { className: 'panel-partner-row' }, [
         avatar(p, companions),
-        el('span', { className: 'name', text: p.agent_name || '' }),
-        el('span', { className: 'panel-muted', text: (p.display_name || '') + ' · ' + statusText })
+        el('span', { className: 'name', text: isLocal ? (p.display_name || p.agent_name || '') : (p.agent_name || '') }),
+        el('span', { className: 'panel-muted', text: (isLocal ? (m.description || p.description || '') : (p.display_name || '')) + ' · ' + statusText })
       ]));
     });
   }

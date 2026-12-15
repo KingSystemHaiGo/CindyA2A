@@ -1,17 +1,17 @@
 'use strict';
 (function () {
   var bound = false;
-  var settingsDirty = false;
-  var profileDirty = false;
   var selectedCompanionId = null;
   var companions = [];
   var companionState = null;
-  var parsedInvite = null;
   var lastMsg = null;
+  var currentProfile = {};
+  var lastSavedSettings = '';
   var T = (window.GuildText && window.GuildText[(window.GuildUI && window.GuildUI.isZh && window.GuildUI.isZh()) ? 'zh' : 'en']) || {};
+  var U = window.GuildUI;
 
   function $(id) { return document.getElementById(id); }
-  function setText(id, text) { var n = $(id); if (n) n.textContent = text; }
+  function setText(id, text) { var n = $(id); if (n && text !== undefined && text !== null) n.textContent = text; }
   function el(tag, attrs, children) {
     var n = document.createElement(tag);
     if (attrs) Object.keys(attrs).forEach(function (k) {
@@ -33,42 +33,74 @@
   }
   function applyI18n() {
     var map = {
-      'settings-page-title': T.settingsTitle, 'settings-page-sub': T.settingsConnectionDesc,
-      'group-profile-title': T.settingsProfileGroup, 'group-profile-desc': T.settingsProfileDesc,
-      'label-nickname': T.settingsNickname, 'label-partner': T.settingsChoosePartner,
-      'group-privacy-title': T.settingsPrivacyGroup, 'group-privacy-desc': T.settingsPrivacyDesc,
-      'label-hourly': T.settingsHourly, 'label-interval': T.settingsInterval, 'label-wallclock': T.settingsWallClock,
-      'label-readonly': T.settingsReadOnly, 'label-readonly-desc': T.settingsReadOnlyDesc,
-      'label-sensitive': T.settingsSensitive, 'label-sensitive-desc': T.settingsSensitiveDesc,
-      'group-connection-title': T.settingsConnectionGroup, 'group-connection-desc': T.settingsConnectionDesc,
-      'label-invite': T.joinGuildTitle, 'label-invite-desc': T.inviteConfirmHint,
-      'label-autowake': T.settingsAutoWake, 'label-autowake-desc': T.settingsAutoWakeReady,
-      'settings-tech-summary': T.techDetails, 'settings-save-profile': T.settingsSaveProfile,
-      'settings-save': T.settingsSave, 'settings-invite-parse-btn': T.identifyInvite,
-      'settings-invite-join-btn': T.inviteJoinNow, 'settings-invite-cancel-btn': T.cancel,
-      'settings-relay-leave-btn': T.inviteLeave, 'settings-retry-companions': T.settingsRetryCompanions,
-      'settings-invite-link': null, 'settings-page-title': T.settingsTitle,
-      'group-profile-title': T.settingsProfileGroup, 'group-privacy-title': T.settingsPrivacyGroup,
+      'settings-page-title': T.settingsTitle,
+      'settings-page-sub': T.settingsPageSub || '',
+      'group-profile-title': T.settingsProfileGroup,
+      'group-profile-desc': T.settingsProfileDesc,
+      'label-nickname': T.settingsNickname,
+      'label-partner': T.settingsChoosePartner,
+      'group-privacy-title': T.settingsPrivacyGroup,
+      'group-privacy-desc': T.settingsPrivacyDesc,
+      'label-hourly': T.settingsHourly,
+      'label-interval': T.settingsInterval,
+      'label-wallclock': T.settingsWallClock,
+      'label-readonly': T.settingsReadOnly,
+      'label-readonly-desc': T.settingsReadOnlyDesc,
+      'label-sensitive': T.settingsSensitive,
+      'label-sensitive-desc': T.settingsSensitiveDesc,
       'group-connection-title': T.settingsConnectionGroup,
-      'settings-modal-title': T.settingsTitle, 'welcome-title': T.emptyWelcomeTitle,
-      'empty-quest-title': T.emptyNoQuestTitle
+      'group-connection-desc': T.settingsConnectionDesc,
+      'label-invite': T.joinGuildTitle,
+      'label-invite-desc': T.inviteConfirmHint,
+      'label-autowake': T.settingsAutoWake,
+      'label-autowake-desc': T.settingsAutoWakeReady,
+      'settings-tech-summary-label': T.techDetails,
+      'settings-invite-parse-btn': T.identifyInvite,
+      'settings-invite-join-btn': T.inviteJoinNow,
+      'settings-invite-cancel-btn': T.cancel,
+      'settings-relay-leave-btn': T.inviteLeave,
+      'settings-retry-companions': T.settingsRetryCompanions,
+      'settings-modal-title': T.settingsTitle,
+      'settings-companion-hint': T.settingsCompanionHint
     };
-    Object.keys(map).forEach(function (id) { if (map[id] && $(id) && $(id).tagName !== 'INPUT' && !$(id).placeholder) setText(id, map[id]); });
-    var ph = { 'settings-invite-link': T.invitePlaceholder, 'settings-display-name': T.settingsNickname, 'settings-agent-name': T.settingsPartnerName };
-    Object.keys(ph).forEach(function (id) { if ($(id)) $(id).placeholder = ph[id]; });
-    if ($('settings-companion-hint')) $('settings-companion-hint').textContent = T.settingsCompanionHint;
+    Object.keys(map).forEach(function (id) {
+      if (!map[id] || !$(id)) return;
+      var n = $(id);
+      if (n.tagName === 'INPUT' || n.tagName === 'TEXTAREA') return;
+      n.textContent = map[id];
+    });
+    var ph = { 'settings-invite-link': T.invitePlaceholder, 'settings-display-name': T.settingsNickname, 'settings-invite-code': T.techCert || '' };
+    Object.keys(ph).forEach(function (id) { if ($(id) && ph[id]) $(id).placeholder = ph[id]; });
   }
-  function showFeedback(id, text) { var n = $(id); if (n) n.textContent = text; }
   function compStatusText(c) {
     var s = String((c && c.status) || '').toLowerCase();
+    if (c && c.paused) return T.pausedStatus || '';
     if (s === 'running' || s === 'thinking') return T.compStatusRunning || '';
     if (s === 'waiting' || s === 'needs-interaction' || s === 'needs_interaction') return T.compStatusWaiting || '';
+    if (s === 'offline' || (c && c.online === false)) return T.offlineStatus || '';
     return T.compStatusIdle || '';
   }
   function setCompanions(msg) {
     if (msg && msg.companions) companionState = msg.companions;
-    companions = (companionState && Array.isArray(companionState.companions)) ? companionState.companions
+    var host = (companionState && Array.isArray(companionState.companions)) ? companionState.companions
       : ((msg && msg.snapshot && Array.isArray(msg.snapshot.companions)) ? msg.snapshot.companions : []);
+    var local = (msg && msg.snapshot && msg.snapshot.guild && Array.isArray(msg.snapshot.guild.local_companions))
+      ? msg.snapshot.guild.local_companions : ((msg && msg.snapshot && Array.isArray(msg.snapshot.local_companions)) ? msg.snapshot.local_companions : []);
+    var byId = {};
+    var out = [];
+    host.forEach(function (c) { if (c && c.id) { byId[c.id] = c; out.push(c); } });
+    local.forEach(function (c) {
+      if (!c || !c.id) return;
+      if (byId[c.id]) { byId[c.id] = Object.assign({}, byId[c.id], { paused: c.status === 'paused', local: true }); return; }
+      var merged = {
+        id: c.id, name: c.name, description: c.description || '', companion_id: c.companion_id || c.id,
+        status: c.host_status || (c.status === 'paused' ? 'paused' : 'idle'), paused: c.status === 'paused',
+        online: c.online !== false, activity: c.activity || { phase: 'idle', summary: null },
+        avatar: c.avatar || { src: null, fallback: '伴' }, local: true
+      };
+      byId[c.id] = merged; out.push(merged);
+    });
+    companions = out;
   }
   function renderPicker(snap) {
     var root = $('settings-companion-picker');
@@ -81,21 +113,81 @@
       return;
     }
     companions.forEach(function (c) {
-      var selected = selectedCompanionId === c.id;
+      var selected = selectedCompanionId === c.id || (currentProfile.companion_id && currentProfile.companion_id === (c.companion_id || c.id));
+      var status = compStatusText(c);
       var card = el('button', {
         type: 'button', className: 'companion-card' + (selected ? ' selected' : ''),
         onClick: function () {
           selectedCompanionId = c.id;
-          profileDirty = true;
-          if ($('settings-agent-name')) $('settings-agent-name').value = c.name;
-          renderPicker(snap);
+          saveProfilePatch({ companion_id: c.id, agent_name: c.name, avatar: c.avatar || { src: null, fallback: Array.from(c.name || '伴')[0] || '伴' } });
         }
       }, [
         avatarNode(c),
-        el('div', { className: 'companion-info' }, [el('strong', { text: c.name }), el('span', { text: c.description || compStatusText(c) })]),
-        el('span', { className: 'companion-status', text: compStatusText(c) })
+        el('div', { className: 'companion-info' }, [el('strong', { text: c.name }), el('span', { text: c.description || status || '' })]),
+        el('span', { className: 'companion-status', text: status })
       ]);
       root.appendChild(card);
+    });
+  }
+  function profilePayload(extra) {
+    var cur = currentProfile || {};
+    var payload = {
+      display_name: ($('settings-display-name') && $('settings-display-name').value.trim()) || cur.display_name || '我'
+    };
+    var chosen = companions.find(function (c) { return c.id === selectedCompanionId || (cur.companion_id && (c.id === cur.companion_id || c.companion_id === cur.companion_id)); });
+    if (chosen) {
+      payload.companion_id = chosen.id;
+      payload.agent_name = chosen.name;
+      payload.avatar = chosen.avatar || { src: null, fallback: Array.from(chosen.name || '伴')[0] || '伴' };
+    } else {
+      payload.agent_name = cur.agent_name || '本机伙伴';
+      if (cur.companion_id !== undefined) payload.companion_id = cur.companion_id;
+      if (cur.avatar !== undefined) payload.avatar = cur.avatar;
+    }
+    if (extra) Object.keys(extra).forEach(function (k) { payload[k] = extra[k]; });
+    return payload;
+  }
+  function saveProfilePatch(extra) {
+    var payload = profilePayload(extra);
+    return U.request('profile/save', payload).then(function (res) {
+      if (res && res.profile) currentProfile = res.profile;
+      selectedCompanionId = currentProfile.companion_id || (extra && extra.companion_id) || null;
+      U.showToast(T.settingsSaved || T.saved || 'Saved');
+      render(lastMsg);
+      return res;
+    }).catch(function (e) {
+      U.showToast((e && e.message) || T.actionFailed || 'Failed');
+    });
+  }
+  function gatherSettings() {
+    function num(id, fallback) {
+      var n = $(id); if (!n) return fallback;
+      var v = Number(n.value); return Number.isFinite(v) ? v : NaN;
+    }
+    var hourly = num('settings-hourly', 15);
+    var cooldown = num('settings-cooldown', 20);
+    var wall = num('settings-wall-clock', 30);
+    if (!Number.isInteger(hourly) || hourly < 1 || hourly > 200) return null;
+    if (!Number.isInteger(cooldown) || cooldown < 0 || cooldown > 600) return null;
+    if (!Number.isInteger(wall) || wall < 1 || wall > 1440) return null;
+    return {
+      hourlyLimit: hourly,
+      cooldownMs: cooldown * 1000,
+      wallClockMs: wall * 60000,
+      readOnlyWhitelist: ($('settings-whitelist') ? $('settings-whitelist').value : '').split('\n').map(function (x) { return x.trim(); }).filter(Boolean),
+      bannedWords: ($('settings-banned') ? $('settings-banned').value : '').split('\n').map(function (x) { return x.trim(); }).filter(Boolean)
+    };
+  }
+  function autoSaveSettings() {
+    var payload = gatherSettings();
+    if (!payload) { U.showToast(T.actionFailed || 'Invalid value'); return; }
+    var json = JSON.stringify(payload);
+    if (json === lastSavedSettings) return;
+    U.request('settings/save', payload).then(function () {
+      lastSavedSettings = json;
+      U.showToast(T.settingsSaved || T.saved || 'Saved');
+    }).catch(function (e) {
+      U.showToast((e && e.message) || T.actionFailed || 'Failed');
     });
   }
   function render(msg) {
@@ -105,118 +197,130 @@
     setCompanions(msg);
     var id = snap.identity || {};
     var conn = snap.connection || {};
-    setText('settings-identity', id.fingerprint ? ((window.GuildUI && window.GuildUI.isZh && window.GuildUI.isZh() ? '当前身份：' : 'Current identity: ') + id.fingerprint) : '');
-    setText('settings-boundary', id.source ? ((window.GuildUI && window.GuildUI.isZh && window.GuildUI.isZh() ? '密钥托管：' : 'Key storage: ') + id.source + (id.boundary ? ' · ' + id.boundary : '')) : '');
-    setText('settings-pubkey', id.pubkey ? ((window.GuildUI && window.GuildUI.isZh && window.GuildUI.isZh() ? '公钥：' : 'Public key: ') + id.pubkey) : '');
-    setText('settings-relay', conn.relay_origin ? ((window.GuildUI && window.GuildUI.isZh && window.GuildUI.isZh() ? '连接地址：' : 'Connection: ') + conn.relay_origin + (conn.spki_fingerprint ? ' · ' + conn.spki_fingerprint : '')) : '');
-    setText('settings-data-dir', (window.GuildUI && window.GuildUI.isZh && window.GuildUI.isZh() ? '本地数据路径：' : 'Local data path: ') + ((snap.meta && snap.meta.data_dir) || '-'));
+    var isZh = U.isZh();
+    setText('settings-identity', id.fingerprint ? ((isZh ? '当前身份：' : 'Current identity: ') + id.fingerprint) : '');
+    setText('settings-boundary', id.source ? ((isZh ? '密钥托管：' : 'Key storage: ') + id.source + (id.boundary ? ' · ' + id.boundary : '')) : '');
+    setText('settings-pubkey', id.pubkey ? ((isZh ? '公钥：' : 'Public key: ') + id.pubkey) : '');
+    setText('settings-relay', conn.relay_origin ? ((isZh ? '连接地址：' : 'Connection: ') + conn.relay_origin + (conn.spki_fingerprint ? ' · ' + conn.spki_fingerprint : '')) : '');
+    setText('settings-data-dir', (isZh ? '本地数据路径：' : 'Local data path: ') + ((snap.meta && snap.meta.data_dir) || '-'));
     var routine = msg.routine || snap.routine || {};
     var rdot = $('settings-routine-dot'); if (rdot) rdot.className = 'dot' + (routine.listening ? ' ok' : '');
     setText('settings-routine-text', routine.listening ? (T.settingsAutoWakeReady || '') : (T.settingsAutoWakeUnbound || ''));
     var localId = id.member_id;
     var profile = (snap.profiles && snap.profiles[localId]) || {};
-    if (!profileDirty) {
-      if ($('settings-display-name')) $('settings-display-name').value = profile.display_name || '';
-      if ($('settings-agent-name')) $('settings-agent-name').value = profile.agent_name || '';
-      selectedCompanionId = profile.companion_id || null;
-    }
-    if (!settingsDirty && snap.settings) {
+    currentProfile = profile;
+    var nameInput = $('settings-display-name');
+    if (nameInput && document.activeElement !== nameInput) nameInput.value = profile.display_name || '';
+    selectedCompanionId = profile.companion_id || null;
+    if (snap.settings) {
       var s = snap.settings;
-      if ($('settings-hourly')) $('settings-hourly').value = s.hourlyLimit || 15;
-      if ($('settings-cooldown')) $('settings-cooldown').value = Math.round((s.cooldownMs || 20000) / 1000);
-      if ($('settings-wall-clock')) $('settings-wall-clock').value = Math.round((s.wallClockMs || 1800000) / 60000);
-      if ($('settings-whitelist')) $('settings-whitelist').value = (s.readOnlyWhitelist || []).join('\n');
-      if ($('settings-banned')) $('settings-banned').value = (s.bannedWords || []).join('\n');
+      var setVal = function (id, v) { var n = $(id); if (n && document.activeElement !== n) n.value = v; };
+      setVal('settings-hourly', s.hourlyLimit || 15);
+      setVal('settings-cooldown', Math.round((s.cooldownMs || 20000) / 1000));
+      setVal('settings-wall-clock', Math.round((s.wallClockMs || 1800000) / 60000));
+      setVal('settings-whitelist', (s.readOnlyWhitelist || []).join('\n'));
+      setVal('settings-banned', (s.bannedWords || []).join('\n'));
+      if (!lastSavedSettings) {
+        lastSavedSettings = JSON.stringify({
+          hourlyLimit: s.hourlyLimit || 15,
+          cooldownMs: s.cooldownMs || 20000,
+          wallClockMs: s.wallClockMs || 1800000,
+          readOnlyWhitelist: s.readOnlyWhitelist || [],
+          bannedWords: s.bannedWords || []
+        });
+      }
     }
     var retry = $('settings-retry-companions');
     if (retry) retry.classList.toggle('hidden', !(companionState && companionState.available === false));
     renderPicker(snap);
   }
+  function bindInvite(opts) {
+    var o = opts || {};
+    var parseBtn = $(o.parseBtn); var linkInput = $(o.link); var codeInput = $(o.code);
+    var confirm = $(o.confirm); var guildName = $(o.guildName); var guildAddress = $(o.guildAddress);
+    var warning = $(o.warning); var joinBtn = $(o.joinBtn); var cancelBtn = $(o.cancelBtn); var leaveBtn = $(o.leaveBtn);
+    var parsed = null;
+    if (!parseBtn || !linkInput) return;
+    parseBtn.addEventListener('click', function () {
+      var link = linkInput.value.trim();
+      var code = codeInput ? codeInput.value.trim() : '';
+      if (!link) { U.showToast(T.partnerInviteNoLink || T.inputRequired || ''); return; }
+      U.request('relay/parse', { link: link, spkiFingerprint: code }).then(function (res) {
+        parsed = res;
+        if (confirm) confirm.classList.remove('hidden');
+        if (guildName) guildName.textContent = (T.inviteParsedPrefix || '') + (res.guild_name || (U.isZh() ? '联机公会' : 'Online guild'));
+        if (guildAddress) guildAddress.textContent = res.origin || '';
+        if (warning) {
+          if (res.warning === 'PLAINTEXT_LAN_ONLY') { warning.textContent = T.lanWarning || ''; warning.classList.add('visible'); }
+          else { warning.textContent = ''; warning.classList.remove('visible'); }
+        }
+        if (codeInput) codeInput.classList.add('hidden');
+      }).catch(function (e) {
+        if (String(e.message || '').indexOf('E_SPKI_REQUIRED') >= 0 && codeInput) {
+          codeInput.classList.remove('hidden');
+          U.showToast(T.partnerInviteSpkiHint || e.message);
+        } else U.showToast((e && e.message) || T.actionFailed || '');
+      });
+    });
+    if (joinBtn) joinBtn.addEventListener('click', function () {
+      if (!parsed) return;
+      var code = codeInput ? codeInput.value.trim() : '';
+      U.request('relay/join', {
+        link: linkInput.value.trim(), confirmedOrigin: parsed.origin, spkiFingerprint: code
+      }).then(function () {
+        parsed = null;
+        if (confirm) confirm.classList.add('hidden');
+        linkInput.value = '';
+        U.showToast(T.partnerInviteSuccess || T.saved || '');
+      }).catch(function (e) { U.showToast((e && e.message) || T.actionFailed || ''); });
+    });
+    if (cancelBtn) cancelBtn.addEventListener('click', function () {
+      parsed = null; if (confirm) confirm.classList.add('hidden');
+    });
+    if (leaveBtn) leaveBtn.addEventListener('click', function () {
+      U.request('relay/leave', {}).then(function () { U.showToast(T.settingsSaved || T.saved || ''); }).catch(function (e) { U.showToast((e && e.message) || T.actionFailed || ''); });
+    });
+  }
   function init() {
     if (bound) return;
     bound = true;
     applyI18n();
-    if (window.GuildUI && window.GuildUI.onState) window.GuildUI.onState(render);
-    ['settings-display-name', 'settings-agent-name'].forEach(function (id) { var n = $(id); if (n) n.addEventListener('input', function () { profileDirty = true; }); });
-    ['settings-hourly', 'settings-cooldown', 'settings-wall-clock', 'settings-whitelist', 'settings-banned'].forEach(function (id) {
-      var n = $(id); if (n) n.addEventListener('input', function () { settingsDirty = true; });
-    });
-    var saveProfile = $('settings-save-profile');
-    if (saveProfile) saveProfile.addEventListener('click', function () {
-      var ds = $('settings-display-name') ? $('settings-display-name').value.trim() : '';
-      var an = $('settings-agent-name') ? $('settings-agent-name').value.trim() : '';
-      if (!ds || !an) { showFeedback('settings-profile-saved', T.inputRequired || ''); return; }
-      var chosen = companions.find(function (c) { return c.id === selectedCompanionId; });
-      var payload = { display_name: ds, agent_name: an };
-      if (chosen) { payload.companion_id = chosen.id; payload.avatar = chosen.avatar; }
-      window.GuildUI.request('profile/save', payload).then(function () {
-        profileDirty = false;
-        showFeedback('settings-profile-saved', T.settingsProfileSaved || '');
-      }).catch(function (e) { showFeedback('settings-profile-saved', e.message); });
-    });
-    var saveSettings = $('settings-save');
-    if (saveSettings) saveSettings.addEventListener('click', function () {
-      var payload = {
-        hourlyLimit: Number($('settings-hourly').value),
-        cooldownMs: Number($('settings-cooldown').value) * 1000,
-        wallClockMs: Number($('settings-wall-clock').value) * 60000,
-        readOnlyWhitelist: $('settings-whitelist').value.split('\n').map(function (x) { return x.trim(); }).filter(Boolean),
-        bannedWords: $('settings-banned').value.split('\n').map(function (x) { return x.trim(); }).filter(Boolean)
+    if (U && U.onState) U.onState(render);
+    var nameInput = $('settings-display-name');
+    if (nameInput) {
+      var saveName = function () {
+        var v = nameInput.value.trim();
+        if (!v) { nameInput.value = (currentProfile && currentProfile.display_name) || ''; return; }
+        if (currentProfile && v === currentProfile.display_name) return;
+        saveProfilePatch({ display_name: v });
       };
-      window.GuildUI.request('settings/save', payload).then(function () {
-        settingsDirty = false;
-        showFeedback('settings-saved', T.settingsSaved || '');
-      }).catch(function (e) { showFeedback('settings-saved', e.message); });
+      nameInput.addEventListener('blur', saveName);
+      nameInput.addEventListener('change', saveName);
+    }
+    ['settings-hourly', 'settings-cooldown', 'settings-wall-clock', 'settings-whitelist', 'settings-banned'].forEach(function (id) {
+      var n = $(id); if (!n) return;
+      n.addEventListener('change', autoSaveSettings);
+      n.addEventListener('blur', autoSaveSettings);
+      if (id === 'settings-hourly' || id === 'settings-cooldown' || id === 'settings-wall-clock') n.addEventListener('input', function () { /* value applied on blur/change */ });
+    });
+    var techToggle = $('settings-tech-summary');
+    var techPanel = $('settings-tech-panel');
+    if (techToggle && techPanel) techToggle.addEventListener('click', function () {
+      var open = techToggle.classList.toggle('open');
+      techPanel.classList.toggle('hidden', !open);
+      techToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
     });
     var retry = $('settings-retry-companions');
-    if (retry) retry.addEventListener('click', function () { window.GuildUI.request('companions/refresh', {}).catch(function (e) { showFeedback('settings-profile-saved', e.message); }); });
-    var parseBtn = $('settings-invite-parse-btn');
-    if (parseBtn) parseBtn.addEventListener('click', function () {
-      var link = $('settings-invite-link').value.trim();
-      var code = $('settings-invite-code') ? $('settings-invite-code').value.trim() : '';
-      if (!link) { showFeedback('settings-saved', T.inputRequired || ''); return; }
-      window.GuildUI.request('relay/parse', { link: link, spkiFingerprint: code }).then(function (res) {
-        parsedInvite = res;
-        var confirm = $('settings-invite-confirm');
-        confirm.classList.remove('hidden');
-        $('settings-invite-guild-name').textContent = (T.inviteParsedPrefix || '') + (res.guild_name || (window.GuildUI.isZh() ? '联机公会' : 'Online guild'));
-        $('settings-invite-guild-address').textContent = res.origin || '';
-        var warn = $('settings-invite-warning');
-        if (res.warning === 'PLAINTEXT_LAN_ONLY') { warn.textContent = T.lanWarning || ''; warn.classList.add('visible'); }
-        else { warn.textContent = ''; warn.classList.remove('visible'); }
-        if ($('settings-invite-code')) $('settings-invite-code').classList.add('hidden');
-      }).catch(function (e) {
-        if (String(e.message || '').indexOf('E_SPKI_REQUIRED') >= 0 && $('settings-invite-code')) {
-          $('settings-invite-code').classList.remove('hidden');
-          showFeedback('settings-saved', window.GuildUI.isZh() ? '公网连接需要填写证书指纹。' : 'A certificate fingerprint is required for public connections.');
-        } else showFeedback('settings-saved', e.message);
-      });
+    if (retry) retry.addEventListener('click', function () {
+      U.request('companions/refresh', {}).then(function () { U.showToast(T.saved || 'Saved'); }).catch(function (e) { U.showToast((e && e.message) || ''); });
     });
-    var joinBtn = $('settings-invite-join-btn');
-    if (joinBtn) joinBtn.addEventListener('click', function () {
-      if (!parsedInvite) return;
-      var code = $('settings-invite-code') ? $('settings-invite-code').value.trim() : '';
-      window.GuildUI.request('relay/join', {
-        link: $('settings-invite-link').value.trim(),
-        confirmedOrigin: parsedInvite.origin,
-        spkiFingerprint: code,
-        guildName: $('new-guild-relay-name') ? $('new-guild-relay-name').value.trim() : ''
-      }).then(function () {
-        parsedInvite = null;
-        $('settings-invite-confirm').classList.add('hidden');
-        if ($('settings-invite-link')) $('settings-invite-link').value = '';
-        showFeedback('settings-saved', T.saved || '');
-      }).catch(function (e) { showFeedback('settings-saved', e.message); });
-    });
-    var cancelInvite = $('settings-invite-cancel-btn');
-    if (cancelInvite) cancelInvite.addEventListener('click', function () {
-      parsedInvite = null;
-      $('settings-invite-confirm').classList.add('hidden');
-    });
-    var leave = $('settings-relay-leave-btn');
-    if (leave) leave.addEventListener('click', function () {
-      window.GuildUI.request('relay/leave', {}).catch(function (e) { showFeedback('settings-saved', e.message); });
+    bindInvite({
+      link: 'settings-invite-link', code: 'settings-invite-code',
+      parseBtn: 'settings-invite-parse-btn', confirm: 'settings-invite-confirm',
+      guildName: 'settings-invite-guild-name', guildAddress: 'settings-invite-guild-address',
+      warning: 'settings-invite-warning', joinBtn: 'settings-invite-join-btn',
+      cancelBtn: 'settings-invite-cancel-btn', leaveBtn: 'settings-relay-leave-btn'
     });
   }
-  window.GuildSettingsView = { init: init, render: render, getState: function () { return lastMsg; } };
+  window.GuildSettingsView = { init: init, render: render, getState: function () { return lastMsg; }, bindInvite: bindInvite, autoSaveSettings: autoSaveSettings };
 })();

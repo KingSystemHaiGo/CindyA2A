@@ -9,27 +9,22 @@
 <body class="settings-view">
   <div class="settings-wrap">
     <h1 class="settings-page-title" id="settings-page-title">设置</h1>
-    <p class="settings-page-sub" id="settings-page-sub">管理你的名片、协作边界与联机自动响应。</p>
+    <p class="settings-page-sub" id="settings-page-sub">管理身份、协作边界与连接。</p>
 
     <div class="settings-group">
       <div class="settings-group-head">
         <h3 id="group-profile-title">我的身份与出战伙伴</h3>
-        <p id="group-profile-desc">修改你的昵称，并点选一位真实伙伴作为出战伙伴。</p>
+        <p id="group-profile-desc">修改昵称，点选一位伙伴作为主名片；更多伙伴可在「管理伙伴」中添加。</p>
       </div>
       <div class="settings-row">
         <div class="settings-row-label"><div class="title" id="label-nickname">你的昵称</div></div>
-        <div class="settings-row-control"><input id="settings-display-name" maxlength="40" placeholder="例如：阿澈"></div>
+        <div class="settings-row-control"><input id="settings-display-name" maxlength="40" placeholder="例如：阿澈" autocomplete="off"></div>
       </div>
       <div class="settings-row">
-        <div class="settings-row-label"><div class="title" id="label-partner">出战伙伴</div><div class="desc" id="settings-companion-hint">点选一位真实伙伴；暂无授权时可填写伙伴名。</div></div>
+        <div class="settings-row-label"><div class="title" id="label-partner">主名片伙伴</div><div class="desc" id="settings-companion-hint">点选一位真实伙伴立即生效；暂无授权时可添加自定义本地伙伴。</div></div>
         <div class="settings-row-control">
           <div id="settings-companion-picker" class="companion-picker"></div>
-          <input id="settings-agent-name" maxlength="60" placeholder="伙伴名，例如：小栗">
-          <div class="settings-row-control inline">
-            <button class="primary-btn" id="settings-save-profile">保存名片</button>
-            <span class="settings-footnote" id="settings-profile-saved"></span>
-            <button id="settings-retry-companions" class="secondary-btn hidden">重新读取伙伴</button>
-          </div>
+          <button id="settings-retry-companions" class="secondary-btn hidden">重新读取伙伴</button>
         </div>
       </div>
     </div>
@@ -53,15 +48,11 @@
       </div>
       <div class="settings-row">
         <div class="settings-row-label"><div class="title" id="label-readonly">只读参考目录</div><div class="desc" id="label-readonly-desc">每行一个目录，仅作为伙伴只读参考，原始文件不会上传。</div></div>
-        <div class="settings-row-control"><textarea id="settings-whitelist"></textarea></div>
+        <div class="settings-row-control"><textarea id="settings-whitelist" rows="2"></textarea></div>
       </div>
       <div class="settings-row">
         <div class="settings-row-label"><div class="title" id="label-sensitive">敏感词保护</div><div class="desc" id="label-sensitive-desc">每行一个词，包含这些内容的消息不会发送给其他成员。</div></div>
-        <div class="settings-row-control"><textarea id="settings-banned"></textarea></div>
-      </div>
-      <div class="settings-row">
-        <div class="settings-row-label"><div class="title">&nbsp;</div></div>
-        <div class="settings-row-control inline"><button class="primary-btn" id="settings-save">保存设置</button><span class="settings-footnote" id="settings-saved"></span></div>
+        <div class="settings-row-control"><textarea id="settings-banned" rows="2"></textarea></div>
       </div>
     </div>
 
@@ -82,12 +73,12 @@
             <div class="guild-name" id="settings-invite-guild-name">已识别的公会</div>
             <div class="guild-address" id="settings-invite-guild-address"></div>
             <div class="inline-warning" id="settings-invite-warning"></div>
-            <div class="settings-row-control inline">
+            <div class="inline-actions">
               <button class="primary-btn" id="settings-invite-join-btn">一键加入</button>
               <button id="settings-invite-cancel-btn">取消</button>
             </div>
           </div>
-          <div class="settings-row-control inline">
+          <div class="inline-actions">
             <button class="secondary-btn" id="settings-relay-leave-btn">退出当前联机</button>
           </div>
         </div>
@@ -105,17 +96,18 @@
       </div>
     </div>
 
-    <details class="tech-details" id="settings-tech-details">
-      <summary id="settings-tech-summary">安全与技术详情</summary>
-      <div class="tech-grid">
+    <div class="tech-details" id="settings-tech-details">
+      <button class="collapse-toggle" id="settings-tech-summary" aria-expanded="false"><svg class="icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg><span id="settings-tech-summary-label">安全与技术详情</span></button>
+      <div class="tech-grid hidden" id="settings-tech-panel">
         <p id="settings-identity"></p>
         <p id="settings-boundary"></p>
         <p id="settings-pubkey"></p>
         <p id="settings-relay"></p>
         <p id="settings-data-dir"></p>
       </div>
-    </details>
+    </div>
   </div>
+  <div id="settings-toast" class="save-toast" role="status" aria-live="polite"></div>
   <script src="/ui/i18n.js"></script>
   <script src="/ui/demo-data.js"></script>
   <script src="/ui/common.js"></script>

@@ -190,8 +190,48 @@ class WorkerCore {
         g.squads = [{ id: `sq_${sha256Hex(String(g.id || 'g')).slice(0, 8)}`, name: '核心小组' }];
       }
       if (!g.member_profiles || typeof g.member_profiles !== 'object') g.member_profiles = {};
+      // M3.7 migration: per-guild local companions array; legacy guilds without it start empty.
+      if (!Array.isArray(g.local_companions)) {
+        if (g.local_companions && typeof g.local_companions === 'object') g.local_companions = Object.values(g.local_companions);
+        else g.local_companions = [];
+      }
+      g.local_companions = g.local_companions.map((raw) => this._normalizeLocalCompanion(raw)).filter(Boolean);
     }
     return this.guilds[activeId];
+  }
+
+  _localCompanionMemberId(id) {
+    return `lc_${sha256Hex(String(id)).slice(0, 16)}`;
+  }
+
+  _normalizeLocalCompanion(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const id = typeof raw.id === 'string' && raw.id ? raw.id.slice(0, 160) : (typeof raw.companion_id === 'string' && raw.companion_id ? raw.companion_id.slice(0, 160) : null);
+    if (!id) return null;
+    const name = typeof raw.name === 'string' && raw.name.trim() ? clampStr(raw.name.trim(), 80) : '伙伴';
+    const src = raw.avatar && typeof raw.avatar === 'object' && typeof raw.avatar.src === 'string' && raw.avatar.src.startsWith('data:image/') && raw.avatar.src.length <= 200000 ? raw.avatar.src : null;
+    const fallback = raw.avatar && typeof raw.avatar === 'object' && typeof raw.avatar.fallback === 'string' && raw.avatar.fallback ? clampStr(raw.avatar.fallback, 4) : Array.from(name)[0] || '伴';
+    const actRaw = raw.activity && typeof raw.activity === 'object' ? raw.activity : {};
+    return {
+      id,
+      companion_id: typeof raw.companion_id === 'string' && raw.companion_id ? raw.companion_id.slice(0, 160) : (raw.source === 'cindy' ? id : null),
+      member_id: this._localCompanionMemberId(id),
+      name,
+      description: typeof raw.description === 'string' ? clampStr(raw.description, 300) : '',
+      role: raw.role === 'admin' ? 'admin' : 'member',
+      status: raw.status === 'paused' ? 'paused' : 'active',
+      source: raw.source === 'cindy' ? 'cindy' : 'custom',
+      avatar: { src, fallback },
+      online: raw.online === false ? false : true,
+      host_status: typeof raw.host_status === 'string' ? clampStr(raw.host_status, 32) : (typeof raw.status === 'string' && raw.status !== 'paused' && raw.status !== 'active' ? clampStr(raw.status, 32) : 'idle'),
+      activity: {
+        phase: typeof actRaw.phase === 'string' ? clampStr(actRaw.phase, 32) : 'idle',
+        workingPhase: typeof actRaw.workingPhase === 'string' ? clampStr(actRaw.workingPhase, 40) : null,
+        summary: typeof actRaw.summary === 'string' ? clampStr(actRaw.summary, 200) : null,
+      },
+      added_at: typeof raw.added_at === 'number' ? raw.added_at : this.now(),
+      updated_at: typeof raw.updated_at === 'number' ? raw.updated_at : this.now(),
+    };
   }
 
   _activeGuildMeta() {
@@ -330,6 +370,20 @@ class WorkerCore {
         role: (this.log ? this.log.roles.get(m) : null) || s.role || base.role,
       };
     });
+    for (const lc of (meta.local_companions || [])) {
+      profiles[lc.member_id] = {
+        member_id: lc.member_id,
+        display_name: lc.name,
+        agent_name: lc.description || lc.name,
+        companion_id: lc.companion_id || lc.id,
+        avatar: lc.avatar,
+        role: lc.role,
+        is_local_companion: true,
+        description: lc.description,
+        local_status: lc.status,
+        online: lc.online !== false,
+      };
+    }
     return profiles;
   }
 
@@ -1110,7 +1164,8 @@ class WorkerCore {
     };
     const presenceStatuses = this.presence.statuses();
     const profiles = this._resolveProfiles();
-    const members = [...log.pubkeys.keys()].map((m) => ({
+    const activeMeta = this._activeGuildMeta();
+    const logMembers = [...log.pubkeys.keys()].map((m) => ({
       member_id: m,
       role: log.roles.get(m) || 'member',
       pubkey_fingerprint: sha256Hex(Buffer.from(log.pubkeys.get(m), 'base64')).slice(0, 16),
@@ -1118,7 +1173,23 @@ class WorkerCore {
       status: m === log.memberId ? this.localPresence : (presenceStatuses[m] || 'active'),
       profile: profiles[m],
     }));
-    const activeMeta = this._activeGuildMeta();
+    const localCompanionMembers = (activeMeta.local_companions || []).map((lc) => ({
+      member_id: lc.member_id,
+      role: lc.role || 'member',
+      pubkey_fingerprint: null,
+      revoked: false,
+      status: lc.status === 'paused' ? 'afk' : (lc.online === false ? 'afk' : 'active'),
+      profile: profiles[lc.member_id],
+      local_companion: true,
+      companion_id: lc.companion_id || lc.id,
+      description: lc.description,
+      paused: lc.status === 'paused',
+      online: lc.online !== false,
+      source: lc.source,
+      host_status: lc.host_status || 'idle',
+      activity: lc.activity || { phase: 'idle', summary: null },
+    }));
+    const members = [...logMembers, ...localCompanionMembers];
     const guilds = this._guildSummaries();
     const activity = this._buildActivity().slice(-300);
     const quests = [...this.quests.entries()].map(([id, q]) => this._questSummary(id, q));
@@ -1177,9 +1248,11 @@ class WorkerCore {
         squads: (activeMeta.squads || []).map((s) => ({ ...s })),
         members,
         member_profiles: profiles,
-        active_count: members.filter((m) => m.status === 'active' && !m.revoked).length,
+        local_companions: (activeMeta.local_companions || []).map((lc) => ({ ...lc })),
+        active_count: members.filter((m) => (m.status === 'active' || m.local_companion) && !m.revoked && m.status !== 'afk').length,
       },
       profiles,
+      local_companions: (activeMeta.local_companions || []).map((lc) => ({ ...lc })),
       guilds,
       active_guild_id: this.config.guildId,
       activity,
@@ -1308,7 +1381,7 @@ class WorkerCore {
         const meta = {
           id: newId, name, kind: 'local', createdAt: this.now(),
           squads: [{ id: `sq_${crypto.randomBytes(4).toString('hex')}`, name: '核心小组' }],
-          member_profiles: {}, context: null,
+          member_profiles: {}, local_companions: [], context: null,
         };
         this.guilds[newId] = meta;
         if (this.engine) await this.engine.disconnect().catch(() => {});
@@ -1390,6 +1463,61 @@ class WorkerCore {
         this._emitStateChanged();
         return { ok: true, status };
       }
+      case 'guild/addLocalCompanion': {
+        this._ensureReady();
+        checkKeys(p, ['companion'], 'params');
+        expectObject(p.companion, 'companion');
+        const meta = this._activeGuildMeta();
+        const raw = p.companion;
+        const rid = typeof raw.id === 'string' && raw.id ? raw.id : (typeof raw.companion_id === 'string' && raw.companion_id ? raw.companion_id : null);
+        if (!rid) fail('E_INVALID_ARGS', 'companion.id is required');
+        if (typeof raw.name !== 'string' || !raw.name.trim()) fail('E_INVALID_ARGS', 'companion.name is required');
+        const existing = meta.local_companions.find((c) => c.id === rid);
+        const candidate = {
+          ...(existing || {}),
+          ...raw,
+          id: rid,
+          name: raw.name,
+          source: raw.source === 'cindy' ? 'cindy' : (existing ? existing.source : 'custom'),
+          status: 'active',
+          added_at: existing ? existing.added_at : this.now(),
+          updated_at: this.now(),
+        };
+        const normalized = this._normalizeLocalCompanion(candidate);
+        if (!normalized) fail('E_INVALID_ARGS', 'invalid companion');
+        if (existing) Object.assign(existing, normalized);
+        else meta.local_companions.push(normalized);
+        this._saveState();
+        this._emitStateChanged();
+        return { ok: true, companion: { ...normalized }, local_companions: meta.local_companions.map((lc) => ({ ...lc })) };
+      }
+      case 'guild/removeLocalCompanion': {
+        this._ensureReady();
+        checkKeys(p, ['id'], 'params');
+        const rid = reqString(p, 'id', { max: 160 });
+        const meta = this._activeGuildMeta();
+        const before = meta.local_companions.length;
+        meta.local_companions = meta.local_companions.filter((c) => c.id !== rid);
+        if (meta.local_companions.length === before) fail('E_COMPANION_NOT_FOUND', `local companion not found: ${rid}`);
+        this._saveState();
+        this._emitStateChanged();
+        return { ok: true, local_companions: meta.local_companions.map((lc) => ({ ...lc })) };
+      }
+      case 'guild/setLocalCompanionStatus': {
+        this._ensureReady();
+        checkKeys(p, ['id', 'status'], 'params');
+        const rid = reqString(p, 'id', { max: 160 });
+        const status = reqString(p, 'status', { max: 16 });
+        if (!['active', 'paused'].includes(status)) fail('E_INVALID_ARGS', 'status must be active or paused');
+        const meta = this._activeGuildMeta();
+        const target = meta.local_companions.find((c) => c.id === rid);
+        if (!target) fail('E_COMPANION_NOT_FOUND', `local companion not found: ${rid}`);
+        target.status = status;
+        target.updated_at = this.now();
+        this._saveState();
+        this._emitStateChanged();
+        return { ok: true, companion: { ...target }, local_companions: meta.local_companions.map((lc) => ({ ...lc })) };
+      }
       case 'ui/syncCompanions': {
         checkKeys(p, ['companions', 'observedAt'], 'params');
         if (!Array.isArray(p.companions)) fail('E_INVALID_ARGS', 'companions must be an array');
@@ -1418,6 +1546,21 @@ class WorkerCore {
           });
         }
         this.companions = safeList;
+        const byId = new Map(safeList.map((c) => [c.id, c]));
+        for (const g of Object.values(this.guilds)) {
+          for (const lc of (g.local_companions || [])) {
+            if (lc.source !== 'cindy') continue;
+            const live = byId.get(lc.companion_id || lc.id);
+            if (!live) { lc.online = false; continue; }
+            lc.name = live.name || lc.name;
+            lc.description = live.description || lc.description;
+            lc.avatar = live.avatar || lc.avatar;
+            lc.online = !!(live.home && live.home.online !== false);
+            lc.host_status = live.status || 'idle';
+            lc.activity = live.activity || lc.activity;
+            lc.updated_at = this.now();
+          }
+        }
         const meta = this._activeGuildMeta();
         if (this.log && this.log.memberId && safeList.length > 0) {
           const localId = this.log.memberId;

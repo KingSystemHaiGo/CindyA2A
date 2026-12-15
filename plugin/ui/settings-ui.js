@@ -6,8 +6,7 @@
   if (T.settingsTitle) document.title = T.settingsTitle;
   window.GuildSettingsView.init();
   U.onError(function (e) {
-    var saved = document.getElementById('settings-saved');
-    if (saved) saved.textContent = e && e.message ? e.message : String(e);
+    if (U.showToast) U.showToast(e && e.message ? e.message : String(e));
   });
   var params = new URLSearchParams(window.location.search || '');
   if (params.get('demo') === '1') {

@@ -65,6 +65,7 @@ function spawnWorker(dataDir, extraEnv = {}) {
     }
   });
   child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+  child.stdin.on('error', () => { /* worker may be closing; RPC rejects via timeout/close */ });
   function rpc(method, params = {}, extra = {}) {
     return new Promise((resolve, reject) => {
       const id = ++seq;

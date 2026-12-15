@@ -4,17 +4,21 @@
   var zh = U.isZh();
   var TEXT = window.GuildText;
   var T = TEXT[zh ? 'zh' : 'en'];
-  window.__guildTextKeys = { zh: Object.keys(TEXT.zh), en: Object.keys(TEXT.en) };
   var state = { snapshot: null, routine: {}, companions: null };
   var selectedQuestId = null;
   var activeView = 'main';
   var collapsedSquads = {};
   var constraintMode = 'constraint';
-  var demoMode = false;
+  var partnersTab = 'companions';
+  var partnersGuideText = null;
+  var partnersCustomOpen = false;
+  var busyCompanions = {};
+  var inviteBound = false;
 
   function $(id) { return document.getElementById(id); }
   function setText(id, text) { var n = $(id); if (n) n.textContent = text; }
   function clear(node) { while (node && node.firstChild) node.removeChild(node.firstChild); }
+  function icon(name, size) { return U.icon(name, size || 16); }
   function fmt(key, params) {
     var s = T[key] || '';
     if (params) Object.keys(params).forEach(function (k) { s = s.replace('{' + k + '}', String(params[k])); });
@@ -27,8 +31,8 @@
       else if (k === 'className') node.className = attrs[k];
       else if (k === 'disabled') node.disabled = !!attrs[k];
       else if (k === 'checked') node.checked = !!attrs[k];
-      else if (k === 'open') node.open = !!attrs[k];
-      else if (k.indexOf('on') === 0 && typeof attrs[k] === 'function') node.addEventListener(k.slice(2), attrs[k]);
+      else if (k === 'aria-expanded' || k === 'aria-label' || k === 'aria-pressed' || k.indexOf('data-') === 0) node.setAttribute(k, String(attrs[k]));
+      else if (k.indexOf('on') === 0 && typeof attrs[k] === 'function') node.addEventListener(k.slice(2).toLowerCase(), attrs[k]);
       else if (attrs[k] !== undefined && attrs[k] !== null) node.setAttribute(k, String(attrs[k]));
     });
     (children || []).forEach(function (c) {
@@ -42,9 +46,8 @@
   function showError(e) {
     var bar = $('alerts-bar');
     var msg = (e && e.message) ? e.message : T.actionFailed;
-    bar.textContent = msg;
-    bar.classList.add('visible');
-    setTimeout(function () { bar.classList.remove('visible'); bar.textContent = ''; }, 4500);
+    if (bar) { bar.textContent = msg; bar.classList.add('visible'); setTimeout(function () { bar.classList.remove('visible'); bar.textContent = ''; }, 4500); }
+    if (U.showToast) U.showToast(msg);
   }
   function formatTime(ts) {
     if (!ts) return '';
@@ -83,19 +86,37 @@
   function makeAvatar(profile, companions, sizeClass) {
     var av = profile && profile.avatar ? profile.avatar : null;
     var comp = null;
-    if (profile && profile.companion_id && companions) comp = companions.find(function (c) { return c.id === profile.companion_id; });
+    if (profile && profile.companion_id && companions) comp = companions.find(function (c) { return c.id === profile.companion_id || c.companion_id === profile.companion_id; });
     if (comp && comp.avatar) av = comp.avatar;
     var src = av && av.src ? av.src : null;
     var fallback = (av && av.fallback) || (profile && (profile.agent_name || profile.display_name)) || '伙';
     var node = el('span', { className: 'avatar ' + (sizeClass || '') });
-    if (src && src.indexOf('data:image/') === 0) node.appendChild(el('img', { src: src, alt: 'avatar' }));
+    if (src && String(src).indexOf('data:image/') === 0) node.appendChild(el('img', { src: src, alt: 'avatar' }));
     else node.textContent = Array.from(String(fallback))[0] || '伙';
     return node;
   }
-  function companionsFromMsg() {
+  function hostCompanions() {
     if (state.companions && Array.isArray(state.companions.companions)) return state.companions.companions;
     if (state.snapshot && Array.isArray(state.snapshot.companions)) return state.snapshot.companions;
     return [];
+  }
+  function localCompanions(snap) {
+    snap = snap || state.snapshot;
+    if (!snap) return [];
+    return (snap.guild && Array.isArray(snap.guild.local_companions)) ? snap.guild.local_companions
+      : (Array.isArray(snap.local_companions) ? snap.local_companions : []);
+  }
+  function allCompanions(snap) {
+    var map = {};
+    var out = [];
+    hostCompanions().forEach(function (c) { if (c && c.id) { map[c.id] = c; out.push(c); } });
+    localCompanions(snap).forEach(function (c) {
+      if (!c || !c.id) return;
+      if (map[c.id]) { map[c.id] = Object.assign({}, map[c.id], { local: c, local_status: c.status, paused: c.status === 'paused' }); return; }
+      var merged = Object.assign({}, c, { companion_id: c.companion_id || c.id, local: c, paused: c.status === 'paused' });
+      map[c.id] = merged; out.push(merged);
+    });
+    return out;
   }
   function profileForMember(snap, memberId) {
     if (!snap) return null;
@@ -109,7 +130,7 @@
     return qs.find(function (q) { return q.quest_id === selectedQuestId; }) || qs[0] || null;
   }
   function questName(q) {
-    var text = q ? (q.topic || (q.conclusion && q.conclusion.summary) || (q.draft && q.draft.goal) || T.newCollab) : T.appTitle;
+    var text = q ? (q.topic || (q.conclusion && q.conclusion.summary) || T.newCollab) : T.appTitle;
     return Array.from(String(text)).slice(0, 18).join('');
   }
   function phaseText(q) {
@@ -130,6 +151,34 @@
     if (q.phase === 'awaiting_human') return T.statusAwaiting;
     return T.statusActive;
   }
+  function compStatusText(c) {
+    if (c && c.paused) return T.pausedStatus || '';
+    var s = String((c && (c.status || c.host_status)) || '').toLowerCase();
+    if (s === 'paused') return T.pausedStatus || '';
+    if (s === 'running' || s === 'thinking') return T.compStatusRunning || '';
+    if (s === 'waiting' || s === 'needs-interaction' || s === 'needs_interaction') return T.compStatusWaiting || '';
+    if (s === 'offline' || (c && c.online === false)) return T.offlineStatus || '';
+    return T.compStatusIdle || '';
+  }
+  function refreshSnapshot() {
+    return U.request('state/full', {}).then(function (res) {
+      if (res && res.snapshot) onStateMsg({ type: 'state', snapshot: res.snapshot, routine: res.routine || state.routine, companions: res.companions || state.companions });
+      return res;
+    }).catch(function (e) { showError(e); });
+  }
+  function makeCollapse(labelText, panelNode, openByDefault) {
+    var wrap = el('div', { className: 'collapse-wrap' });
+    var btn = el('button', { type: 'button', className: 'collapse-toggle', 'aria-expanded': openByDefault ? 'true' : 'false' }, [icon('chevron-right', 16), el('span', { text: labelText })]);
+    panelNode.classList.add('collapse-panel');
+    if (openByDefault) btn.classList.add('open'); else panelNode.classList.add('hidden');
+    btn.addEventListener('click', function () {
+      var open = btn.classList.toggle('open');
+      panelNode.classList.toggle('hidden', !open);
+      btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    });
+    wrap.appendChild(btn); wrap.appendChild(panelNode);
+    return wrap;
+  }
   function renderGuilds(snap) {
     var rail = $('guild-rail-list'); clear(rail);
     var guilds = snap.guilds || [];
@@ -139,9 +188,7 @@
         className: 'guild-icon' + (active ? ' active' : ''), title: g.name,
         onClick: function () {
           if (active) return;
-          U.request('guild/switch', { guild_id: g.id }).then(function (res) {
-            if (res && res.snapshot) onStateMsg({ type: 'state', snapshot: res.snapshot, routine: state.routine, companions: state.companions });
-          }).catch(showError);
+          U.request('guild/switch', { guild_id: g.id }).then(refreshSnapshot).catch(showError);
         }
       }, [el('span', { text: guildInitial(g.name) })]);
       btn.appendChild(el('span', { className: 'conn-pip ' + (g.connection === 'connected' ? 'connected' : (g.connection === 'local' ? 'local' : '')) }));
@@ -170,17 +217,18 @@
     }
     squads.forEach(function (squad) {
       var block = el('div', { className: 'squad-block' + (collapsedSquads[squad.id] ? ' collapsed' : '') });
-      block.appendChild(el('button', { className: 'squad-head', onClick: function () {
+      var head = el('button', { className: 'squad-head', onClick: function () {
         collapsedSquads[squad.id] = !collapsedSquads[squad.id];
         block.classList.toggle('collapsed');
-      } }, [el('span', { className: 'squad-caret', text: '▾' }), el('span', { text: squad.name })]));
+      } }, [el('span', { className: 'squad-caret' }, [icon('chevron-right', 14)]), el('span', { text: squad.name })]);
+      block.appendChild(head);
       var channels = el('div', { className: 'squad-channels' });
       quests.filter(function (q) { return (q.squad_id || squads[0].id) === squad.id; }).forEach(function (q) {
         var active = activeView === 'main' && selectedQuestId === q.quest_id;
         var channelBtn = el('button', { className: 'channel-item' + (active ? ' active' : ''), onClick: function () {
           selectedQuestId = q.quest_id; activeView = 'main'; renderAll();
         } }, [
-          el('span', { className: 'channel-icon', text: '#' }),
+          el('span', { className: 'channel-icon' }, [icon('hash', 16)]),
           el('span', { className: 'channel-name', text: questName(q) }),
           el('span', { className: 'phase-text' + (q.phase === 'awaiting_human' ? ' awaiting' : ''), text: phaseText(q) })
         ]);
@@ -198,11 +246,13 @@
     setText('profile-display-name', profile.display_name || (zh ? '我' : 'Me'));
     setText('profile-agent-name', profile.agent_name || '');
     var pa = $('profile-avatar');
-    var newAv = makeAvatar(profile, companionsFromMsg(), 'avatar-sm');
+    var newAv = makeAvatar(profile, allCompanions(snap), 'avatar-sm');
     if (pa) { newAv.id = 'profile-avatar'; pa.replaceWith(newAv); }
     var isAway = (snap.local_presence || 'active') === 'afk';
     var pbtn = $('presence-toggle');
     pbtn.textContent = isAway ? T.away : T.online;
+    if ($('manage-partners-topbar-btn')) $('manage-partners-topbar-btn').textContent = T.managePartners || '';
+    if ($('add-partners-btn')) $('add-partners-btn').textContent = T.addPartners || '';
   }
   function renderTopbar(snap, q) {
     if (activeView === 'memory') {
@@ -218,12 +268,12 @@
     var cluster = $('members-avatar-cluster'); clear(cluster);
     var members = ((snap.guild && snap.guild.members) || []).filter(function (m) { return !m.revoked; }).slice(0, 4);
     var profiles = snap.profiles || {};
-    var comps = companionsFromMsg();
+    var comps = allCompanions(snap);
     members.forEach(function (m) {
       cluster.appendChild(makeAvatar(profiles[m.member_id] || m.profile || { avatar: { fallback: '伴' } }, comps, 'avatar-sm'));
     });
+    setText('members-toggle-label', fmt('membersCount', { n: ((snap.guild && snap.guild.members) || []).filter(function (m) { return !m.revoked; }).length }));
     var isOpen = $('guild-app').classList.contains('members-open');
-    setText('members-toggle-label', fmt('membersCount', { n: ((snap.guild && snap.guild.members) || []).length }));
     $('members-toggle').title = isOpen ? T.closeMembers : T.openMembers;
     $('members-toggle').setAttribute('aria-label', $('members-toggle').title);
   }
@@ -235,15 +285,16 @@
       feed.appendChild(el('div', { className: 'empty-state', style: 'padding:32px 16px' }, [el('p', { text: T.noActivity })]));
       return;
     }
+    var comps = allCompanions(snap);
     items.forEach(function (item) {
       var profile = item.member || profileForMember(snap, item.member_id) || { display_name: '', agent_name: '', avatar: { fallback: '伴' }, role: 'member' };
       var row = el('div', { className: 'activity-row' + (item.kind === 'pass' ? ' pass' : '') });
-      row.appendChild(makeAvatar(profile, companionsFromMsg(), 'avatar-md'));
+      row.appendChild(makeAvatar(profile, comps, 'avatar-md'));
       var main = el('div', { className: 'activity-main' });
       if (item.kind !== 'pass') {
         main.appendChild(el('div', { className: 'activity-head' }, [
-          el('span', { className: 'activity-name', text: profile.agent_name || '' }),
-          el('span', { className: 'activity-user', text: '· ' + (profile.display_name || '') }),
+          el('span', { className: 'activity-name', text: profile.is_local_companion ? profile.display_name : (profile.agent_name || '') }),
+          el('span', { className: 'activity-user', text: profile.is_local_companion ? ('· ' + (profile.description || '')) : ('· ' + (profile.display_name || '')) }),
           el('span', { className: 'activity-role', text: roleLabel(profile.role) }),
           el('span', { className: 'activity-time', text: formatTime(item.ts) })
         ]));
@@ -257,8 +308,6 @@
         if (item.kind === 'synthesis') main.appendChild(el('div', { className: 'activity-kind', text: T.synthesisKind }));
         main.appendChild(el('div', { className: 'activity-content', text: item.text || '' }));
         if (item.claims && item.claims.length) {
-          var details = el('details', { className: 'evidence-details' });
-          details.appendChild(el('summary', { text: T.verificationBasis }));
           var list = el('div', { className: 'evidence-list' });
           item.claims.forEach(function (c) {
             list.appendChild(el('div', { className: 'evidence-line' }, [
@@ -266,15 +315,12 @@
               el('span', { className: 'evidence-text', text: c.text || '' })
             ]));
           });
-          details.appendChild(list);
-          main.appendChild(details);
+          main.appendChild(makeCollapse(T.verificationBasis, list, false));
         }
       } else if (item.kind === 'artifact') {
-        var det = el('details', { className: 'artifact-details' });
-        det.appendChild(el('summary', { text: T.viewArtifact + ' · ' + (item.title || '') + ' · ' + humanSize(item.size_bytes) }));
         if (item.summary) main.appendChild(el('div', { className: 'activity-content subtle', text: item.summary }));
-        if (item.content_preview) det.appendChild(el('div', { className: 'artifact-preview', text: item.content_preview }));
-        main.appendChild(det);
+        var artBody = el('div', { className: 'artifact-preview', text: item.content_preview || '' });
+        main.appendChild(makeCollapse(T.viewArtifact + ' · ' + (item.title || '') + ' · ' + humanSize(item.size_bytes), artBody, false));
       } else if (item.kind === 'pass') {
         main.appendChild(el('div', { className: 'activity-content', text: T.passKind }));
       } else if (item.kind === 'need_human') {
@@ -309,11 +355,9 @@
     var art = $('conclusion-artifact'); clear(art);
     if (c.artifact && (c.artifact.title || c.artifact.content_preview)) {
       art.classList.remove('hidden');
-      var det = el('details', { open: true });
-      det.appendChild(el('summary', { text: T.viewArtifact + ' · ' + (c.artifact.title || '') + ' · ' + humanSize(c.artifact.size_bytes) }));
-      if (c.artifact.summary) det.appendChild(el('div', { className: 'activity-content subtle', text: c.artifact.summary }));
-      if (c.artifact.content_preview) det.appendChild(el('div', { className: 'diff-box', text: c.artifact.content_preview }));
-      art.appendChild(det);
+      art.appendChild(el('div', { className: 'field-hint', text: T.viewArtifact + ' · ' + (c.artifact.title || '') + ' · ' + humanSize(c.artifact.size_bytes) }));
+      if (c.artifact.summary) art.appendChild(el('div', { className: 'activity-content subtle', text: c.artifact.summary }));
+      if (c.artifact.content_preview) art.appendChild(el('div', { className: 'diff-box', text: c.artifact.content_preview }));
     } else art.classList.add('hidden');
     var defRow = $('conclusion-default-row');
     if (c.default_assumption) { defRow.classList.remove('hidden'); setText('default-label', T.defaultAssumption); setText('conclusion-default', c.default_assumption); }
@@ -353,7 +397,6 @@
   }
   function renderMain(snap) {
     var guilds = snap.guilds || [];
-    var qs = snap.quests || [];
     var q = selectedQuest(snap);
     if (q) selectedQuestId = q.quest_id;
     var welcome = $('welcome-empty');
@@ -391,7 +434,7 @@
       ]));
       card.appendChild(el('div', { className: 'memory-text', text: c.text }));
       card.appendChild(el('div', { className: 'kv-line', text: T.appliesWhen + '：' + c.applies_when + ' · ' + T.notFor + '：' + c.not_for }));
-      if (c.supersedes) card.appendChild(el('div', { className: 'kv-line', text: c.supersedes === '旧版护盾规则' ? (zh ? '替代了旧版内容' : 'Replaces an earlier version') : (zh ? '已由新版本替代之前的内容' : 'Replaces an earlier version') }));
+      if (c.supersedes) card.appendChild(el('div', { className: 'kv-line', text: zh ? '替代了旧版内容' : 'Replaces an earlier version' }));
       if (c.status === 'conflict') card.appendChild(el('div', { className: 'kv-line', text: T.conflictNote }));
       else if (c.suppressed) card.appendChild(el('div', { className: 'kv-line', text: T.supersededNote }));
       if (c.receipt) card.appendChild(el('div', { className: 'kv-line', text: T.verificationBasis + '：' + (c.receipt.rerun_command || c.receipt.type || '') }));
@@ -446,28 +489,62 @@
       ]));
     });
   }
+  function memberGroupFor(m, profile, comp) {
+    if (m.local_companion) {
+      if (m.paused || m.status === 'afk') return 'away';
+      if (m.host_status === 'running' || (m.activity && m.activity.phase === 'running')) return 'thinking';
+      return 'online';
+    }
+    if (m.status === 'afk') return 'away';
+    if (profile && profile.pending_decision) return 'thinking';
+    if (comp && (comp.status === 'running' || (comp.activity && (comp.activity.phase === 'running' || comp.activity.phase === 'needs-interaction')))) return 'thinking';
+    return 'online';
+  }
   function renderMembers(snap) {
     var profiles = snap.profiles || (snap.guild && snap.guild.member_profiles) || {};
     var members = (snap.guild && snap.guild.members) || [];
-    var comps = companionsFromMsg();
+    var comps = allCompanions(snap);
     var groups = { online: $('members-online'), thinking: $('members-thinking'), away: $('members-away') };
     Object.keys(groups).forEach(function (k) { clear(groups[k]); });
     var counts = { online: 0, thinking: 0, away: 0 };
     members.forEach(function (m) {
       if (m.revoked) return;
       var p = profiles[m.member_id] || m.profile || { display_name: '', agent_name: '', avatar: { fallback: '伴' }, role: m.role, companion_id: null };
-      var comp = p.companion_id ? comps.find(function (c) { return c.id === p.companion_id; }) : null;
-      var group = 'online';
-      if (m.status === 'afk') group = 'away';
-      else if (comp && (comp.status === 'running' || (comp.activity && (comp.activity.phase === 'running' || comp.activity.phase === 'needs-interaction')))) group = 'thinking';
+      var comp = p.companion_id ? comps.find(function (c) { return c.id === p.companion_id || c.companion_id === p.companion_id; }) : null;
+      var group = memberGroupFor(m, p, comp);
       counts[group]++;
-      groups[group].appendChild(el('div', { className: 'member-row' }, [
-        makeAvatar(p, comps),
-        el('div', { className: 'member-text' }, [
+      var row = el('div', { className: 'member-row' + (m.local_companion ? ' local-companion' : '') });
+      row.appendChild(makeAvatar(p, comps));
+      if (m.local_companion) {
+        var statusText = m.paused ? (T.pausedStatus || '') : (m.online === false ? (T.offlineStatus || '') : compStatusText(comp || m));
+        row.appendChild(el('div', { className: 'member-text' }, [
+          el('strong', { text: m.profile ? (m.profile.display_name || m.profile.agent_name) : (p.display_name || p.agent_name || '') }),
+          el('span', { text: (m.description || p.description || '') }),
+          el('span', { className: 'member-status-line', text: roleLabel(m.role || p.role) + ' · ' + statusText })
+        ]));
+        var actions = el('div', { className: 'member-actions' });
+        var pauseBtn = el('button', {
+          className: 'member-action-btn', title: m.paused ? (T.resumePartner || '') : (T.pausePartner || ''),
+          'aria-label': m.paused ? (T.resumePartner || '') : (T.pausePartner || ''),
+          onClick: function () {
+            U.request('partners/setLocalStatus', { id: m.companion_id, status: m.paused ? 'active' : 'paused' }).then(refreshSnapshot).catch(showError);
+          }
+        }, [icon(m.paused ? 'play' : 'pause', 14)]);
+        var removeBtn = el('button', {
+          className: 'member-action-btn danger', title: T.removePartner || '', 'aria-label': T.removePartner || '',
+          onClick: function () {
+            U.request('partners/removeLocal', { id: m.companion_id }).then(function () { return refreshSnapshot(); }).then(function () { if (U.showToast) U.showToast(T.saved || ''); }).catch(showError);
+          }
+        }, [icon('trash', 14)]);
+        actions.appendChild(pauseBtn); actions.appendChild(removeBtn);
+        row.appendChild(actions);
+      } else {
+        row.appendChild(el('div', { className: 'member-text' }, [
           el('strong', { text: p.agent_name || '' }),
           el('span', { text: (p.display_name || '') + ' · ' + roleLabel(m.role || p.role) })
-        ])
-      ]));
+        ]));
+      }
+      groups[group].appendChild(row);
     });
     setText('member-count-label', fmt('membersCount', { n: members.filter(function (m) { return !m.revoked; }).length }));
     if (!counts.online) groups.online.appendChild(el('div', { className: 'member-empty', text: T.noMembersOnline }));
@@ -495,6 +572,7 @@
     else if (activeView === 'memory') renderMemory(snap);
     else renderGate(snap);
     renderMembers(snap);
+    if (!$('modal-partners').classList.contains('hidden')) renderPartners();
   }
   function onStateMsg(msg) {
     if (!msg || !msg.snapshot) return;
@@ -506,24 +584,172 @@
       var preferred = qs.find(function (q) { return q.phase === 'active'; }) || qs.find(function (q) { return q.phase === 'awaiting_human'; }) || qs[0];
       selectedQuestId = preferred ? preferred.quest_id : null;
     }
-    if (!state.snapshot.identity || !state.snapshot.identity.member_id) { /* still render skeleton */ }
     renderAll();
   }
+
+  // ---- Manage partners modal ----
+  function setPartnersTab(tab) {
+    partnersTab = tab;
+    var tabs = document.querySelectorAll('[data-partners-tab]');
+    tabs.forEach(function (b) {
+      var active = b.getAttribute('data-partners-tab') === tab;
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+    $('partners-pane-companions').classList.toggle('hidden', tab !== 'companions');
+    $('partners-pane-invite').classList.toggle('hidden', tab !== 'invite');
+  }
+  function openPartnersModal(tab, guideText) {
+    partnersGuideText = guideText || null;
+    partnersCustomOpen = false;
+    setPartnersTab(tab || 'companions');
+    openModal('modal-partners');
+    renderPartners();
+  }
+  function localCompanionPayload(c) {
+    return {
+      id: c.id, companion_id: c.id, name: c.name, description: c.description || '',
+      role: (c.local && c.local.role) || 'member',
+      source: c.source === 'custom' ? 'custom' : 'cindy',
+      avatar: c.avatar || { src: null, fallback: Array.from(c.name || '伙')[0] || '伙' },
+      online: c.home ? c.home.online !== false : (c.online !== false),
+      host_status: c.status || 'idle',
+      activity: c.activity || { phase: 'idle', workingPhase: null, summary: null }
+    };
+  }
+  function toggleLocalCompanion(c, selected) {
+    if (busyCompanions[c.id]) return;
+    busyCompanions[c.id] = true;
+    var p = selected
+      ? U.request('partners/removeLocal', { id: c.id })
+      : U.request('partners/addLocal', { companion: localCompanionPayload(c) });
+    p.then(function () {
+      delete busyCompanions[c.id];
+      return refreshSnapshot();
+    }).then(function () {
+      if (U.showToast) U.showToast(T.saved || '');
+    }).catch(function (e) { delete busyCompanions[c.id]; showError(e); });
+  }
+  function renderPartners() {
+    if (!state.snapshot) return;
+    var snap = state.snapshot;
+    setText('partners-modal-title', T.partnersModalTitle || T.managePartners || '');
+    setText('partners-tab-companions', T.myPartnersTab || '');
+    setText('partners-tab-invite', T.inviteFriendsTab || '');
+    setText('partners-desc', T.myPartnersDesc || '');
+    setText('partners-invite-desc', T.partnerInviteTabDesc || '');
+    setText('partners-custom-toggle-label', T.customPartnerSection || '');
+    if ($('custom-partner-name')) $('custom-partner-name').placeholder = T.customPartnerNamePlaceholder || '';
+    if ($('custom-partner-desc')) $('custom-partner-desc').placeholder = T.customPartnerDescPlaceholder || '';
+    if ($('custom-partner-add-btn')) $('custom-partner-add-btn').textContent = T.customPartnerAdd || '';
+    if ($('custom-partner-role')) {
+      var opts = $('custom-partner-role').options;
+      if (opts[0]) opts[0].textContent = T.roleMember || '';
+      if (opts[1]) opts[1].textContent = T.roleAdmin || '';
+    }
+    if ($('partner-invite-parse-btn')) $('partner-invite-parse-btn').textContent = T.identifyInvite || '';
+    if ($('partner-invite-join-btn')) $('partner-invite-join-btn').textContent = T.inviteJoinNow || '';
+    if ($('partner-invite-cancel-btn')) $('partner-invite-cancel-btn').textContent = T.cancel || '';
+    if ($('partner-relay-leave-btn')) $('partner-relay-leave-btn').textContent = T.inviteLeave || '';
+    if ($('partner-invite-link')) $('partner-invite-link').placeholder = T.invitePlaceholder || '';
+    var guide = $('partners-guide');
+    if (partnersGuideText) { guide.textContent = partnersGuideText; guide.classList.remove('hidden'); }
+    else guide.classList.add('hidden');
+    var lcs = localCompanions(snap);
+    var selectedMap = {};
+    lcs.forEach(function (lc) { selectedMap[lc.id] = lc; });
+    var cstate = state.companions;
+    var notice = $('partners-notice');
+    if (cstate && cstate.available === false) {
+      notice.classList.remove('hidden');
+      setText('partners-notice-text', cstate.reason === 'unsupported' ? (T.partnersUnsupported || T.settingsCompanionUnsupported) : (T.partnersDenied || T.settingsCompanionDenied));
+      setText('partners-notice-hint', cstate.reason === 'unsupported' ? '' : (T.partnersAuthorizeHint || ''));
+      setText('partners-retry-btn', T.partnersAuthorize || T.settingsRetryCompanions || '');
+    } else notice.classList.add('hidden');
+    var grid = $('partners-companion-grid'); clear(grid);
+    var choices = allCompanions(snap);
+    choices.forEach(function (c) {
+      var selected = !!selectedMap[c.id];
+      var lc = selectedMap[c.id] || null;
+      var paused = lc ? lc.status === 'paused' : false;
+      var status = selected ? (paused ? (T.pausedStatus || '') : compStatusText(Object.assign({}, c, { paused: false }))) : compStatusText(c);
+      var dotClass = selected && paused ? 'paused' : ((c.status === 'running' || (c.activity && c.activity.phase === 'running')) ? 'running' : 'idle');
+      var card = el('div', {
+        className: 'partner-card' + (selected ? ' selected' : ''),
+        'data-companion-id': c.id,
+        onClick: function () { toggleLocalCompanion(c, selected); }
+      }, [
+        makeAvatar(c, choices, ''),
+        el('div', { className: 'partner-card-main' }, [
+          el('div', { className: 'partner-card-name-row' }, [
+            el('span', { className: 'partner-card-name', text: c.name || '' }),
+            c.source === 'custom' || (c.local && c.local.source === 'custom') ? el('span', { className: 'partner-badge', text: T.localCompanionBadge || '' }) : null
+          ]),
+          el('div', { className: 'partner-card-desc', text: c.description || '' }),
+          el('div', { className: 'partner-card-meta' }, [
+            el('span', { className: 'partner-status-dot ' + dotClass }),
+            el('span', { text: status }),
+            el('span', { text: '· ' + roleLabel((lc && lc.role) || c.role || 'member') })
+          ])
+        ])
+      ]);
+      var toggle = el('button', {
+        type: 'button', className: 'partner-toggle' + (selected ? ' on' : ''),
+        'aria-pressed': selected ? 'true' : 'false',
+        'aria-label': selected ? (T.removePartner || '') : (T.addPartners || ''),
+        title: selected ? (T.removePartner || '') : (T.addPartners || ''),
+        onClick: function (ev) { if (ev && ev.stopPropagation) ev.stopPropagation(); toggleLocalCompanion(c, selected); }
+      });
+      card.appendChild(toggle);
+      grid.appendChild(card);
+    });
+    var empty = $('partners-empty');
+    if (!choices.length) {
+      empty.classList.remove('hidden');
+      setText('partners-empty-title', T.partnersNoSelection || '');
+      setText('partners-empty-desc', T.partnersNoSelectionDesc || '');
+    } else empty.classList.add('hidden');
+    var customBlock = $('partners-custom-form');
+    var customToggle = $('partners-custom-toggle');
+    if (customBlock && customToggle) {
+      customBlock.classList.toggle('hidden', !partnersCustomOpen);
+      customToggle.classList.toggle('open', partnersCustomOpen);
+      customToggle.setAttribute('aria-expanded', partnersCustomOpen ? 'true' : 'false');
+    }
+  }
+
+  function bindModalKeyboard() {
+    document.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Escape') {
+        var modals = Array.prototype.slice.call(document.querySelectorAll('.modal-backdrop:not(.hidden)'));
+        if (modals.length) { ev.preventDefault(); modals[modals.length - 1].classList.add('hidden'); }
+        return;
+      }
+      if (ev.key === 'Enter') {
+        var target = ev.target;
+        if (!target || !target.id) return;
+        if (target.id === 'new-guild-name-input') { ev.preventDefault(); $('create-local-guild-btn').click(); }
+        else if (target.id === 'new-squad-name-input') { ev.preventDefault(); $('create-squad-btn').click(); }
+        else if (target.id === 'quest-start-input' && !ev.shiftKey) { ev.preventDefault(); $('quest-start-btn').click(); }
+        else if (target.id === 'custom-partner-name' || target.id === 'custom-partner-desc') { ev.preventDefault(); $('custom-partner-add-btn').click(); }
+      }
+    });
+  }
   function bind() {
-    document.querySelectorAll('.modal-close').forEach(function (btn) { btn.addEventListener('click', function () { closeModal(btn.getAttribute('data-close')); }); });
     document.querySelectorAll('[data-close]').forEach(function (btn) {
-      if (btn.classList.contains('modal-close')) return;
       btn.addEventListener('click', function () { closeModal(btn.getAttribute('data-close')); });
     });
     document.querySelectorAll('.modal-backdrop').forEach(function (bd) { bd.addEventListener('click', function (ev) { if (ev.target === bd) bd.classList.add('hidden'); }); });
-    $('open-guild-modal-btn').addEventListener('click', function () { openModal('modal-guild'); });
+    $('open-guild-modal-btn').addEventListener('click', function () { openModal('modal-guild'); setTimeout(function () { var n = $('new-guild-name-input'); if (n) n.focus(); }, 30); });
     $('welcome-create-btn').addEventListener('click', function () { openModal('modal-guild'); });
-    $('welcome-join-btn').addEventListener('click', function () { openModal('modal-settings'); var inp = $('settings-invite-link'); if (inp) inp.focus(); });
-    $('open-invite-btn').addEventListener('click', function () { openModal('modal-settings'); var inp = $('settings-invite-link'); if (inp) inp.focus(); });
+    $('welcome-join-btn').addEventListener('click', function () { openPartnersModal('invite'); });
     $('open-settings-btn').addEventListener('click', function () { openModal('modal-settings'); });
+    $('open-partners-btn').addEventListener('click', function () { openPartnersModal('companions'); });
+    $('manage-partners-topbar-btn').addEventListener('click', function () { openPartnersModal('companions'); });
+    $('add-partners-btn').addEventListener('click', function () { openPartnersModal('companions'); });
     $('open-quest-btn').addEventListener('click', function () { openModal('modal-quest'); setTimeout(function () { var inp = $('quest-start-input'); if (inp) inp.focus(); }, 30); });
     $('empty-start-btn').addEventListener('click', function () { openModal('modal-quest'); });
-    $('open-squad-modal-btn').addEventListener('click', function () { openModal('modal-squad'); });
+    $('open-squad-modal-btn').addEventListener('click', function () { openModal('modal-squad'); setTimeout(function () { var n = $('new-squad-name-input'); if (n) n.focus(); }, 30); });
     $('tab-memory').addEventListener('click', function () { activeView = 'memory'; renderAll(); });
     $('tab-gate').addEventListener('click', function () { activeView = 'gate'; renderAll(); });
     $('members-toggle').addEventListener('click', function () {
@@ -531,13 +757,15 @@
       app.classList.toggle('members-open');
       renderTopbar(state.snapshot || {}, selectedQuest(state.snapshot));
     });
-    $('guild-go-join-btn').addEventListener('click', function () { closeModal('modal-guild'); openModal('modal-settings'); setTimeout(function () { var inp = $('settings-invite-link'); if (inp) inp.focus(); }, 30); });
+    $('guild-go-join-btn').addEventListener('click', function () { closeModal('modal-guild'); openPartnersModal('invite'); });
     $('create-local-guild-btn').addEventListener('click', function () {
       var name = $('new-guild-name-input').value.trim();
       if (!name) { showError(new Error(T.inputRequired)); return; }
       U.request('guild/create', { name: name }).then(function (res) {
+        $('new-guild-name-input').value = '';
         closeModal('modal-guild');
         if (res && res.snapshot) onStateMsg({ type: 'state', snapshot: res.snapshot, routine: state.routine, companions: state.companions });
+        openPartnersModal('companions', T.newGuildCreatedGuide || '');
       }).catch(showError);
     });
     $('create-squad-btn').addEventListener('click', function () {
@@ -546,6 +774,7 @@
       U.request('squad/create', { name: name }).then(function () {
         $('new-squad-name-input').value = '';
         closeModal('modal-squad');
+        return refreshSnapshot();
       }).catch(showError);
     });
     $('quest-start-btn').addEventListener('click', function () {
@@ -558,30 +787,48 @@
         activeView = 'main';
         $('quest-start-input').value = '';
         closeModal('modal-quest');
+        return refreshSnapshot();
       }).catch(showError);
     });
     $('quest-cancel-btn').addEventListener('click', function () { closeModal('modal-quest'); });
     $('presence-toggle').addEventListener('click', function () {
       var next = (state.snapshot && state.snapshot.local_presence === 'afk') ? 'active' : 'afk';
-      U.request('presence/set', { status: next }).catch(showError);
+      U.request('presence/set', { status: next }).then(refreshSnapshot).catch(showError);
     });
     $('btn-accept-local').addEventListener('click', function () {
       var q = selectedQuest(state.snapshot); if (!q) return;
-      U.request('quest/acceptConclusion', { quest_id: q.quest_id }).catch(showError);
+      U.request('quest/acceptConclusion', { quest_id: q.quest_id }).then(refreshSnapshot).catch(showError);
     });
     $('btn-save-experience').addEventListener('click', function () {
       var q = selectedQuest(state.snapshot); if (!q) return;
-      U.request('quest/rememberConclusion', { quest_id: q.quest_id }).catch(showError);
+      U.request('quest/rememberConclusion', { quest_id: q.quest_id }).then(refreshSnapshot).catch(showError);
     });
-    $('fallback-save-btn').addEventListener('click', function () {
-      var ds = $('fallback-nickname-input').value.trim();
-      var an = $('fallback-agent-input').value.trim();
-      if (!ds || !an) { showError(new Error(T.inputRequired)); return; }
-      U.request('profile/save', { display_name: ds, agent_name: an, avatar: { src: null, fallback: Array.from(an)[0] || '伴' } }).then(function () {
-        $('companions-notice').classList.add('hidden');
+    $('companions-retry-btn').addEventListener('click', function () { U.request('companions/refresh', {}).then(function () { return refreshSnapshot(); }).catch(showError); });
+    $('partners-retry-btn').addEventListener('click', function () { U.request('companions/refresh', {}).then(function () { return refreshSnapshot(); }).catch(showError); });
+    $('partners-tab-companions').addEventListener('click', function () { setPartnersTab('companions'); });
+    $('partners-tab-invite').addEventListener('click', function () { setPartnersTab('invite'); });
+    $('partners-custom-toggle').addEventListener('click', function () {
+      partnersCustomOpen = !partnersCustomOpen;
+      $('partners-custom-form').classList.toggle('hidden', !partnersCustomOpen);
+      $('partners-custom-toggle').classList.toggle('open', partnersCustomOpen);
+      $('partners-custom-toggle').setAttribute('aria-expanded', partnersCustomOpen ? 'true' : 'false');
+      if (partnersCustomOpen) setTimeout(function () { var n = $('custom-partner-name'); if (n) n.focus(); }, 20);
+    });
+    $('custom-partner-add-btn').addEventListener('click', function () {
+      var name = $('custom-partner-name').value.trim();
+      var desc = $('custom-partner-desc').value.trim();
+      var role = $('custom-partner-role').value || 'member';
+      if (!name) { showError(new Error(T.inputRequired)); return; }
+      var id = 'custom_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+      U.request('partners/addLocal', { companion: {
+        id: id, name: name, description: desc, role: role, source: 'custom',
+        avatar: { src: null, fallback: Array.from(name)[0] || '伴' }, online: true
+      } }).then(function () {
+        $('custom-partner-name').value = '';
+        $('custom-partner-desc').value = '';
+        return refreshSnapshot();
       }).catch(showError);
     });
-    $('companions-retry-btn').addEventListener('click', function () { U.request('companions/refresh', {}).catch(showError); });
     $('btn-constraint-modal').addEventListener('click', function () {
       constraintMode = 'constraint';
       setText('constraint-modal-title', T.constraintTitle);
@@ -605,12 +852,23 @@
       if (!q) { showError(new Error(T.inputRequired)); return; }
       var val = $('constraint-input').value.trim();
       if (constraintMode === 'pause') {
-        U.request('quest/abort', { quest_id: q.quest_id, reason: val }).then(function () { closeModal('modal-constraint'); }).catch(showError);
+        U.request('quest/abort', { quest_id: q.quest_id, reason: val }).then(function () { closeModal('modal-constraint'); return refreshSnapshot(); }).catch(showError);
       } else {
         if (!val) { showError(new Error(T.inputRequired)); return; }
-        U.request('quest/constraint', { quest_id: q.quest_id, constraint: val }).then(function () { closeModal('modal-constraint'); }).catch(showError);
+        U.request('quest/constraint', { quest_id: q.quest_id, constraint: val }).then(function () { closeModal('modal-constraint'); return refreshSnapshot(); }).catch(showError);
       }
     });
+    if (!inviteBound && window.GuildSettingsView && typeof window.GuildSettingsView.bindInvite === 'function') {
+      inviteBound = true;
+      window.GuildSettingsView.bindInvite({
+        link: 'partner-invite-link', code: 'partner-invite-code',
+        parseBtn: 'partner-invite-parse-btn', confirm: 'partner-invite-confirm',
+        guildName: 'partner-invite-guild-name', guildAddress: 'partner-invite-guild-address',
+        warning: 'partner-invite-warning', joinBtn: 'partner-invite-join-btn',
+        cancelBtn: 'partner-invite-cancel-btn', leaveBtn: 'partner-relay-leave-btn'
+      });
+    }
+    bindModalKeyboard();
     U.onError(showError);
     U.onState(onStateMsg);
     if (window.GuildSettingsView) window.GuildSettingsView.init();
@@ -625,7 +883,7 @@
 
   bind();
   var params = new URLSearchParams(window.location.search || '');
-  demoMode = params.get('demo') === '1';
+  var demoMode = params.get('demo') === '1';
   if (params.get('theme') === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
   else if (params.get('theme') === 'light') document.documentElement.setAttribute('data-theme', 'light');
   if (demoMode) {
@@ -635,6 +893,7 @@
       onStateMsg(demoMsg);
       if (window.GuildSettingsView) window.GuildSettingsView.render(demoMsg);
     }
+    if (params.get('partners') === '1') openPartnersModal(params.get('tab') === 'invite' ? 'invite' : 'companions');
     if (params.get('settings') === '1') openModal('modal-settings');
   } else if (window.GuildUI && typeof window.GuildUI.initPage === 'function') {
     window.GuildUI.initPage();

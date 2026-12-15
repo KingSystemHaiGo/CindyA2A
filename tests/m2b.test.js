@@ -213,7 +213,7 @@ test('M2B manifest/locales/UI static compliance (schemaVersion 3, mainView, pane
   assert.equal(manifest.id, 'cindy-a2a');
   assert.equal(manifest.name, '伙伴公会');
   assert.equal(manifest.command, '伙伴公会');
-  assert.equal(manifest.version, '2.1.0');
+  assert.equal(manifest.version, '2.2.0');
   assert.match(manifest.minCindyVersion, /^0\.1\.\d+$/);
   assert.equal(manifest.launch, 'resident');
   assert.equal(manifest.entry, 'main.js');
@@ -295,12 +295,17 @@ test('M2B manifest/locales/UI static compliance (schemaVersion 3, mainView, pane
     'conclusion-default-row', 'conclusion-alternatives-row', 'decision-bar', 'decision-question',
     'decision-options', 'btn-accept-local', 'btn-save-experience', 'activity-feed',
     'btn-constraint-modal', 'btn-abort-modal', 'l0-index', 'memory-cards', 'proposals-list', 'artifacts-list',
-    'members-online', 'members-thinking', 'members-away', 'companions-notice',
+    'members-online', 'members-thinking', 'members-away', 'companions-notice', 'add-partners-btn',
+    'open-partners-btn', 'manage-partners-topbar-btn', 'modal-partners', 'partners-tab-companions',
+    'partners-tab-invite', 'partners-companion-grid', 'partners-retry-btn', 'partners-custom-toggle',
+    'custom-partner-name', 'custom-partner-desc', 'custom-partner-role', 'custom-partner-add-btn',
+    'partner-invite-link', 'partner-invite-parse-btn', 'partner-invite-join-btn',
     'modal-guild', 'modal-quest', 'modal-squad', 'modal-settings', 'modal-constraint',
     'new-guild-name-input', 'create-local-guild-btn', 'quest-start-input', 'quest-start-btn',
     'new-squad-name-input', 'create-squad-btn', 'alerts-bar',
-    'settings-display-name', 'settings-companion-picker', 'settings-agent-name', 'settings-hourly',
+    'settings-display-name', 'settings-companion-picker', 'settings-hourly',
     'settings-banned', 'settings-invite-link', 'settings-tech-details', 'settings-pubkey', 'settings-data-dir',
+    'settings-toast',
   ]) assert.ok(mainHtml.includes(`id="${id}"`), `main.html missing #${id}`);
   assert.ok(mainHtml.includes('/ui/i18n.js') && mainHtml.includes('/ui/common.js') && mainHtml.includes('/ui/settings-view.js') && mainHtml.includes('/ui/main-ui.js'));
   assert.ok(mainHtml.includes('class="spectator-bar"'), 'spectator bar required');
@@ -320,9 +325,12 @@ test('M2B manifest/locales/UI static compliance (schemaVersion 3, mainView, pane
   const settingsHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'settings.html'), 'utf8');
   for (const id of ['group-profile-title', 'group-privacy-title', 'group-connection-title',
     'settings-identity', 'settings-boundary', 'settings-pubkey', 'settings-relay', 'settings-hourly',
-    'settings-banned', 'settings-save', 'settings-data-dir', 'settings-tech-details', 'settings-invite-link']) {
+    'settings-banned', 'settings-data-dir', 'settings-tech-details', 'settings-invite-link',
+    'settings-tech-summary-label', 'settings-toast']) {
     assert.ok(settingsHtml.includes(`id="${id}"`), `settings.html missing #${id}`);
   }
+  assert.equal(settingsHtml.includes('id="settings-save"') || mainHtml.includes('id="settings-save"'), false, 'auto-save settings remove big save buttons');
+  assert.equal(settingsHtml.includes('id="settings-agent-name"') || mainHtml.includes('id="settings-agent-name"'), false, 'remove bare partner input');
   assert.ok(settingsHtml.includes('/ui/settings-view.js') && settingsHtml.includes('/ui/i18n.js'));
   assert.equal(/<script(?![^>]*\bsrc=)[^>]*>/i.test(settingsHtml), false);
   const commonJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'common.js'), 'utf8');
@@ -334,6 +342,7 @@ test('M2B manifest/locales/UI static compliance (schemaVersion 3, mainView, pane
   assert.equal(mainJs.includes("type: 'badge'"), true);
   const mainUiJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'main-ui.js'), 'utf8');
   assert.ok(mainUiJs.includes("ui/markRead") && mainUiJs.includes("quest/start") && mainUiJs.includes('acceptConclusion') && mainUiJs.includes('rememberConclusion'));
+  assert.ok(mainUiJs.includes('partners/addLocal') && mainUiJs.includes('partners/removeLocal') && mainUiJs.includes('partners/setLocalStatus'));
   assert.equal(/blind_commit|blind_reveal|blind\.unlocked|confirmAnchor/.test(mainHtml + mainJs + mainUiJs), false, 'no blind-review residue in frontend or main.js');
   assert.equal(/method:\s*['"]human\//.test(mainJs.replace(/humanAction\('human\//g, '')), false, 'human methods only reachable via humanAction');
 });

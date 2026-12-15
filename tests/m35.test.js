@@ -295,7 +295,7 @@ test('M3.5 companions integration in main.js: real list/avatar/watch sync to UI/
   assert.equal(deniedState.companions.reason, 'PERMISSION_DENIED');
 });
 
-test('M3.5 UI/i18n/static quality v3.0: native flat layout, no jargon/blind/ms residue, bilingual keys, 3 screenshots and clean package', () => {
+test('M3.7 UI/i18n/static quality: own-prefix native tokens, SVG-only icons, auto-save settings, partner manager, no jargon/blind/ms residue, bilingual keys, 4 screenshots and clean package', () => {
   const mainHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'main.html'), 'utf8');
   for (const id of ['guild-app', 'guild-rail-list', 'channel-sidebar', 'main-stage', 'member-sidebar',
     'active-guild-name', 'squad-list', 'open-quest-btn', 'tab-memory', 'tab-gate',
@@ -304,8 +304,11 @@ test('M3.5 UI/i18n/static quality v3.0: native flat layout, no jargon/blind/ms r
     'conclusion-default-row', 'conclusion-alternatives-row', 'decision-bar', 'decision-question', 'decision-options',
     'btn-accept-local', 'btn-save-experience', 'activity-feed', 'btn-constraint-modal', 'btn-abort-modal',
     'modal-quest', 'modal-guild', 'modal-squad', 'modal-settings', 'modal-constraint',
+    'modal-partners', 'partners-tab-companions', 'partners-tab-invite', 'partners-companion-grid',
+    'partners-custom-toggle', 'custom-partner-name', 'custom-partner-add-btn', 'partners-retry-btn',
+    'add-partners-btn', 'manage-partners-topbar-btn', 'open-partners-btn',
     'quest-start-input', 'quest-start-btn', 'new-guild-name-input', 'create-local-guild-btn',
-    'settings-display-name', 'settings-companion-picker', 'settings-agent-name', 'settings-tech-details',
+    'settings-display-name', 'settings-companion-picker', 'settings-tech-details', 'settings-toast',
     'members-online', 'members-thinking', 'members-away', 'companions-notice']) {
     assert.ok(mainHtml.includes(`id="${id}"`), `main.html missing #${id}`);
   }
@@ -316,17 +319,32 @@ test('M3.5 UI/i18n/static quality v3.0: native flat layout, no jargon/blind/ms r
   assert.equal(/member_id|pubkey|SPKI|actionable inbox|round_budget|\bVERIFIED\b|\bINFERRED\b|\bSPECULATION\b|\bL0\b|\bL1\b|\bL2\b/.test(visibleMain), false, 'raw technical identifiers must stay out of main screen copy');
   assert.equal(/<script(?![^>]*\bsrc=)[^>]*>/i.test(mainHtml), false);
   assert.equal(/<textarea/i.test(mainHtml.slice(mainHtml.indexOf('id="main-stage"'), mainHtml.indexOf('id="modal-quest"'))), false, 'main stage has no form box');
+  assert.equal(/<details|<summary/i.test(mainHtml), false, 'no native details/summary triangles');
+  assert.equal(/[⚙✕×▸▶◇◈↗＋]/.test(mainHtml), false, 'main.html must not use Unicode symbol icons');
+  assert.ok(mainHtml.includes('viewBox="0 0 24 24"') && mainHtml.includes('stroke-width="1.75"') && mainHtml.includes('stroke="currentColor"'));
   const css = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'main.css'), 'utf8');
   assert.ok(css.includes('grid-template-columns: 56px 224px minmax(0, 1fr)'), 'left rail 56 + sidebar 224 + fluid stage');
   assert.ok(css.includes('.members-open') && css.includes('220px'), 'right partner drawer default collapsed');
-  for (const token of ['--surface:', '--border-default:', '--surface-elevated:', '--accent-cta-bg:', 'tabular-nums']) {
-    assert.ok(css.includes(token), `main.css missing native token/rule ${token}`);
+  for (const token of ['--cg-surface: var(--surface', '--cg-border-default: var(--border-default', '--cg-surface-elevated: var(--surface-elevated', '--cg-accent-cta-bg: var(--accent-cta-bg', 'tabular-nums']) {
+    assert.ok(css.includes(token), `main.css missing own-prefix host token ${token}`);
   }
+  assert.equal(/^\s*--(surface|border-default|text-primary|accent-cta-bg)\s*:/m.test(css), false, 'must never override host tokens at :root');
+  assert.equal(/^\s*color-scheme\s*:/m.test(css), false, 'must not hard override host color-scheme');
+  assert.ok(css.includes('display: inline-flex') && css.includes('align-items: center') && css.includes('justify-content: center') && css.includes('line-height: 1'));
+  assert.ok(css.includes('.icon {') && css.includes('width: 16px') && css.includes('display: block'));
   assert.ok(css.includes('[data-theme="dark"]') && css.includes('prefers-color-scheme: dark') && css.includes('var(--'));
+  assert.ok(css.includes('max-width: 720px') && css.includes('grid-template-columns: minmax(0, 1fr) 280px'), 'settings 720px centered with fixed control column');
+  assert.equal(/content:\s*["']▸["']|content:\s*["']▾["']/.test(css), false, 'no pseudo-element triangle arrows');
   const mainUi = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'main-ui.js'), 'utf8');
-  assert.ok(mainUi.includes("params.get('demo') === '1'") && mainUi.includes("params.get('theme')"));
+  assert.ok(mainUi.includes("params.get('demo') === '1'") && mainUi.includes("params.get('theme')") && mainUi.includes("params.get('partners')"));
   assert.ok(mainUi.includes("quest/start") && mainUi.includes('acceptConclusion') && mainUi.includes('rememberConclusion'));
+  assert.ok(mainUi.includes('partners/addLocal') && mainUi.includes('partners/removeLocal') && mainUi.includes('partners/setLocalStatus'));
+  assert.equal(/[⚙✕×▸▶◇◈↗＋]|<details|<summary/.test(mainUi), false, 'main-ui must not use Unicode symbol icons or native details');
   assert.equal(/blind_commit|blind_reveal|blind\.unlocked|confirmAnchor|questDraft/.test(mainUi), false, 'no legacy blind/anchor UI flow');
+  const settingsViewJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'settings-view.js'), 'utf8');
+  assert.ok(settingsViewJs.includes('autoSaveSettings') && settingsViewJs.includes("'settings/save'") && settingsViewJs.includes("'blur'") && settingsViewJs.includes("'change'"));
+  assert.equal(/settings-agent-name|settings-save-profile|settings-save'/.test(settingsViewJs), false, 'no save buttons or bare partner name input in settings');
+  assert.equal(/[⚙✕×▸▶◇◈↗＋]|<details|<summary/.test(settingsViewJs), false);
   // All plugin runtime source must be free of blind-review flow residue.
   const runtimeSourceFiles = [];
   const walkPlugin = (dir) => {
@@ -340,6 +358,10 @@ test('M3.5 UI/i18n/static quality v3.0: native flat layout, no jargon/blind/ms r
   for (const f of runtimeSourceFiles) {
     const content = fs.readFileSync(f, 'utf8');
     assert.equal(/blind_commit|blind_reveal|blind\.unlocked|confirmAnchor|ui\/questDraft|human\/confirmAnchor/.test(content), false, `${path.relative(ROOT, f)} still contains legacy blind-review flow`);
+    if (/\.(html|js|css)$/.test(f)) {
+      assert.equal(/<details|<summary/i.test(content), false, `${path.relative(ROOT, f)} still uses native details/summary`);
+      assert.equal(/[⚙✕×▸▶◇◈↗＋]/.test(content), false, `${path.relative(ROOT, f)} contains Unicode symbol icons`);
+    }
   }
   // Demo data: multi-guild, squads, conclusion canvas, activity stream.
   const demoCtx = { window: {} };
@@ -356,6 +378,9 @@ test('M3.5 UI/i18n/static quality v3.0: native flat layout, no jargon/blind/ms r
   assert.equal(demo.snapshot.activity.some((x) => /blind/.test(x.kind)), false);
   const demoRaw = JSON.stringify(demo);
   assert.ok(demoRaw.includes('星火游戏工坊') && demoRaw.includes('小栗') && demoRaw.includes('阿澈'));
+  assert.ok(demo.snapshot.guild.local_companions.length >= 2, 'demo guild has multiple local companions');
+  assert.ok(demo.snapshot.guild.local_companions.every((c) => c.id && c.avatar && c.role && c.status));
+  assert.equal(demo.companions.companions.length >= 4, true, 'demo host companions available for picker');
   const qAwait = demo.snapshot.quests.find((q) => q.phase === 'awaiting_human');
   assert.ok(qAwait.conclusion && qAwait.conclusion.default_assumption && qAwait.conclusion.alternatives.length);
   // Bilingual dictionary key parity and non-empty strings, no jargon/master-servant terms.
@@ -366,7 +391,7 @@ test('M3.5 UI/i18n/static quality v3.0: native flat layout, no jargon/blind/ms r
   const zk = Object.keys(text.zh).sort();
   const ek = Object.keys(text.en).sort();
   assert.deepEqual(zk, ek);
-  assert.ok(zk.length >= 150, `expected rich v3.0 copy keys, got ${zk.length}`);
+  assert.ok(zk.length >= 200, `expected rich v3.7 copy keys, got ${zk.length}`);
   const forbiddenCopy = /blind|commit|reveal|VERIFIED|INFERRED|SPECULATION|SPKI|actionable inbox|round_budget|毫秒|m_[a-z0-9]{4,}|\u4e3b\u4eba|\u4e3b\u4ec6/;
   for (const k of zk) {
     assert.equal(typeof text.zh[k], 'string'); assert.ok(text.zh[k].length > 0);
@@ -385,23 +410,33 @@ test('M3.5 UI/i18n/static quality v3.0: native flat layout, no jargon/blind/ms r
   assert.equal(/毫秒|\b(20000|1800000)\b/.test(settingsHtml), false);
   assert.ok(settingsHtml.includes('settings-tech-details'));
   assert.ok(settingsHtml.indexOf('id="settings-identity"') > settingsHtml.indexOf('id="settings-tech-details"'));
-  for (const id of ['group-profile-title', 'group-privacy-title', 'group-connection-title', 'settings-display-name', 'settings-companion-picker', 'settings-hourly', 'settings-banned', 'settings-invite-link']) {
+  for (const id of ['group-profile-title', 'group-privacy-title', 'group-connection-title', 'settings-display-name', 'settings-companion-picker', 'settings-hourly', 'settings-banned', 'settings-invite-link', 'settings-tech-summary-label', 'settings-toast']) {
     assert.ok(settingsHtml.includes(`id="${id}"`), `settings missing #${id}`);
   }
-  // 3 real 1440x900 PNG screenshots exist, differ, and stay outside plugin/.
+  assert.equal(/settings-save|settings-agent-name|保存名片|保存设置/.test(settingsHtml), false, 'settings auto-save removes save buttons and bare input');
+  assert.equal(/<details|<summary/i.test(settingsHtml), false, 'settings has no native details/summary');
+  assert.equal(/[⚙✕×▸▶◇◈↗＋]/.test(settingsHtml), false, 'settings has no Unicode symbol icons');
+  assert.equal(settingsHtml.includes('settings-page-sub') && (settingsHtml.match(/管理身份、协作边界与连接。/g) || []).length, 1, 'no duplicated subtitle');
+  assert.equal((settingsHtml.match(/粘贴邀请链接即可识别并加入公会；自动响应状态一目了然。/g) || []).length, 1, 'no duplicated connection subtitle');
+  // 4 real PNG screenshots exist, differ, and stay outside plugin/.
   const shotsDir = path.join(ROOT, 'docs', 'screenshots');
-  for (const name of ['main-light.png', 'main-dark.png', 'settings-light.png']) {
+  for (const name of ['main-light.png', 'main-dark.png', 'add-partners-light.png', 'settings-light.png']) {
     const p = path.join(shotsDir, name);
     assert.ok(fs.existsSync(p), `missing screenshot ${name}`);
     const buf = fs.readFileSync(p);
     assert.deepEqual([...buf.subarray(0, 8)], [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
     assert.equal(buf.readUInt32BE(16), 1440);
-    assert.equal(buf.readUInt32BE(20), 900);
+    if (name === 'settings-light.png') assert.ok(buf.readUInt32BE(20) >= 1000, 'settings screenshot should show full page');
+    else assert.equal(buf.readUInt32BE(20), 900);
     assert.ok(buf.length > 50000, `${name} looks suspiciously small/blank`);
   }
   assert.notDeepEqual(
     fs.readFileSync(path.join(shotsDir, 'main-light.png')),
     fs.readFileSync(path.join(shotsDir, 'main-dark.png')),
+  );
+  assert.notDeepEqual(
+    fs.readFileSync(path.join(shotsDir, 'main-light.png')),
+    fs.readFileSync(path.join(shotsDir, 'add-partners-light.png')),
   );
   assert.equal(fs.existsSync(path.join(PLUGIN_DIR, 'screenshots')), false);
   // Clean package audit when artifact exists: no tests/fixtures/screenshots/pem/png.
@@ -410,6 +445,6 @@ test('M3.5 UI/i18n/static quality v3.0: native flat layout, no jargon/blind/ms r
     const names = zipEntries(fs.readFileSync(path.join(PLUGIN_DIR, f)));
     assert.equal(names.some((n) => /(^|\/)(tests?|fixtures|screenshots)(\/|$)/.test(n)), false, `${f} contains non-runtime test assets`);
     assert.equal(names.some((n) => /\.(pem|png)$/.test(n)), false, `${f} contains fixture/image`);
-    assert.ok(names.includes('ghost.json') && names.includes('ui/i18n.js') && names.includes('main.html') && names.includes('ui/demo-data.js'));
+    assert.ok(names.includes('ghost.json') && names.includes('ui/i18n.js') && names.includes('main.html') && names.includes('ui/demo-data.js') && names.includes('ui/settings-view.js'));
   }
 });

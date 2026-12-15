@@ -363,6 +363,46 @@
         return humanAction('human/adoptConfirm', { proposal_id: p.proposal_id, checked: p.checked === true });
       case 'adopt/reject':
         return humanAction('human/adoptReject', { proposal_id: p.proposal_id });
+      case 'guild/create': {
+        var gp = { name: p.name };
+        if (p.kind !== undefined) gp.kind = p.kind;
+        return workerRequest('guild/create', gp);
+      }
+      case 'guild/switch': {
+        return workerRequest('guild/switch', { guild_id: p.guild_id });
+      }
+      case 'squad/create': {
+        var sqp = { name: p.name };
+        if (p.guild_id !== undefined) sqp.guild_id = p.guild_id;
+        return workerRequest('squad/create', sqp);
+      }
+      case 'presence/set': {
+        return workerRequest('presence/set', { status: p.status });
+      }
+      case 'profile/save': {
+        var pp = {};
+        if (p.display_name !== undefined) pp.display_name = p.display_name;
+        if (p.agent_name !== undefined) pp.agent_name = p.agent_name;
+        if (p.companion_id !== undefined) pp.companion_id = p.companion_id;
+        if (p.avatar !== undefined) pp.avatar = p.avatar;
+        return workerRequest('guild/setProfile', pp);
+      }
+      case 'companions/refresh': {
+        var compRes = await refreshCompanions();
+        return { companions: compRes };
+      }
+      case 'partners/addLocal': {
+        if (!p.companion || typeof p.companion !== 'object') throw Object.assign(new Error('E_INVALID_ARGS: companion required'), { code: 'E_INVALID_ARGS' });
+        return workerRequest('guild/addLocalCompanion', { companion: p.companion });
+      }
+      case 'partners/removeLocal': {
+        if (!p.id) throw Object.assign(new Error('E_INVALID_ARGS: id required'), { code: 'E_INVALID_ARGS' });
+        return workerRequest('guild/removeLocalCompanion', { id: p.id });
+      }
+      case 'partners/setLocalStatus': {
+        if (!p.id) throw Object.assign(new Error('E_INVALID_ARGS: id required'), { code: 'E_INVALID_ARGS' });
+        return workerRequest('guild/setLocalCompanionStatus', { id: p.id, status: p.status });
+      }
       case 'settings/save': {
         var s = {};
         if (p.bannedWords !== undefined) s.bannedWords = p.bannedWords;
