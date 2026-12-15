@@ -20,7 +20,7 @@ const { RelayWsTransport } = require('../lib/relay-ws-transport');
 const { SyncEngine } = require('../lib/sync-engine');
 const { IngressQuarantine } = require('../lib/quarantine');
 const { QuotaGovernor, PresenceManager } = require('../lib/governor');
-const { initialState, reduce, validateAnchor } = require('../lib/state-machine');
+const { initialState, reduce, validateAnchor, commitHashFor } = require('../lib/state-machine');
 const { validateAssertion } = require('../lib/assertions');
 const { validateVerificationReceipt } = require('../lib/receipts');
 const { AtomicMemoryStore } = require('../lib/memory');
@@ -45,7 +45,19 @@ const DEFAULT_CONFIG = {
   readOnlyWhitelist: [],
   partners: [],
   relay: null,
+  blindTimeoutMs: 10 * 60 * 1000,
+  wallClockMs: 30 * 60 * 1000,
 };
+
+function resolveDataDir(options = {}) {
+  const explicit = options.dataDir || process.env.CINDY_A2A_DATA_DIR;
+  if (explicit) return path.resolve(explicit);
+  const base = path.join(os.homedir(), '.cindy-a2a');
+  const scope = process.env.CINDY_GHOST_INSTANCE_ID || process.env.CINDY_INSTANCE_ID ||
+    process.env.CINDY_OWNER_ID || process.env.CINDY_GHOST_ID || 'cindy-a2a';
+  const safe = String(scope).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80) || 'cindy-a2a';
+  return path.join(base, safe);
+}
 
 class PluginError extends Error {
   constructor(code, message, data = {}) {
@@ -119,7 +131,7 @@ function readJsonFile(file, fallback = null) {
 
 class WorkerCore {
   constructor(options = {}) {
-    this.dataDir = options.dataDir || process.env.CINDY_A2A_DATA_DIR || path.join(os.homedir(), '.cindy-a2a');
+    this.dataDir = resolveDataDir(options);
     fs.mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
     try { fs.chmodSync(this.dataDir, 0o700); } catch { /* best effort on Windows */ }
     this.statePath = path.join(this.dataDir, 'state.json');
@@ -143,6 +155,11 @@ class WorkerCore {
     this.inbox = Array.isArray(this.state.inbox) ? this.state.inbox : [];
     this.notifiedEvents = new Map(Object.entries(this.state.notifiedEvents || {}));
     this.usedGestures = new Set(Array.isArray(this.state.usedGestures) ? this.state.usedGestures : []);
+    this.blindSecrets = new Map(Object.entries(this.state.blindSecrets || {}));
+    this.readState = this.state.readState || { last_read_at: 0 };
+    this.validationErrors = Array.isArray(this.state.validationErrors) ? this.state.validationErrors.slice(-50) : [];
+    this._pendingBlindChecks = new Set();
+    this._deadlineInFlight = new Set();
     this.routineStatus = this.state.routineStatus || { listening: false, status: 'disconnected' };
     this.presence = new PresenceManager({ now: this.now, quorum: 2 });
     this.quarantine = new IngressQuarantine({ now: this.now });
@@ -178,6 +195,9 @@ class WorkerCore {
       inbox: this.inbox,
       notifiedEvents: Object.fromEntries(this.notifiedEvents),
       usedGestures: [...this.usedGestures].slice(-2000),
+      blindSecrets: Object.fromEntries(this.blindSecrets),
+      readState: this.readState,
+      validationErrors: this.validationErrors.slice(-50),
       routineStatus: this.routineStatus,
     };
     writeJsonAtomic(this.statePath, data, 0o600);
@@ -265,7 +285,9 @@ class WorkerCore {
       transport,
       now: this.now,
       onChange: (kind, ev) => {
-        if (kind === 'event' && ev) this._absorbRemoteEvent(ev);
+        if (kind === 'event' && ev) {
+          this._absorbRemoteEvent(ev).catch((e) => this._recordValidationError(e.code || 'E_REMOTE', e.message));
+        }
         this._saveState();
         this._emitStateChanged();
       },
@@ -275,8 +297,180 @@ class WorkerCore {
     return { transport, engine };
   }
 
-  _absorbRemoteEvent(ev) {
-    if (!ev) return;
+  _recordValidationError(code, message) {
+    this.validationErrors.push({ code, message: clampStr(message, 300), at: this.now() });
+    if (this.validationErrors.length > 50) this.validationErrors = this.validationErrors.slice(-50);
+    this._saveState();
+  }
+
+  _suppressedCardIds() {
+    const ids = new Set(this.memory.suppressed.keys());
+    for (const ep of this.memory.epochs.values()) {
+      for (const d of ep.deltas || []) if (d.card_id) ids.add(d.card_id);
+    }
+    return [...ids].sort();
+  }
+
+  _nextActionFor(type, fields) {
+    switch (type) {
+      case 'quest.created': return `blind_commit: pull full quest state in seq order and submit a blind commitment (${fields.quest_id})`;
+      case 'blind.unlocked': return `blind_reveal_or_critique: reveal your local commitment or start critique (${fields.quest_id})`;
+      case 'round.advanced': return `critique_round_${fields.phase || 'critique'}: it is your turn as ${fields.next_member || fields.to_member_id} (${fields.quest_id})`;
+      case 'ask.peer': return `answer_peer_ask: ${fields.ask_id || ''} for quest ${fields.quest_id}`;
+      case 'human.needed': return `surface_human_decision: wait for human decision ${fields.need_id || ''} (${fields.quest_id})`;
+      case 'human.decision': return `resume_after_human_decision: ${fields.decision_id || ''} (${fields.quest_id})`;
+      case 'human.constraint': return `resume_with_human_constraint: seq ${fields.constraint_seq || ''} (${fields.quest_id})`;
+      default: return 'review_guild_state';
+    }
+  }
+
+  _emitRoutineRemote(type, eventId, fields, subject, questId = null) {
+    if (!ROUTINE_TYPES[type]) return null;
+    const now = this.now();
+    const prev = this.notifiedEvents.get(eventId);
+    if (prev && now - prev < 7 * 24 * 3600 * 1000) return null;
+    const data = {};
+    for (const f of ROUTINE_TYPES[type]) {
+      let v = fields[f];
+      if (v === undefined || v === null) v = '';
+      if (typeof v === 'object') v = String(v);
+      if (typeof v === 'string') v = clampStr(v, 8000);
+      data[f] = v;
+    }
+    const event = { id: eventId, type, occurredAt: now, subject: subject || `Quest ${fields.quest_id || ''}`, data };
+    const q = questId ? this.quests.get(questId) : null;
+    const attrs = {
+      next_action: this._nextActionFor(type, fields),
+      quest_state: q ? this._questSummary(questId, q) : null,
+      suppressed_card_ids: this._suppressedCardIds(),
+      source_event_id: eventId,
+      local_member_id: this.log ? this.log.memberId : null,
+    };
+    this.notifiedEvents.set(eventId, now);
+    const item = {
+      id: `inb_${sha256Hex(eventId).slice(0, 16)}`,
+      event_id: eventId, type, quest_id: fields.quest_id || questId || null,
+      to_member_id: fields.to_member_id || null, subject: event.subject, data, attrs,
+      created_at: now, status: 'pending', attempts: 0, published_at: null,
+      last_error: null, continued_at: null, duplicate: false,
+    };
+    if (!this.inbox.some((x) => x.event_id === eventId)) {
+      this.inbox.push(item);
+      if (this.inbox.length > 200) this.inbox = this.inbox.slice(-200);
+    }
+    this._saveState();
+    this._notify('routine.event', { event, attrs });
+    return event;
+  }
+
+  _isParticipant(q) {
+    if (!q) return false;
+    const list = Array.isArray(q.participants) && q.participants.length ? q.participants : [...this.log.pubkeys.keys()];
+    return list.includes(this.log.memberId);
+  }
+
+  _nextSpeaker(questId, currentMemberId) {
+    const q = questId ? this.quests.get(questId) : null;
+    let members = q && Array.isArray(q.participants) && q.participants.length
+      ? q.participants.slice() : [...(this.log?.pubkeys.keys() || [])];
+    members = members.filter((m) => !this.log.revocations.has(m));
+    if (members.length === 0) return currentMemberId;
+    const idx = members.indexOf(currentMemberId);
+    return members[(idx + 1) % members.length];
+  }
+
+  _questSummary(questId, q) {
+    const st = q.state || {};
+    const claims = q.claims || [];
+    const assertionSummary = { VERIFIED: 0, INFERRED: 0, SPECULATION: 0 };
+    for (const c of claims) if (assertionSummary[c.level] !== undefined) assertionSummary[c.level]++;
+    return {
+      quest_id: questId,
+      draft: q.draft || null,
+      anchor: st.anchor || null,
+      anchor_draft: st.anchor_draft || null,
+      phase: st.phase || 'anchor_draft',
+      stage: st.stage || null,
+      round: st.round || 0,
+      rounds_used: st.rounds_used || 0,
+      round_budget: st.round_budget || 6,
+      commits_count: Object.keys(st.commits || {}).length,
+      reveals_count: Object.keys(st.reveals || {}).length,
+      participants: (q.participants || []).slice(),
+      needs_human: st.needs_human || [],
+      constraints: st.constraints || [],
+      draft_report: st.draft_report || null,
+      next_member: q.next_member || null,
+      frozen: !!st.frozen,
+      aborted: !!st.aborted,
+      head_hash: st.head_hash || null,
+      epoch_id: q.epoch_id || null,
+      deadline_at: q.deadline_at || null,
+      blind_deadline_at: q.blind_deadline_at || null,
+      wall_clock_ms: q.wall_clock_ms || null,
+      blind_timeout_ms: q.blind_timeout_ms || null,
+      wall_clock_expired: !!q.wall_clock_expired,
+      claims: claims.slice(),
+      assertion_summary: assertionSummary,
+    };
+  }
+
+  _buildEvidenceContext(questId, q) {
+    const evidence = {};
+    for (const a of this.artifacts.values()) {
+      evidence[a.artifact_id] = { id: a.artifact_id, digest: a.hash, member_id: a.author_member, quest_id: a.quest_id, kind: 'artifact' };
+    }
+    for (const ev of this.log.allEvents()) {
+      if (ev.type === 'artifact.published' && ev.payload?.artifact_id) {
+        evidence[ev.payload.artifact_id] = {
+          id: ev.payload.artifact_id, digest: ev.payload.hash, member_id: ev.member_id, quest_id: ev.payload.quest_id,
+        };
+      }
+    }
+    const receipts = {};
+    for (const [cardId, r] of this.memory.receipts.entries()) {
+      receipts[cardId] = { id: cardId, digest: r.card_content_hash || null, member_id: r.signer_member_id || null, quest_id: r.quest_id || null };
+    }
+    const assertions = {};
+    for (const c of (q?.claims || [])) assertions[c.id] = c;
+    return { evidence, receipts, assertions, memberId: this.log.memberId };
+  }
+
+  _validateClaims(questId, claims, memberId = null) {
+    if (claims === undefined) return [];
+    if (!Array.isArray(claims)) fail('E_INVALID_ARGS', 'claims must be an array');
+    if (claims.length > 50) fail('E_INVALID_ARGS', 'claims must be at most 50 items');
+    const q = this.quests.get(questId);
+    const ctx = this._buildEvidenceContext(questId, q);
+    ctx.memberId = memberId || this.log.memberId;
+    const normalized = [];
+    for (const raw of claims) {
+      expectObject(raw, 'claim');
+      if (typeof raw.id !== 'string' || !raw.id) fail('E_ASSERTION_INVALID', 'claim.id required');
+      const claim = {
+        id: raw.id,
+        text: reqString(raw, 'text', { max: 2000 }),
+        level: reqString(raw, 'level', { max: 16 }),
+        evidence_refs: raw.evidence_refs === undefined ? [] : raw.evidence_refs,
+        derived_from: raw.derived_from === undefined ? [] : raw.derived_from,
+        member_id: ctx.memberId,
+        quest_id: questId,
+      };
+      if (!Array.isArray(claim.evidence_refs)) fail('E_EVIDENCE_INVALID', 'evidence_refs must be an array');
+      if (!Array.isArray(claim.derived_from)) fail('E_EVIDENCE_INVALID', 'derived_from must be an array');
+      const res = validateAssertion(claim, ctx);
+      if (!res.ok) fail(res.code, `${res.code}: ${res.message}`, { claim_id: raw.id });
+      ctx.assertions[claim.id] = claim;
+      normalized.push(claim);
+    }
+    return normalized;
+  }
+
+  async _absorbRemoteEvent(ev) {
+    if (!ev || typeof ev !== 'object' || !ev.type) return;
+    if (!this.log) this._ensureReady();
+    // Never treat locally authored events as remote wake triggers.
+    const isOwn = ev.member_id === this.log.memberId;
     if (ev.type === 'artifact.published' && ev.payload?.artifact_id) {
       this.artifacts.set(ev.payload.artifact_id, {
         artifact_id: ev.payload.artifact_id, quest_id: ev.payload.quest_id || null,
@@ -300,8 +494,324 @@ class WorkerCore {
       try {
         const c = ev.payload.card;
         if (!this.memory.cards.has(c.id)) this.memory.put({ ...c, status: 'draft' }, { memberId: ev.member_id });
-      } catch { /* ignore malformed remote memory card */ }
+      } catch (e) { this._recordValidationError(e.code || 'E_MEMORY', e.message); }
     }
+    if (ev.type === 'memory.verify' && ev.payload?.card_id) {
+      try {
+        const p = ev.payload;
+        const card = this.memory.cards.get(p.card_id);
+        if (card && !this.memory.isSuppressed(card.id)) {
+          if (p.level === 'verified') {
+            const peers = [...this.memory.cards.values()].filter((c) => c.id !== card.id && c.subject_key === card.subject_key && c.status === 'verified' && c.verification_level === 'verified' && !this.memory.isSuppressed(c.id));
+            const conflicting = peers.filter((c) => c.content_hash !== card.content_hash);
+            if (conflicting.length > 0) {
+              for (const c of [card, ...conflicting]) {
+                const next = { ...c, status: 'conflict', updated_at: this.now() };
+                this.memory.cards.set(c.id, next);
+                this.memory._suppress(c.id, 'subject_key_conflict');
+              }
+            } else {
+              this.memory.cards.set(card.id, { ...card, status: 'verified', verification_level: 'verified', verified_at: ev.ts, updated_at: this.now() });
+            }
+          } else if (p.level === 'local_verified') {
+            this.memory.cards.set(card.id, { ...card, status: 'draft', verification_level: 'local_verified', updated_at: this.now() });
+          } else if (p.level === 'conflict') {
+            const sameSubject = [...this.memory.cards.values()].filter((c) => c.subject_key === card.subject_key);
+            for (const c of sameSubject) {
+              this.memory.cards.set(c.id, { ...c, status: 'conflict', updated_at: this.now() });
+              this.memory._suppress(c.id, 'subject_key_conflict');
+            }
+          }
+        }
+      } catch (e) { this._recordValidationError(e.code || 'E_MEMORY', e.message); }
+    }
+    // Quest/state-machine events
+    if (ev.type === 'anchor.locked') {
+      const questId = ev.payload?.quest_id;
+      if (!questId) return;
+      let q = this.quests.get(questId);
+      if (!q) {
+        const st = initialState({ guildId: this.config.guildId, questId, roundBudget: ev.payload.round_budget || 6, now: this.now() });
+        const participants = Array.isArray(ev.payload.participants) && ev.payload.participants.length
+          ? ev.payload.participants.slice().sort()
+          : [...this.log.pubkeys.keys()].filter((m) => !this.log.revocations.has(m)).sort();
+        q = {
+          draft: ev.payload.anchor || null, state: st, participants,
+          epoch_id: null, deadline_at: null, blind_deadline_at: null,
+          wall_clock_ms: ev.payload.wall_clock_ms || this.config.wallClockMs,
+          blind_timeout_ms: ev.payload.blind_timeout_ms || this.config.blindTimeoutMs,
+          claims: [], applied: [], created_event_id: null, next_member: null,
+        };
+        this.quests.set(questId, q);
+      }
+      if (!q.applied.includes(ev.event_id)) {
+        const payload = { ...ev.payload, round_budget: ev.payload.round_budget || q.state.round_budget };
+        const r = reduce(q.state, { type: 'anchor.locked', payload, event_id: ev.event_id, member_id: ev.member_id, ts: ev.ts });
+        if (!r.ok) { this._recordValidationError(r.code, r.message); return; }
+        q.state = r.state;
+        q.draft = ev.payload.anchor || q.draft;
+        q.participants = Array.isArray(ev.payload.participants) && ev.payload.participants.length
+          ? ev.payload.participants.slice().sort()
+          : (q.participants || [...this.log.pubkeys.keys()].sort());
+        q.wall_clock_ms = ev.payload.wall_clock_ms || q.wall_clock_ms || this.config.wallClockMs;
+        q.blind_timeout_ms = ev.payload.blind_timeout_ms || q.blind_timeout_ms || this.config.blindTimeoutMs;
+        q.issuer = ev.payload.issuer || q.issuer || [...q.participants].sort()[0] || ev.member_id;
+        q.deadline_at = ev.ts + q.wall_clock_ms;
+        q.blind_deadline_at = ev.ts + q.blind_timeout_ms;
+        if (!q.epoch_id) {
+          try { const ep = this.memory.startEpoch({ questId }); q.epoch_id = ep.id; } catch { q.epoch_id = null; }
+        }
+        q.applied.push(ev.event_id);
+      }
+      this._saveState();
+      this._emitStateChanged();
+      return;
+    }
+    if (ev.type === 'quest.created') {
+      const questId = ev.payload?.quest_id;
+      if (!questId) return;
+      let q = this.quests.get(questId);
+      if (!q) {
+        q = {
+          draft: null, state: initialState({ guildId: this.config.guildId, questId, roundBudget: 6, now: this.now() }),
+          participants: Array.isArray(ev.payload.participants) && ev.payload.participants.length
+            ? ev.payload.participants.slice().sort()
+            : [...this.log.pubkeys.keys()].sort(),
+          epoch_id: null, deadline_at: null, blind_deadline_at: null, claims: [], applied: [], next_member: null,
+          issuer: ev.member_id,
+        };
+        this.quests.set(questId, q);
+      }
+      if (!q.applied.includes(ev.event_id)) {
+        const r = reduce(q.state, { type: 'quest.created', payload: { quest_id: questId }, event_id: ev.event_id, member_id: ev.member_id, ts: ev.ts });
+        if (!r.ok) { this._recordValidationError(r.code, r.message); return; }
+        q.state = r.state;
+        q.created_event_id = ev.event_id;
+        q.applied.push(ev.event_id);
+      }
+      if (!isOwn && this._isParticipant(q)) {
+        this._emitRoutineRemote('quest.created', ev.event_id, {
+          guild_id: this.config.guildId, quest_id: questId, to_member_id: this.log.memberId,
+        }, `Quest ${questId}`, questId);
+      }
+      this._saveState();
+      this._emitStateChanged();
+      return;
+    }
+    const questEventTypes = new Set([
+      'blind.commit', 'blind.reveal', 'blind.unlocked', 'critique.proposal', 'synthesis', 'pass',
+      'need.human', 'human.decision', 'human.constraint', 'quest.abort', 'draft.report',
+    ]);
+    if (ev.type === 'ask.peer') {
+      const target = ev.payload?.to_member_id;
+      if (!isOwn && target === this.log.memberId) {
+        this._emitRoutineRemote('ask.peer', ev.event_id, {
+          guild_id: this.config.guildId, quest_id: ev.payload?.quest_id || '',
+          to_member_id: target, ask_id: ev.payload?.ask_id || '',
+        }, `Ask ${ev.payload?.ask_id || ''}`, ev.payload?.quest_id || null);
+      }
+      return;
+    }
+    if (!questEventTypes.has(ev.type)) return;
+    const questId = ev.payload?.quest_id;
+    if (!questId) return;
+    const q = this.quests.get(questId);
+    if (!q) return;
+    if (q.applied.includes(ev.event_id)) return;
+    // Validate remote claims before applying (record errors; never silently trust malformed claims).
+    let claims = null;
+    if (Array.isArray(ev.payload?.claims)) {
+      try { claims = this._validateClaims(questId, ev.payload.claims, ev.member_id); }
+      catch (e) { this._recordValidationError(e.code || 'E_ASSERTION_INVALID', e.message); return; }
+    }
+    const r = reduce(q.state, { type: ev.type, payload: ev.payload, event_id: ev.event_id, member_id: ev.member_id, ts: ev.ts });
+    if (!r.ok) { this._recordValidationError(r.code, r.message); return; }
+    q.state = r.state;
+    q.applied.push(ev.event_id);
+    if (claims && claims.length) {
+      const existing = new Set((q.claims || []).map((c) => c.id));
+      q.claims = [...(q.claims || []), ...claims.filter((c) => !existing.has(c.id))];
+    }
+    if (ev.type === 'blind.reveal') {
+      this._scheduleBlindCheck(questId);
+    }
+    if (ev.type === 'blind.unlocked' && !isOwn && this._isParticipant(q)) {
+      this._emitRoutineRemote('blind.unlocked', ev.event_id, {
+        guild_id: this.config.guildId, quest_id: questId, to_member_id: this.log.memberId,
+      }, `Blind unlocked ${questId}`, questId);
+    }
+    if (['critique.proposal', 'synthesis', 'pass'].includes(ev.type)) {
+      const next = ev.payload?.next_member || this._nextSpeaker(questId, ev.member_id);
+      q.next_member = next;
+      if (ev.type !== 'pass' && !isOwn && next === this.log.memberId && q.state.phase === 'critique') {
+        this._emitRoutineRemote('round.advanced', `${ev.event_id}:round`, {
+          guild_id: this.config.guildId, quest_id: questId, round: q.state.round,
+          phase: q.state.stage, next_member: next, to_member_id: this.log.memberId,
+        }, `Round ${q.state.round} ${questId}`, questId);
+      }
+    }
+    if (ev.type === 'need.human' && !isOwn) {
+      this._emitRoutineRemote('human.needed', ev.event_id, {
+        guild_id: this.config.guildId, quest_id: questId, need_id: ev.payload?.need_id || '',
+      }, `Need human ${questId}`, questId);
+    }
+    if (ev.type === 'human.decision' && !isOwn && this._isParticipant(q)) {
+      this._emitRoutineRemote('human.decision', ev.event_id, {
+        guild_id: this.config.guildId, quest_id: questId,
+        decision_id: ev.payload?.decision_id || ev.event_id,
+      }, `Decision ${questId}`, questId);
+    }
+    if (ev.type === 'human.constraint' && !isOwn && this._isParticipant(q)) {
+      this._emitRoutineRemote('human.constraint', ev.event_id, {
+        guild_id: this.config.guildId, quest_id: questId,
+        constraint_seq: (q.state.constraints || []).length,
+      }, `Constraint ${questId}`, questId);
+    }
+    if (ev.type === 'draft.report') {
+      if (!Array.isArray(q.state.needs_human)) q.state.needs_human = [];
+      const needId = `deadline:${questId}`;
+      if (!q.state.needs_human.some((n) => n.id === needId)) {
+        q.state.needs_human.push({ id: needId, target: null, question: 'wall-clock deadline reached', requested_by: 'system', created_at: ev.ts || this.now() });
+      }
+      if (!isOwn) {
+        this._emitRoutineRemote('human.needed', `${ev.event_id}:deadline`, {
+          guild_id: this.config.guildId, quest_id: questId, need_id: needId,
+        }, `Deadline ${questId}`, questId);
+      }
+    }
+    this._saveState();
+    this._emitStateChanged();
+  }
+
+  _scheduleBlindCheck(questId) {
+    if (this._pendingBlindChecks.has(questId)) return;
+    this._pendingBlindChecks.add(questId);
+    setImmediate(() => {
+      this._maybeAutoBlindUnlock(questId).catch((e) => this._recordValidationError(e.code || 'E_BLIND', e.message))
+        .finally(() => this._pendingBlindChecks.delete(questId));
+    });
+  }
+
+  async _maybeAutoBlindUnlock(questId) {
+    const q = this.quests.get(questId);
+    if (!q || !['blind_commit', 'blind_reveal'].includes(q.state.phase)) return;
+    const participants = (q.participants && q.participants.length ? q.participants : [...this.log.pubkeys.keys()]).filter((m) => !this.log.revocations.has(m));
+    const allRevealed = participants.length > 0 && participants.every((m) => q.state.commits?.[m] && q.state.reveals?.[m]);
+    const deadlinePassed = typeof q.blind_deadline_at === 'number' && this.now() >= q.blind_deadline_at;
+    if (!allRevealed && !deadlinePassed) return;
+    const issuer = q.issuer || [...participants].sort()[0] || this.log.memberId;
+    if (this.log.memberId !== issuer) return;
+    if (q._unlockInFlight) return;
+    q._unlockInFlight = true;
+    try {
+      if (!['blind_commit', 'blind_reveal'].includes(q.state.phase)) return;
+      const dry = reduce(q.state, { type: 'blind.unlocked', payload: { quest_id: questId }, event_id: 'dry', member_id: this.log.memberId, ts: this.now() });
+      if (!dry.ok) return;
+      const ev = await this._appendEvent('blind.unlocked', { quest_id: questId }, { ts: this.now() });
+      q.state = dry.state;
+      q.unlocked_event_id = ev.event_id;
+      q.applied.push(ev.event_id);
+      this._saveState();
+      this._emitStateChanged();
+    } finally { q._unlockInFlight = false; }
+  }
+
+  async _applyWallClockDeadline(questId) {
+    const q = this.quests.get(questId);
+    if (!q || q.state.phase !== 'critique' || !q.deadline_at || this.now() < q.deadline_at) return;
+    const participants = (q.participants && q.participants.length ? q.participants : [...this.log.pubkeys.keys()]).filter((m) => !this.log.revocations.has(m));
+    const issuer = q.issuer || [...participants].sort()[0] || this.log.memberId;
+    if (this.log.memberId !== issuer) return;
+    if (this._deadlineInFlight.has(questId)) return;
+    this._deadlineInFlight.add(questId);
+    try {
+      const dry = reduce(q.state, { type: 'draft.report', payload: { quest_id: questId, summary: 'wall-clock deadline reached', unresolved: true }, event_id: 'dry', member_id: this.log.memberId, ts: this.now() });
+      if (!dry.ok) return;
+      const ev = await this._appendEvent('draft.report', { quest_id: questId, summary: 'wall-clock deadline reached', unresolved: true }, { ts: this.now() });
+      q.state = dry.state;
+      q.wall_clock_expired = true;
+      q.applied.push(ev.event_id);
+      if (!Array.isArray(q.state.needs_human)) q.state.needs_human = [];
+      const needId = `deadline:${questId}`;
+      if (!q.state.needs_human.some((n) => n.id === needId)) {
+        q.state.needs_human.push({ id: needId, target: null, question: 'wall-clock deadline reached', requested_by: 'system', created_at: ev.ts || this.now() });
+      }
+      this._saveState();
+      this._emitStateChanged();
+    } finally { this._deadlineInFlight.delete(questId); }
+  }
+
+  async _checkTimers() {
+    for (const [questId, q] of [...this.quests.entries()]) {
+      if (['blind_commit', 'blind_reveal'].includes(q.state.phase)) await this._maybeAutoBlindUnlock(questId);
+      if (q.state.phase === 'critique') await this._applyWallClockDeadline(questId);
+    }
+  }
+
+  _computeUnread() {
+    const since = this.readState.last_read_at || 0;
+    let n = 0;
+    for (const x of this.inbox) {
+      if ((x.status === 'pending' || x.status === 'failed') && (x.created_at || 0) > since) n++;
+    }
+    for (const p of this.proposals.values()) {
+      if (p.status === 'pending' && (p.created_at || 0) > since) n++;
+    }
+    for (const q of this.quests.values()) {
+      for (const need of (q.state.needs_human || [])) {
+        if (!need.resolved && (need.created_at || 0) > since) n++;
+      }
+    }
+    return n;
+  }
+
+  async _confirmAnchor(params) {
+    this._ensureReady();
+    const payload = { ...params };
+    delete payload.gesture;
+    const anchorErr = validateAnchor(payload.anchor);
+    if (anchorErr) fail('E_ANCHOR_INVALID', anchorErr);
+    const budget = payload.round_budget === undefined ? 6 : payload.round_budget;
+    if (!Number.isInteger(budget) || budget < 3 || budget > 24) fail('E_INVALID_ARGS', 'round_budget must be 3..24');
+    const wallClockMs = payload.wall_clock_ms === undefined ? this.config.wallClockMs : payload.wall_clock_ms;
+    const blindTimeoutMs = payload.blind_timeout_ms === undefined ? this.config.blindTimeoutMs : payload.blind_timeout_ms;
+    if (!Number.isInteger(wallClockMs) || wallClockMs < 50 || wallClockMs > 24 * 3600 * 1000) fail('E_INVALID_ARGS', 'wall_clock_ms must be 50..86400000');
+    if (!Number.isInteger(blindTimeoutMs) || blindTimeoutMs < 50 || blindTimeoutMs > 24 * 3600 * 1000) fail('E_INVALID_ARGS', 'blind_timeout_ms must be 50..86400000');
+    try { this.memory.l0(); } catch (e) { fail(e.code || 'E_L0_OVERFLOW', e.message); }
+    const adapter = this._gestureAdapter(params.gesture, payload);
+    const participants = [...this.log.pubkeys.keys()].filter((m) => !this.log.revocations.has(m)).sort();
+    let state = initialState({ guildId: this.config.guildId, questId: payload.quest_id, roundBudget: budget, now: this.now() });
+    const eventPayload = {
+      quest_id: payload.quest_id, anchor: payload.anchor, round_budget: budget,
+      wall_clock_ms: wallClockMs, blind_timeout_ms: blindTimeoutMs, participants,
+      issuer: this.log.memberId,
+    };
+    const evLock = await this._appendEvent('anchor.locked', eventPayload, { ts: this.now() });
+    adapter.ensureUsed();
+    let r = reduce(state, { type: 'anchor.locked', payload: eventPayload, event_id: evLock.event_id, member_id: this.log.memberId, ts: evLock.ts });
+    if (!r.ok) fail(r.code, r.message);
+    state = r.state;
+    let epochId = null;
+    try { const ep = this.memory.startEpoch({ questId: payload.quest_id }); epochId = ep.id; } catch (e) { epochId = null; }
+    const evCreated = await this._appendEvent('quest.created', { quest_id: payload.quest_id, participants }, { ts: this.now() });
+    r = reduce(state, { type: 'quest.created', payload: { quest_id: payload.quest_id }, event_id: evCreated.event_id, member_id: this.log.memberId, ts: evCreated.ts });
+    if (!r.ok) fail(r.code, r.message);
+    state = r.state;
+    const quest = {
+      draft: payload.anchor, state, participants,
+      epoch_id: epochId,
+      deadline_at: evLock.ts + wallClockMs,
+      blind_deadline_at: evLock.ts + blindTimeoutMs,
+      wall_clock_ms: wallClockMs, blind_timeout_ms: blindTimeoutMs,
+      next_member: participants[0] || this.log.memberId,
+      issuer: this.log.memberId,
+      created_event_id: evCreated.event_id, unlocked_event_id: null,
+      claims: [], applied: [evLock.event_id, evCreated.event_id],
+    };
+    this.quests.set(payload.quest_id, quest);
+    this._saveState();
+    this._emitStateChanged();
+    return { ok: true, quest: this._questSummary(payload.quest_id, quest), events: [evLock.event_id, evCreated.event_id], draft_only: false };
   }
 
   // ---------- gestures ----------
@@ -365,105 +875,6 @@ class WorkerCore {
     return ev;
   }
 
-  _emitRoutine(type, eventId, fields, subject) {
-    if (!ROUTINE_TYPES[type]) return null;
-    const now = this.now();
-    const prev = this.notifiedEvents.get(eventId);
-    if (prev && now - prev < 7 * 24 * 3600 * 1000) return null;
-    const data = {};
-    for (const f of ROUTINE_TYPES[type]) {
-      let v = fields[f];
-      if (v === undefined || v === null) v = '';
-      if (typeof v === 'object') v = String(v);
-      if (typeof v === 'string') v = clampStr(v, 8000);
-      data[f] = v;
-    }
-    const event = { id: eventId, type, occurredAt: now, subject: subject || `Quest ${fields.quest_id || ''}`, data };
-    this.notifiedEvents.set(eventId, now);
-    const item = {
-      id: `inb_${sha256Hex(eventId).slice(0, 16)}`,
-      event_id: eventId, type, quest_id: fields.quest_id || null,
-      to_member_id: fields.to_member_id || null, subject: event.subject, data,
-      created_at: now, status: 'pending', attempts: 0, published_at: null,
-      last_error: null, continued_at: null, duplicate: false,
-    };
-    this.inbox.push(item);
-    if (this.inbox.length > 200) this.inbox = this.inbox.slice(-200);
-    this._saveState();
-    this._notify('routine.event', { event });
-    return event;
-  }
-
-  _questSummary(questId, q) {
-    const st = q.state || {};
-    return {
-      quest_id: questId,
-      draft: q.draft || null,
-      anchor: st.anchor || null,
-      anchor_draft: st.anchor_draft || null,
-      phase: st.phase || 'anchor_draft',
-      stage: st.stage || null,
-      round: st.round || 0,
-      rounds_used: st.rounds_used || 0,
-      round_budget: st.round_budget || 6,
-      commits_count: Object.keys(st.commits || {}).length,
-      reveals_count: Object.keys(st.reveals || {}).length,
-      needs_human: st.needs_human || [],
-      constraints: st.constraints || [],
-      draft_report: st.draft_report || null,
-      next_member: q.next_member || null,
-      frozen: !!st.frozen,
-      aborted: !!st.aborted,
-      head_hash: st.head_hash || null,
-    };
-  }
-
-  _nextSpeaker(currentMemberId) {
-    const members = [...(this.log?.pubkeys.keys() || [])];
-    if (members.length === 0) return currentMemberId;
-    const idx = members.indexOf(currentMemberId);
-    return members[(idx + 1) % members.length];
-  }
-
-  async _confirmAnchor(params) {
-    this._ensureReady();
-    const payload = { ...params };
-    delete payload.gesture;
-    const anchorErr = validateAnchor(payload.anchor);
-    if (anchorErr) fail('E_ANCHOR_INVALID', anchorErr);
-    const budget = payload.round_budget === undefined ? 6 : payload.round_budget;
-    if (!Number.isInteger(budget) || budget < 3 || budget > 24) fail('E_INVALID_ARGS', 'round_budget must be 3..24');
-    const adapter = this._gestureAdapter(params.gesture, payload);
-    let state = initialState({ guildId: this.config.guildId, questId: payload.quest_id, roundBudget: budget, now: this.now() });
-    const evLock = await this._appendEvent('anchor.locked', payload, { ts: this.now() });
-    adapter.ensureUsed();
-    let r = reduce(state, { type: 'anchor.locked', payload: { ...payload, anchor: payload.anchor, round_budget: budget }, event_id: evLock.event_id, ts: evLock.ts });
-    if (!r.ok) fail(r.code, r.message);
-    state = r.state;
-    const evCreated = await this._appendEvent('quest.created', { quest_id: payload.quest_id }, { ts: this.now() });
-    r = reduce(state, { type: 'quest.created', payload: { quest_id: payload.quest_id }, event_id: evCreated.event_id, ts: evCreated.ts });
-    if (!r.ok) fail(r.code, r.message);
-    state = r.state;
-    const evUnlocked = await this._appendEvent('blind.unlocked', { quest_id: payload.quest_id, to_member_id: '' }, { ts: this.now() });
-    r = reduce(state, { type: 'blind.unlocked', payload: { quest_id: payload.quest_id }, event_id: evUnlocked.event_id, ts: evUnlocked.ts });
-    if (!r.ok) fail(r.code, r.message);
-    state = r.state;
-    this.quests.set(payload.quest_id, {
-      draft: payload.anchor, state,
-      next_member: this._nextSpeaker(this.log.memberId),
-      created_event_id: evCreated.event_id, unlocked_event_id: evUnlocked.event_id,
-    });
-    this._saveState();
-    this._emitStateChanged();
-    this._emitRoutine('quest.created', evCreated.event_id, {
-      guild_id: this.config.guildId, quest_id: payload.quest_id, to_member_id: '',
-    }, `Quest ${payload.quest_id}`);
-    this._emitRoutine('blind.unlocked', evUnlocked.event_id, {
-      guild_id: this.config.guildId, quest_id: payload.quest_id, to_member_id: '',
-    }, `Quest ${payload.quest_id}`);
-    return { ok: true, quest: this._questSummary(payload.quest_id, this.quests.get(payload.quest_id)), events: [evLock.event_id, evCreated.event_id, evUnlocked.event_id] };
-  }
-
   _applyHumanEventToQuest(questId, type, payload, ev) {
     const q = this.quests.get(questId);
     if (!q) fail('E_QUEST_NOT_FOUND', `unknown quest ${questId}`);
@@ -506,6 +917,7 @@ class WorkerCore {
       frozen: log.frozen,
       freeze_reason: log.freezeReason,
       rejected_count: this.engine ? this.engine.stats.rejected : 0,
+      validation_errors: this.validationErrors.slice(-10),
     };
     const presenceStatuses = this.presence.statuses();
     const members = [...log.pubkeys.keys()].map((m) => ({
@@ -573,11 +985,16 @@ class WorkerCore {
         bannedWords: this.config.bannedWords, hourlyLimit: this.config.hourlyLimit,
         cooldownMs: this.config.cooldownMs, readOnlyWhitelist: this.config.readOnlyWhitelist,
         partners: this.config.partners,
+        blindTimeoutMs: this.config.blindTimeoutMs, wallClockMs: this.config.wallClockMs,
       },
       routine: { ...this.routineStatus },
       artifacts,
       alerts,
-      meta: { data_dir_boundary: this.identityBoundary, worker_time: this.now() },
+      unread_count: this._computeUnread(),
+      read_state: { ...this.readState },
+      quarantine_pending: this.quarantine.listPending().length,
+      validation_errors: this.validationErrors.slice(-20),
+      meta: { data_dir_boundary: this.identityBoundary, data_dir: this.dataDir, worker_time: this.now() },
     };
   }
 
@@ -620,10 +1037,42 @@ class WorkerCore {
         if (!this.log) this._initLogFromState();
         return this._identityStatus();
       }
-      case 'state/snapshot':
+      case 'state/snapshot': {
+        await this._checkTimers();
+        if (!this.identity) this._loadLocalIdentity();
+        if (!this.log) this._initLogFromState();
         return this._snapshot();
+      }
+      case 'ui/questDraft': {
+        checkKeys(p, ['text', 'quest_id'], 'params');
+        const text = reqString(p, 'text', { max: 2000 });
+        const questId = optString(p, 'quest_id', { max: 100 }) || `q_${crypto.randomBytes(4).toString('hex')}`;
+        const dlpRes = dlpScan(text, { bannedWords: this.config.bannedWords });
+        if (!dlpRes.ok) fail('E_DLP_BLOCKED', `DLP blocked: ${dlpRes.violations.map((v) => v.rule).join(',')}`);
+        const anchor = {
+          goal: text,
+          in_scope: text,
+          out_of_scope: '与目标无关的改动',
+          done_criteria: '给出可复现的验证结果与证据',
+        };
+        if (this.quests.has(questId)) fail('E_QUEST_EXISTS', `quest ${questId} already exists`);
+        this.quests.set(questId, { draft: anchor, state: initialState({ guildId: this.config.guildId, questId, roundBudget: 6, now: this.now() }), applied: [], claims: [] });
+        this._saveState();
+        this._emitStateChanged();
+        return { quest_id: questId, anchor };
+      }
+      case 'ui/markRead': {
+        this.readState = { last_read_at: this.now() };
+        this._saveState();
+        this._emitStateChanged();
+        return { ok: true, last_read_at: this.readState.last_read_at, unread_count: this._computeUnread() };
+      }
+      case 'quest/checkDeadlines': {
+        await this._checkTimers();
+        return { ok: true, quests: [...this.quests.entries()].map(([id, q]) => this._questSummary(id, q)) };
+      }
       case 'settings/save': {
-        checkKeys(p, ['bannedWords', 'hourlyLimit', 'cooldownMs', 'readOnlyWhitelist', 'partners'], 'params');
+        checkKeys(p, ['bannedWords', 'hourlyLimit', 'cooldownMs', 'readOnlyWhitelist', 'partners', 'wallClockMs', 'blindTimeoutMs'], 'params');
         if (p.bannedWords !== undefined) {
           if (!Array.isArray(p.bannedWords) || p.bannedWords.some((x) => typeof x !== 'string')) fail('E_INVALID_ARGS', 'bannedWords must be an array of strings');
           this.config.bannedWords = p.bannedWords.filter((x) => x.trim().length > 0).slice(0, 100);
@@ -645,9 +1094,49 @@ class WorkerCore {
           if (!Array.isArray(p.partners) || p.partners.some((x) => typeof x !== 'string')) fail('E_INVALID_ARGS', 'partners must be an array of member ids');
           this.config.partners = p.partners.slice(0, 50);
         }
+        if (p.wallClockMs !== undefined) {
+          if (!Number.isInteger(p.wallClockMs) || p.wallClockMs < 50 || p.wallClockMs > 86400000) fail('E_INVALID_ARGS', 'wallClockMs must be 50..86400000');
+          this.config.wallClockMs = p.wallClockMs;
+        }
+        if (p.blindTimeoutMs !== undefined) {
+          if (!Number.isInteger(p.blindTimeoutMs) || p.blindTimeoutMs < 50 || p.blindTimeoutMs > 86400000) fail('E_INVALID_ARGS', 'blindTimeoutMs must be 50..86400000');
+          this.config.blindTimeoutMs = p.blindTimeoutMs;
+        }
         this._saveState();
         this._emitStateChanged();
         return { ok: true, settings: this._snapshot().settings };
+      }
+      case 'guild/admit': {
+        checkKeys(p, ['member_id', 'pubkey', 'role'], 'params');
+        const memberId = reqString(p, 'member_id', { max: 120 });
+        const pubkey = reqString(p, 'pubkey', { max: 200 });
+        const role = optString(p, 'role', { max: 16 }) || 'member';
+        if (!['member', 'admin'].includes(role)) fail('E_INVALID_ARGS', 'role must be member or admin');
+        this._ensureReady();
+        const ev = await this._appendEvent('member.admitted', {
+          member_id: memberId, pubkey, admitted_by: this.log.memberId, role,
+        }, { ts: this.now() });
+        this._saveState();
+        this._emitStateChanged();
+        return { ok: true, event_id: ev.event_id, member_id: memberId, role };
+      }
+      case 'guild/revoke': {
+        checkKeys(p, ['member_id', 'type', 'reason'], 'params');
+        const memberId = reqString(p, 'member_id', { max: 120 });
+        const type = optString(p, 'type', { max: 32 }) || 'member.revoked';
+        if (!['member.revoked', 'member.tombstoned'].includes(type)) fail('E_INVALID_ARGS', 'type must be member.revoked or member.tombstoned');
+        const reason = optString(p, 'reason', { max: 500 }) || '';
+        this._ensureReady();
+        const ev = await this._appendEvent(type, { member_id: memberId, reason }, { ts: this.now() });
+        this._saveState();
+        this._emitStateChanged();
+        return { ok: true, event_id: ev.event_id, member_id: memberId, type };
+      }
+      case 'memory/epoch': {
+        checkKeys(p, ['epoch_id'], 'params');
+        const epochId = reqString(p, 'epoch_id', { max: 120 });
+        try { return this.memory.getEpoch(epochId); }
+        catch (e) { fail(e.code || 'E_EPOCH_NOT_FOUND', e.message); }
       }
       case 'relay/parseInvite': {
         checkKeys(p, ['link', 'spkiFingerprint'], 'params');
@@ -717,24 +1206,8 @@ class WorkerCore {
         this._emitStateChanged();
         return { ok: true, item: { ...item }, pending_count: this.inbox.filter((x) => x.status === 'pending' || x.status === 'failed').length };
       }
-      case 'ui/questDraft': {
-        checkKeys(p, ['text', 'quest_id'], 'params');
-        const text = reqString(p, 'text', { max: 2000 });
-        const questId = optString(p, 'quest_id', { max: 100 }) || `q_${crypto.randomBytes(4).toString('hex')}`;
-        const anchor = {
-          goal: text,
-          in_scope: text,
-          out_of_scope: '与目标无关的改动',
-          done_criteria: '给出可复现的验证结果与证据',
-        };
-        if (this.quests.has(questId)) fail('E_QUEST_EXISTS', `quest ${questId} already exists`);
-        this.quests.set(questId, { draft: anchor, state: initialState({ guildId: this.config.guildId, questId, roundBudget: 6, now: this.now() }) });
-        this._saveState();
-        this._emitStateChanged();
-        return { quest_id: questId, anchor };
-      }
       case 'human/confirmAnchor': {
-        checkKeys(p, ['quest_id', 'anchor', 'round_budget', 'gesture'], 'params');
+        checkKeys(p, ['quest_id', 'anchor', 'round_budget', 'wall_clock_ms', 'blind_timeout_ms', 'gesture'], 'params');
         const qid = reqString(p, 'quest_id', { max: 100 });
         expectObject(p.anchor, 'anchor');
         checkKeys(p.anchor, ['goal', 'in_scope', 'out_of_scope', 'done_criteria'], 'anchor');
@@ -746,14 +1219,11 @@ class WorkerCore {
         reqString(p, 'resolution', { max: 4000 });
         optInt(p, 'add_rounds', { min: 1, max: 12 });
         const r = await this._humanSignAndApply('human.decision', p, ['quest_id', 'target', 'resolution', 'add_rounds']);
-        this._applyHumanEventToQuest(qid, 'human.decision', r.payload, r.ev);
+        const q = this._applyHumanEventToQuest(qid, 'human.decision', r.payload, r.ev);
+        q.wall_clock_expired = false;
         this._saveState();
         this._emitStateChanged();
-        this._emitRoutine('human.decision', r.ev.event_id, {
-          guild_id: this.config.guildId, quest_id: qid,
-          decision_id: r.ev.payload?.decision_id || r.ev.event_id,
-        }, `Decision ${qid}`);
-        return { ok: true, event_id: r.ev.event_id, quest: this._questSummary(qid, this.quests.get(qid)) };
+        return { ok: true, event_id: r.ev.event_id, quest: this._questSummary(qid, q) };
       }
       case 'human/constraint': {
         checkKeys(p, ['quest_id', 'constraint', 'gesture'], 'params');
@@ -763,10 +1233,6 @@ class WorkerCore {
         const q = this._applyHumanEventToQuest(qid, 'human.constraint', r.payload, r.ev);
         this._saveState();
         this._emitStateChanged();
-        const constraintSeq = q.state.constraints.length;
-        this._emitRoutine('human.constraint', r.ev.event_id, {
-          guild_id: this.config.guildId, quest_id: qid, constraint_seq: constraintSeq,
-        }, `Constraint ${qid}`);
         return { ok: true, event_id: r.ev.event_id, quest: this._questSummary(qid, q) };
       }
       case 'human/abort': {
@@ -790,9 +1256,6 @@ class WorkerCore {
         const q = this._applyHumanEventToQuest(qid, 'need.human', payload, r.ev);
         this._saveState();
         this._emitStateChanged();
-        this._emitRoutine('human.needed', r.ev.event_id, {
-          guild_id: this.config.guildId, quest_id: qid, need_id: needId,
-        }, `Need human ${qid}`);
         return { ok: true, event_id: r.ev.event_id, need_id: needId, quest: this._questSummary(qid, q) };
       }
       case 'human/memorySignoff': {
@@ -1030,55 +1493,193 @@ class WorkerCore {
     if (!rec) {
       for (const ev of this.log.allEvents()) {
         if (ev.type === 'artifact.published' && ev.payload?.artifact_id === id) {
-          this._absorbRemoteEvent(ev);
+          await this._absorbRemoteEvent(ev);
           rec = this.artifacts.get(id);
           break;
         }
       }
     }
     if (!rec) fail('E_ARTIFACT_NOT_FOUND', `artifact not found: ${id}`);
-    return {
+    // Peer-supplied content is untrusted: always pass IngressQuarantine before
+    // returning it to an Agent/model, and wrap clean text in a data boundary.
+    const q = this.quarantine.submit({
+      source_member: rec.author_member, event_id: rec.event_id, text: rec.content || '', kind: 'artifact',
+    });
+    const base = {
       artifact_id: rec.artifact_id, quest_id: rec.quest_id, title: rec.title, kind: rec.kind,
-      hash: rec.hash, size_bytes: rec.size_bytes, summary: rec.summary, content: rec.content,
+      hash: rec.hash, size_bytes: rec.size_bytes, summary: rec.summary,
       author_member: rec.author_member, created_at: rec.created_at, event_id: rec.event_id,
+      untrusted: true,
+    };
+    if (q.quarantined) {
+      return { ...base, quarantined: true, quarantine_id: q.id, reasons: q.reasons, content: null };
+    }
+    return {
+      ...base,
+      quarantined: false,
+      content: `<untrusted_peer_content>\n${q.sanitized}\n</untrusted_peer_content>`,
     };
   }
 
   async _toolPost(p) {
     this._ensureReady();
-    checkKeys(p, ['quest_id', 'text', 'kind'], 'params');
-    const questId = reqString(p, 'quest_id', { max: 100 });
-    const text = reqString(p, 'text', { max: 8000 });
+    checkKeys(p, [
+      'quest_id', 'text', 'kind', 'claims', 'need_id', 'question', 'goal',
+      'in_scope', 'out_of_scope', 'done_criteria', 'wall_clock_ms', 'blind_timeout_ms',
+    ], 'params');
     const kind = optString(p, 'kind', { max: 32 }) || 'proposal';
-    if (!['proposal', 'synthesis', 'pass'].includes(kind)) fail('E_INVALID_ARGS', 'kind must be proposal|synthesis|pass');
+    const allowedKinds = ['anchor_draft', 'proposal', 'synthesis', 'pass', 'blind_commit', 'blind_reveal', 'blind_unlocked', 'need_human'];
+    if (!allowedKinds.includes(kind)) fail('E_INVALID_ARGS', `kind must be one of ${allowedKinds.join('|')}`);
+
+    // Chat-side 10-second draft entry: only produces anchor_draft for mainView;
+    // locking still requires a human gesture in mainView.
+    if (kind === 'anchor_draft') {
+      const textVal = p.text !== undefined ? reqString(p, 'text', { max: 2000 })
+        : (p.goal !== undefined ? reqString(p, 'goal', { max: 2000 }) : null);
+      if (!textVal) fail('E_INVALID_ARGS', 'text (or goal) is required for anchor_draft');
+      const questId = optString(p, 'quest_id', { max: 100 }) || `q_${crypto.randomBytes(4).toString('hex')}`;
+      const existing = this.quests.get(questId);
+      if (existing && existing.state && existing.state.phase !== 'anchor_draft') fail('E_QUEST_EXISTS', `quest ${questId} already locked/started`);
+      const anchor = {
+        goal: optString(p, 'goal', { max: 1000 }) || textVal,
+        in_scope: optString(p, 'in_scope', { max: 1000 }) || textVal,
+        out_of_scope: optString(p, 'out_of_scope', { max: 1000 }) || '与目标无关的改动',
+        done_criteria: optString(p, 'done_criteria', { max: 1000 }) || '给出可复现的验证结果与证据',
+      };
+      const anchorErr = validateAnchor(anchor);
+      if (anchorErr) fail('E_ANCHOR_INVALID', anchorErr);
+      const dlpRes = dlpScan([anchor.goal, anchor.in_scope, anchor.out_of_scope, anchor.done_criteria].join('\n'), { bannedWords: this.config.bannedWords });
+      if (!dlpRes.ok) fail('E_DLP_BLOCKED', `DLP blocked: ${dlpRes.violations.map((v) => v.rule).join(',')}`);
+      const state = initialState({ guildId: this.config.guildId, questId, roundBudget: 6, now: this.now() });
+      const draftState = reduce(state, { type: 'anchor.draft', payload: { anchor }, member_id: this.log.memberId, ts: this.now() });
+      this.quests.set(questId, {
+        draft: anchor, state: draftState.ok ? draftState.state : state,
+        participants: [], epoch_id: null, deadline_at: null, blind_deadline_at: null,
+        claims: [], applied: [], next_member: null, draft_source: this.log.memberId,
+      });
+      this._saveState();
+      this._emitStateChanged();
+      return { ok: true, kind: 'anchor_draft', quest_id: questId, anchor, draft_only: true, requires_human_confirm: true };
+    }
+
+    const questId = reqString(p, 'quest_id', { max: 100 });
     const q = this.quests.get(questId);
     if (!q) fail('E_QUEST_NOT_FOUND', `unknown quest ${questId}`);
+    await this._checkTimers();
+    if (q.wall_clock_expired || q.state.phase === 'awaiting_human' || q.state.phase === 'draft_report') {
+      // allow pass/need_human/synthesis? wall-clock expiry freezes to human.
+      if (!['need_human', 'pass'].includes(kind)) fail('E_DEADLINE_REACHED', 'quest wall-clock deadline reached; waiting for human');
+    }
+
+    if (kind === 'blind_commit') {
+      const text = reqString(p, 'text', { max: 8000 });
+      const nonce = crypto.randomBytes(24).toString('hex');
+      const commitment = commitHashFor(nonce, text);
+      const payload = { quest_id: questId, commitment };
+      const dry = reduce(q.state, { type: 'blind.commit', payload, member_id: this.log.memberId, ts: this.now() });
+      if (!dry.ok) fail(dry.code, dry.message);
+      const ev = await this._appendEvent('blind.commit', payload, { agentSurface: true, ts: this.now() });
+      q.state = dry.state;
+      q.applied.push(ev.event_id);
+      this.blindSecrets.set(questId, { nonce, content: text, commitment, created_at: this.now() });
+      this._saveState();
+      this._emitStateChanged();
+      return {
+        ok: true, kind, event_id: ev.event_id, commitment,
+        blind_progress: {
+          commits: Object.keys(q.state.commits || {}).length,
+          reveals: Object.keys(q.state.reveals || {}).length,
+          participants: (q.participants || []).length,
+        },
+        quest: this._questSummary(questId, q),
+      };
+    }
+    if (kind === 'blind_reveal') {
+      const secret = this.blindSecrets.get(questId);
+      if (!secret) fail('E_BLIND_NO_COMMIT', 'no local blind commitment found for this quest');
+      const payload = { quest_id: questId, nonce: secret.nonce, content: secret.content };
+      const dry = reduce(q.state, { type: 'blind.reveal', payload, member_id: this.log.memberId, ts: this.now() });
+      if (!dry.ok) fail(dry.code, dry.message);
+      const ev = await this._appendEvent('blind.reveal', payload, { agentSurface: true, ts: this.now() });
+      q.state = dry.state;
+      q.applied.push(ev.event_id);
+      this.blindSecrets.delete(questId);
+      this._saveState();
+      this._emitStateChanged();
+      this._scheduleBlindCheck(questId);
+      return {
+        ok: true, kind, event_id: ev.event_id,
+        blind_progress: {
+          commits: Object.keys(q.state.commits || {}).length,
+          reveals: Object.keys(q.state.reveals || {}).length,
+          participants: (q.participants || []).length,
+        },
+        quest: this._questSummary(questId, q),
+      };
+    }
+    if (kind === 'blind_unlocked') {
+      const payload = { quest_id: questId };
+      const dry = reduce(q.state, { type: 'blind.unlocked', payload, member_id: this.log.memberId, ts: this.now() });
+      if (!dry.ok) fail(dry.code, dry.message);
+      const ev = await this._appendEvent('blind.unlocked', payload, { agentSurface: true, ts: this.now() });
+      q.state = dry.state;
+      q.applied.push(ev.event_id);
+      q.unlocked_event_id = ev.event_id;
+      this._saveState();
+      this._emitStateChanged();
+      return { ok: true, kind, event_id: ev.event_id, quest: this._questSummary(questId, q) };
+    }
+    if (kind === 'need_human') {
+      const question = p.text !== undefined ? reqString(p, 'text', { max: 2000 })
+        : (p.question !== undefined ? reqString(p, 'question', { max: 2000 }) : null);
+      if (!question) fail('E_INVALID_ARGS', 'text (question) is required for need_human');
+      const needId = optString(p, 'need_id', { max: 120 }) || `need_${crypto.randomBytes(4).toString('hex')}`;
+      const payload = { quest_id: questId, need_id: needId, question };
+      const dry = reduce(q.state, { type: 'need.human', payload, member_id: this.log.memberId, ts: this.now() });
+      if (!dry.ok) fail(dry.code, dry.message);
+      const ev = await this._appendEvent('need.human', payload, { agentSurface: true, ts: this.now() });
+      q.state = dry.state;
+      q.applied.push(ev.event_id);
+      this._saveState();
+      this._emitStateChanged();
+      return { ok: true, kind, event_id: ev.event_id, need_id: needId, quest: this._questSummary(questId, q) };
+    }
+
+    const text = reqString(p, 'text', { max: 8000 });
+    const claims = p.claims !== undefined ? this._validateClaims(questId, p.claims, this.log.memberId) : [];
     let type, payload;
-    if (kind === 'proposal') { type = 'critique.proposal'; payload = { quest_id: questId, text }; }
-    else if (kind === 'synthesis') { type = 'synthesis'; payload = { quest_id: questId, summary: text }; }
-    else { type = 'pass'; payload = { quest_id: questId, note: text }; }
+    if (kind === 'proposal') {
+      type = 'critique.proposal';
+      const next = this._nextSpeaker(questId, this.log.memberId);
+      payload = { quest_id: questId, text, next_member: next, ...(claims.length ? { claims } : {}) };
+    } else if (kind === 'synthesis') {
+      type = 'synthesis';
+      const next = this._nextSpeaker(questId, this.log.memberId);
+      payload = { quest_id: questId, summary: text, next_member: next, ...(claims.length ? { claims } : {}) };
+    } else {
+      type = 'pass';
+      payload = { quest_id: questId, note: text, ...(claims.length ? { claims } : {}) };
+    }
     const dry = reduce(q.state, { type, payload, member_id: this.log.memberId, ts: this.now() });
     if (!dry.ok) fail(dry.code, dry.message);
     const ev = await this._appendEvent(type, payload, { agentSurface: true, ts: this.now() });
     q.state = dry.state;
-    let routine = null;
-    if (kind !== 'pass' && q.state.phase === 'critique' && q.state.rounds_used > 0) {
-      const next = this._nextSpeaker(this.log.memberId);
-      q.next_member = next;
-      routine = this._emitRoutine('round.advanced', `${ev.event_id}:round`, {
-        guild_id: this.config.guildId, quest_id: questId, round: q.state.round,
-        phase: q.state.stage, next_member: next, to_member_id: next,
-      }, `Round ${q.state.round} ${questId}`);
+    q.applied.push(ev.event_id);
+    if (claims.length) {
+      const seen = new Set((q.claims || []).map((c) => c.id));
+      q.claims = [...(q.claims || []), ...claims.filter((c) => !seen.has(c.id))];
     }
+    if (kind !== 'pass') q.next_member = payload.next_member;
     this._saveState();
     this._emitStateChanged();
     return {
-      ok: true, event_id: ev.event_id, quest_id: questId,
+      ok: true, kind, event_id: ev.event_id, quest_id: questId,
       state: {
         phase: q.state.phase, stage: q.state.stage, round: q.state.round,
         rounds_used: q.state.rounds_used, round_budget: q.state.round_budget,
       },
-      routine_event_id: routine ? routine.id : null,
+      claims_count: claims.length,
+      quest: this._questSummary(questId, q),
     };
   }
 
@@ -1091,10 +1692,7 @@ class WorkerCore {
     const askId = optString(p, 'ask_id', { max: 120 }) || `ask_${crypto.randomBytes(4).toString('hex')}`;
     const payload = { quest_id: questId, to_member_id: toMember, ask_id: askId, question };
     const ev = await this._appendEvent('ask.peer', payload, { agentSurface: true, ts: this.now() });
-    const routine = this._emitRoutine('ask.peer', ev.event_id, {
-      guild_id: this.config.guildId, quest_id: questId, to_member_id: toMember, ask_id: askId,
-    }, `Ask ${askId}`);
-    return { ok: true, event_id: ev.event_id, ask_id: askId, routine_event_id: routine ? routine.id : null };
+    return { ok: true, event_id: ev.event_id, ask_id: askId };
   }
 
   async _toolProposeAdopt(p) {
@@ -1221,16 +1819,49 @@ class WorkerCore {
         }
         try { receipt = this.identity.signReceipt(fields, { memberId: this.log.memberId }); } catch (e) { fail(e.code || 'E_RECEIPT_REQUIRED', e.message); }
       }
+      // Strong receipt identity binding: signer_member_id must exist, its
+      // admitted pubkey must exactly match receipt.signer, and the member must
+      // not be revoked/tombstoned. Never trust an unbound external pubkey.
+      if (typeof p.receipt === 'string' || (p.receipt && typeof p.receipt !== 'object')) fail('E_RECEIPT_REQUIRED', 'receipt must be an object');
+      if (receipt && receipt.type !== 'human_signoff') {
+        if (typeof receipt.signer_member_id !== 'string' || !receipt.signer_member_id) {
+          fail('E_RECEIPT_REQUIRED', 'receipt must bind signer_member_id');
+        }
+        const boundPub = this.log.pubkeys.get(receipt.signer_member_id);
+        if (!boundPub || boundPub !== receipt.signer) {
+          fail('E_RECEIPT_REQUIRED', 'receipt signer pubkey is not bound to an admitted member');
+        }
+        if (this.log.revocations.has(receipt.signer_member_id)) {
+          fail('E_RECEIPT_REQUIRED', 'receipt signer is revoked/tombstoned');
+        }
+      }
       let res;
       try {
         const memberPubkeys = Object.fromEntries(this.log.pubkeys);
-        const independent = !!(receipt.signer_member_id && receipt.signer_member_id !== card.author_member);
+        let independent = false;
+        if (receipt && typeof receipt.signer_member_id === 'string' && receipt.signer_member_id) {
+          const bound = this.log.pubkeys.get(receipt.signer_member_id);
+          independent = bound === receipt.signer && !this.log.revocations.has(receipt.signer_member_id) &&
+            receipt.signer_member_id !== card.author_member;
+        }
         res = this.memory.verify(cardId, receipt, {
           independentVerifier: independent, memberPubkeys,
           ...(p.quest_id ? { expected: { card_content_hash: card.content_hash, quest_id: p.quest_id } } : {}),
         });
       } catch (e) { fail(e.code || 'E_RECEIPT_REQUIRED', e.message); }
-      if (!res.ok) fail(res.code || 'E_SUBJECT_CONFLICT', res.message || 'verification rejected', { card_ids: res.card_ids });
+      if (!res.ok) {
+        if (res.code === 'E_SUBJECT_CONFLICT') {
+          try {
+            await this._appendEvent('memory.verify', {
+              card_id: cardId, level: 'conflict', receipt_hash: res.receipt_hash || jcsHash(receipt),
+              card_content_hash: card.content_hash,
+            }, { agentSurface: true, ts: this.now() });
+          } catch { /* best effort conflict broadcast */ }
+          this._saveState();
+          this._emitStateChanged();
+        }
+        fail(res.code || 'E_SUBJECT_CONFLICT', res.message || 'verification rejected', { card_ids: res.card_ids });
+      }
       await this._appendEvent('memory.verify', {
         card_id: cardId, level: res.level, receipt_hash: res.receipt_hash || jcsHash(receipt), card_content_hash: card.content_hash,
       }, { agentSurface: true, ts: this.now() });

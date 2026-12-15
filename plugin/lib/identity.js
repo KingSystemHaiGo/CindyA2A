@@ -64,7 +64,12 @@ function assertStructured(value, path = '$') {
   }
   for (const k of Object.keys(value)) {
     if (FORBIDDEN_FIELD_KEYS.has(k)) {
-      throw makeErr('E_RAW_BYTES_REFUSED', `forbidden signing/raw field "${k}" at ${path}`);
+      // Evidence references in validated claims may carry a sha256 `digest`
+      // field; top-level/payload digests and raw-byte signing stay forbidden.
+      const claimEvidenceDigest = k === 'digest' && /\.claims\[\d+\]\.evidence_refs\[\d+\]$/.test(path);
+      if (!claimEvidenceDigest) {
+        throw makeErr('E_RAW_BYTES_REFUSED', `forbidden signing/raw field "${k}" at ${path}`);
+      }
     }
     const v = value[k];
     if (typeof v === 'undefined') throw makeErr('E_FIELD_INVALID', `undefined value at ${path}.${k}`);

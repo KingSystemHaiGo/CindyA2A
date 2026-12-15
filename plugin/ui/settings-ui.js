@@ -13,6 +13,7 @@
       : (zh ? '尚未初始化身份' : 'Identity not initialized yet');
     $('settings-boundary').textContent = (zh ? '私钥托管：' : 'Key storage: ') + (id.source || '-') + (id.boundary ? ' · ' + id.boundary : '');
     $('settings-pubkey').textContent = id.pubkey ? ((zh ? '公钥：' : 'Public key: ') + id.pubkey) : '';
+    $('settings-data-dir').textContent = (zh ? '实例数据目录：' : 'Instance data dir: ') + ((snap.meta && snap.meta.data_dir) || '-');
     var conn = snap.connection || {};
     $('settings-relay').textContent = conn.relay_origin
       ? ('origin: ' + conn.relay_origin + ' · SPKI: ' + (conn.spki_fingerprint || '-') + ' · ' + (conn.state || 'disconnected'))

@@ -112,7 +112,12 @@ class SyncEngine {
           const r = this.log.ingest(ev);
           if (r.ok) {
             if (r.status === 'duplicate') this.stats.duplicates++;
-            else { this.stats.accepted++; pulled++; this.receivedEvents.push(ev); }
+            else {
+              this.stats.accepted++;
+              pulled++;
+              this.receivedEvents.push(ev);
+              this.onChange?.('event', ev);
+            }
           } else if (r.status === 'equivocation') {
             this.stats.equivocations = this.log.equivocations.length;
           } else {

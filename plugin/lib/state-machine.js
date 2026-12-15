@@ -214,7 +214,7 @@ function reduce(state, event) {
     }
     case 'need.human': {
       if (state.phase !== 'critique') return fail(state, 'E_STATE_TRANSITION', 'need.human only in critique');
-      const need = { id: p.need_id || `${state.quest_id}:need:${state.needs_human.length + 1}`, target: p.target || null, question: p.question || null, requested_by: event.member_id || null };
+      const need = { id: p.need_id || `${state.quest_id}:need:${state.needs_human.length + 1}`, target: p.target || null, question: p.question || null, requested_by: event.member_id || null, created_at: event.ts || null };
       const needs = [...state.needs_human, need];
       return { ok: true, state: advance({ ...state, needs_human: needs, phase: 'awaiting_human', frozen: true }), effects: [{ type: 'human_needed', need }] };
     }
@@ -254,7 +254,7 @@ function reduce(state, event) {
     }
     case 'draft.report': {
       if (state.phase !== 'draft_report' && state.phase !== 'critique') return fail(state, 'E_STATE_TRANSITION', 'no draft report phase');
-      const unresolved = (state.needs_human || []).some((n) => !n.resolved);
+      const unresolved = p.unresolved === true || (state.needs_human || []).some((n) => !n.resolved);
       const nextPhase = unresolved ? 'awaiting_human' : 'ready_for_adopt';
       return {
         ok: true,

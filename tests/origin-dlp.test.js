@@ -7,7 +7,7 @@ const {
   validateRelayOrigin, validateResolvedAddress, parseInvite, scan, scanFragments, normalize,
   spkiFingerprintFromCert,
 } = require('./helpers');
-const { connectWs, constantTimeEqualHex } = require('../lib/ws-client');
+const { connectWs, constantTimeEqualHex } = require('../plugin/lib/ws-client');
 
 test('origin validator: public plaintext ws://, link-local, multicast and cloud metadata IPs are all rejected', () => {
   const rejected = [

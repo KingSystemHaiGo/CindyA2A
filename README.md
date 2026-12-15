@@ -1,6 +1,6 @@
 # CindyA2A 伙伴公会 — M2A（中继 + 核心协议与安全引擎）
 
-本仓库对应已封板的《CindyA2A 伙伴公会 P1+P2 技术契约 v2.0（终稿）》（`docs/spec-v2.0.md`）中的 **M2A** 范围：仓库初始化、极简自托管实时中继、插件核心协议/安全引擎与全套自动化测试。本步不包含前端面板与 Forge 打包（留给 M2B）。
+本仓库对应已封板的《CindyA2A 伙伴公会 P1+P2 技术契约 v2.0（终稿）》（`docs/spec-v2.0.md`），已完成 M2A 引擎层、M2B 插件接线与 M3 P2 全量接线/自动化测试/干净 Forge 打包。
 
 ## 目录结构
 
@@ -78,7 +78,7 @@ curl -X POST http://127.0.0.1:8787/admin/token \
 
 ## 自动化测试覆盖
 
-`npm test` 当前 **35/35 通过（0 fail / 0 skipped）**，覆盖：
+`npm test` 当前 **47/47 通过（0 fail / 0 skipped）**，覆盖：
 
 - 双节点经真实本地中继收发 ≤2s、`/healthz`、WAL 中 token 只存哈希；
 - 断线 50 条事件重连按游标补齐 50/50，零丢包零重复、链与签名全通过；
@@ -102,12 +102,23 @@ curl -X POST http://127.0.0.1:8787/admin/token \
 - `plugin/node/worker.cjs`：JSON-RPC 2.0 stdio 常驻工作进程，接通身份、签名日志、DLP、状态机、断言/回执、原子记忆、配额/隔离/中继同步；持久化 `state.json` / 私有身份文件；提供 7 个工具方法、主视图状态与人类手势动作 RPC、actionable inbox、7 类 routineEvents 通知。兼容 Cindy 宿主以 `createRequire(entry)(entry)` 加载入口（非 `require.main`）的启动方式。
 - `plugin/main.js`：沙箱电子脑；工具面严格收口 `guild_roster / guild_publish_artifact / guild_read_artifact / guild_post / guild_ask_peer / guild_propose_adopt / guild_memory`，不暴露任何 `human_*` 事件或手势 nonce；`mainView` 人类点击时在 main.js 内生成一次性手势 nonce（30s 有效、绑定 payload_hash、单次消耗）；`routine-request` 发布引用型事件并回写 inbox 投递结果；`BroadcastChannel` 实时推 UI 状态，无手动刷新按钮。
 - `plugin/main.html` + `ui/` + `panel.html` + `settings.html`：三页签主视图（攻坚 / 原子记忆 / 门禁与采纳）、轻状态 panel、最小设置页；深浅色主题变量/壁纸透明底；`en` / `zh-CN` 文案；默认不勾选的采纳确认与逐字 origin 固定确认、明文 `ws://` 红字告警、自动化 3 步绑定图示与 `listening` 状态灯、身份密钥托管边界展示。
-- 测试：新增 `plugin/tests/m2b.test.js`（manifest/locales/UI 静态合规、身份双路径、工具参数校验与 DLP、7 类 routineEvents 字段、inbox 重启持久化与继续、main.js 工具接线与手势隔离、worker 真实中继接入）。
+- 测试：新增 `tests/m2b.test.js`（manifest/locales/UI 静态合规、身份双路径、工具参数校验与 DLP、7 类 routineEvents 字段、inbox 重启持久化与继续、main.js 工具接线与手势隔离、worker 真实中继接入）。
 - Forge 实装：已执行 `ghost_forge_pack(intent=check)` → 打包 `plugin/cindy-a2a-2.0.0.cindy` → `ghost_forge_install`（`namespace: local`，`enabled: true`）。实测结论：宿主 `node.secretBindings` 在凭证未预置时会拦截绑定方法（“需要先配置凭证”），无法静默保存首次生成的私钥；按契约回落为 Worker 私有 0600 文件（`~/.cindy-a2a/identity_key`），身份来源标记为 `worker_private_file`，边界在 Gate & Adopt / 设置页展示，全程无手填 Setup 卡。已通过 `ghost_call` 实测 `guild_roster`、`guild_memory put/search` 正常，数据在更新后保留。
 
 运行全部测试（Windows 默认 PowerShell）：
 
 ```powershell
 Set-Location '<repo-root>'
-npm test   # tests 41 / pass 41 / fail 0 / skipped 0
+npm test   # tests 47 / pass 47 / fail 0 / skipped 0
 ```
+
+
+## M3（P2 全量接线 + 跨节点同步 + 干净打包）
+
+- **跨节点同步与远端 routineEvents**：`worker.cjs` 的 `_absorbRemoteEvent` 接通 `anchor.locked / quest.created / blind.commit / blind.reveal / blind.unlocked / critique.proposal / synthesis / pass / need.human / human.decision / human.constraint / quest.abort / draft.report / ask.peer / artifact.published / adopt.proposed / memory.put / memory.verify` 全量事件并推进本地状态机；远端事件按触发矩阵写入 `actionable inbox`，永不回发给发布者；`round.advanced` 只唤醒 `next_member`，`ask.peer` 只唤醒目标成员。唤醒包 `attrs` 带 `next_action`、完整 Quest 状态快照与 `suppressed_card_ids`。
+- **P2 工具**：`guild_post` 扩展 `anchor_draft`（聊天侧 10 秒发题四要素草稿，仅草稿，锁死仍强制 mainView 人类手势确认）、`blind_commit / blind_reveal / blind_unlocked`（commit 明文与 nonce 仅留本机，签名事件只含 commitment；到齐或超时自动解锁）、`need_human`、`claims` 三级断言硬校验（无证据 VERIFIED / 他人 SPECULATION 无新证据升格 / evidence digest 不符全部拒收）；沙漏 6 轮默认 + wall-clock 截止可配置，超时自动 `draft.report` 转 `awaiting_human` 并触发 `human.needed`。
+- **安全边界**：`guild_memory(op:"verify")` 对外部回执强验 `memberPubkeys[signer_member_id] === receipt.signer` 且签名成员未吊销/未 tombstone；`guild_read_artifact` 与对端内容统一过 `IngressQuarantine`，干净内容以 `<untrusted_peer_content>` 包装并返回 `untrusted:true`，疑似注入/密钥返回 `quarantined:true` 且不回传正文；`main.js` 接通 `badge` 未读计数（inbox 待办/待采纳/[NEED_HUMAN]）与 mainView 聚焦/可见时 `ui/markRead` 清零。
+- **原子记忆 Epoch**：`anchor.locked` 自动冻结 L0 Epoch 快照；冲突/替代追加不可删减 `suppression` delta，`memory.get` 同步拒读失效卡，唤醒包 attrs 列出失效卡 ID；`mainView` 补齐盲审 commit/reveal 进度、冲突状态与 supersedes 展示。
+- **数据目录隔离**：Worker 数据目录优先读 `CINDY_A2A_DATA_DIR`，否则按宿主注入的 `CINDY_GHOST_INSTANCE_ID / CINDY_INSTANCE_ID / CINDY_OWNER_ID / CINDY_GHOST_ID` 派生 `~/.cindy-a2a/<scope>/` 独立子目录；Gate 与设置页展示实际路径。
+- **干净打包**：`tests/` 已整体移到仓库根级，`plugin/` 仅保留运行必需文件；`.cindy` 内无 `tests/`、无 fixture、无测试 PEM 私钥（测试内直接审计 ZIP 中央目录与插件树）。新增 `tests/m3.test.js` 6 个用例覆盖双 Worker 真实中继端到端 P2 闭环、聊天侧草稿入口、盲审超时解锁、回执/吊销/quarantine/badge 安全反例、记忆双轨/冲突/Epoch 与打包/数据目录隔离。
+- **重新打包**：`ghost_forge_pack` 生成 `plugin/cindy-a2a-2.0.0.cindy`；如宿主可用则 `ghost_forge_install` 原位更新 `local` 实例并实测工具。

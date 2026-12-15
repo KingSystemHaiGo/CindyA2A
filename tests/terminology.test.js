@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const ROOT = path.resolve(__dirname, '..', '..');
+const ROOT = path.resolve(__dirname, '..');
 // Construct the prohibited terms from code points so this test file itself
 // stays clean under its own scan.
 const FORBIDDEN = [

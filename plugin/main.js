@@ -27,6 +27,7 @@
   var routineStatus = { status: 'disconnected', listening: false };
   var pendingBroadcastTimer = null;
   var booted = false;
+  var badgeState = { unread: false, lastSentAt: 0 };
 
   // ---- Pure JCS canonicalize + SHA-256 (needed for human gesture payload_hash) ----
   function canonicalize(value) {
@@ -154,10 +155,29 @@
       broadcastState();
     }, 30);
   }
+  async function syncBadge(snapshot) {
+    try {
+      var unread = snapshot && typeof snapshot.unread_count === 'number' ? snapshot.unread_count : 0;
+      if (unread > 0) {
+        var now = Date.now();
+        // Host badge lights are rate limited (>=500ms between unread:true calls).
+        if (!badgeState.unread || now - badgeState.lastSentAt > 600) {
+          badgeState.unread = true;
+          badgeState.lastSentAt = now;
+          var summary = (unread === 1 ? '1 条新待办' : unread + ' 条新待办').slice(0, 80);
+          await cindy.send({ type: 'badge', unread: true, summary: summary });
+        }
+      } else if (badgeState.unread) {
+        badgeState.unread = false;
+        await cindy.send({ type: 'badge', unread: false });
+      }
+    } catch (e) { /* badge is best-effort */ }
+  }
   async function broadcastState() {
     try {
       var snapshot = await workerRequest('state/snapshot', {});
       broadcast({ type: 'state', snapshot: snapshot, routine: routineStatus });
+      await syncBadge(snapshot);
     } catch (e) {
       broadcast({ type: 'worker-error', message: e.message });
     }
@@ -233,6 +253,8 @@
       case 'quest/confirmAnchor': {
         var payload = { quest_id: p.quest_id, anchor: p.anchor };
         if (p.round_budget !== undefined) payload.round_budget = p.round_budget;
+        if (p.wall_clock_ms !== undefined) payload.wall_clock_ms = p.wall_clock_ms;
+        if (p.blind_timeout_ms !== undefined) payload.blind_timeout_ms = p.blind_timeout_ms;
         return humanAction('human/confirmAnchor', payload);
       }
       case 'quest/decision': {
@@ -255,6 +277,10 @@
       }
       case 'inbox/continue':
         return workerRequest('inbox/continue', p.event_id !== undefined ? { event_id: p.event_id } : { id: p.id });
+      case 'ui/markRead':
+        return workerRequest('ui/markRead', {});
+      case 'quest/checkDeadlines':
+        return workerRequest('quest/checkDeadlines', {});
       case 'memory/signoff': {
         var sPayload = { card_id: p.card_id };
         if (p.artifact_hash !== undefined) sPayload.artifact_hash = p.artifact_hash;
@@ -273,6 +299,8 @@
         if (p.cooldownMs !== undefined) s.cooldownMs = p.cooldownMs;
         if (p.readOnlyWhitelist !== undefined) s.readOnlyWhitelist = p.readOnlyWhitelist;
         if (p.partners !== undefined) s.partners = p.partners;
+        if (p.wallClockMs !== undefined) s.wallClockMs = p.wallClockMs;
+        if (p.blindTimeoutMs !== undefined) s.blindTimeoutMs = p.blindTimeoutMs;
         return workerRequest('settings/save', s);
       }
       case 'relay/parse': {

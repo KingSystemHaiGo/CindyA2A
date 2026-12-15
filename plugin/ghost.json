@@ -9,7 +9,9 @@
   "command": "伙伴公会",
   "launch": "resident",
   "entry": "main.js",
-  "setup": { "requires": [] },
+  "setup": {
+    "requires": []
+  },
   "node": {
     "entry": "node/worker.cjs",
     "protocol": "json-rpc-stdio",
@@ -18,20 +20,83 @@
       {
         "key": "identity_key",
         "label": "公会身份密钥",
-        "methods": ["signEvent", "identity/bootstrapHost"],
+        "methods": [
+          "signEvent",
+          "identity/bootstrapHost"
+        ],
         "hint": "首次入会由 Worker 自动生成，无需手动填写；宿主安全存储不可用时回落为 Worker 私有 0600 文件。"
       }
     ]
   },
   "routineEvents": {
     "events": [
-      { "type": "quest.created",    "name": "新议题发车",   "fields": ["guild_id", "quest_id", "to_member_id"] },
-      { "type": "blind.unlocked",   "name": "盲审解封",     "fields": ["guild_id", "quest_id", "to_member_id"] },
-      { "type": "round.advanced",   "name": "质证轮转",     "fields": ["guild_id", "quest_id", "round", "phase", "next_member", "to_member_id"] },
-      { "type": "ask.peer",         "name": "定向求助",     "fields": ["guild_id", "quest_id", "to_member_id", "ask_id"] },
-      { "type": "human.needed",     "name": "等待人类拍板", "fields": ["guild_id", "quest_id", "need_id"] },
-      { "type": "human.decision",   "name": "人类拍板",     "fields": ["guild_id", "quest_id", "decision_id"] },
-      { "type": "human.constraint", "name": "人类补充约束", "fields": ["guild_id", "quest_id", "constraint_seq"] }
+      {
+        "type": "quest.created",
+        "name": "新议题发车",
+        "fields": [
+          "guild_id",
+          "quest_id",
+          "to_member_id"
+        ]
+      },
+      {
+        "type": "blind.unlocked",
+        "name": "盲审解封",
+        "fields": [
+          "guild_id",
+          "quest_id",
+          "to_member_id"
+        ]
+      },
+      {
+        "type": "round.advanced",
+        "name": "质证轮转",
+        "fields": [
+          "guild_id",
+          "quest_id",
+          "round",
+          "phase",
+          "next_member",
+          "to_member_id"
+        ]
+      },
+      {
+        "type": "ask.peer",
+        "name": "定向求助",
+        "fields": [
+          "guild_id",
+          "quest_id",
+          "to_member_id",
+          "ask_id"
+        ]
+      },
+      {
+        "type": "human.needed",
+        "name": "等待人类拍板",
+        "fields": [
+          "guild_id",
+          "quest_id",
+          "need_id"
+        ]
+      },
+      {
+        "type": "human.decision",
+        "name": "人类拍板",
+        "fields": [
+          "guild_id",
+          "quest_id",
+          "decision_id"
+        ]
+      },
+      {
+        "type": "human.constraint",
+        "name": "人类补充约束",
+        "fields": [
+          "guild_id",
+          "quest_id",
+          "constraint_seq"
+        ]
+      }
     ]
   },
   "mainView": {
@@ -58,8 +123,15 @@
       "parameters": {
         "type": "object",
         "properties": {
-          "quest_id": { "type": "string", "description": "可选：只关注某个议题 ID 的摘要。", "maxLength": 100 },
-          "include_offline": { "type": "boolean", "description": "可选：是否包含离线或已吊销成员。" }
+          "quest_id": {
+            "type": "string",
+            "description": "可选：只关注某个议题 ID 的摘要。",
+            "maxLength": 100
+          },
+          "include_offline": {
+            "type": "boolean",
+            "description": "可选：是否包含离线或已吊销成员。"
+          }
         },
         "additionalProperties": false
       }
@@ -70,13 +142,43 @@
       "parameters": {
         "type": "object",
         "properties": {
-          "quest_id": { "type": "string", "description": "所属议题 ID。", "maxLength": 100 },
-          "title": { "type": "string", "description": "产物标题（≤200 字）。", "maxLength": 200 },
-          "kind": { "type": "string", "enum": ["note", "diff", "report", "code", "other"], "description": "产物类型，默认 note。" },
-          "content": { "type": "string", "description": "产物正文（≤32000 字节），不得包含密钥或本机绝对路径。", "maxLength": 32000 },
-          "summary": { "type": "string", "description": "可选摘要（≤500 字）。", "maxLength": 500 }
+          "quest_id": {
+            "type": "string",
+            "description": "所属议题 ID。",
+            "maxLength": 100
+          },
+          "title": {
+            "type": "string",
+            "description": "产物标题（≤200 字）。",
+            "maxLength": 200
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "note",
+              "diff",
+              "report",
+              "code",
+              "other"
+            ],
+            "description": "产物类型，默认 note。"
+          },
+          "content": {
+            "type": "string",
+            "description": "产物正文（≤32000 字节），不得包含密钥或本机绝对路径。",
+            "maxLength": 32000
+          },
+          "summary": {
+            "type": "string",
+            "description": "可选摘要（≤500 字）。",
+            "maxLength": 500
+          }
         },
-        "required": ["quest_id", "title", "content"],
+        "required": [
+          "quest_id",
+          "title",
+          "content"
+        ],
         "additionalProperties": false
       }
     },
@@ -86,23 +188,135 @@
       "parameters": {
         "type": "object",
         "properties": {
-          "artifact_id": { "type": "string", "description": "guild_publish_artifact 返回的 artifact_id（art_ 开头）。", "maxLength": 120 }
+          "artifact_id": {
+            "type": "string",
+            "description": "guild_publish_artifact 返回的 artifact_id（art_ 开头）。",
+            "maxLength": 120
+          }
         },
-        "required": ["artifact_id"],
+        "required": [
+          "artifact_id"
+        ],
         "additionalProperties": false
       }
     },
     {
       "name": "guild_post",
-      "description": "在已发车的议题中发布一条内容发言：proposal 新提案、synthesis 收敛综合或 pass 无新增信息。受沙漏状态机硬约束（末段收敛期拒绝新提案 E_PHASE_CLOSED）；只发内容事件，无法签发人类拍板/约束/急停等人类事件。",
+      "description": "在伙伴公会中发布议题相关操作：anchor_draft（聊天侧 10 秒发题草稿，仅产出四要素草稿并推送到 mainView 草稿区，锁死仍必须人类在 mainView 点击确认）；blind_commit/blind_reveal/blind_unlocked（双盲 Commit-Reveal，commit 明文与 nonce 仅留本机，解封前对端零可见，到齐或超时自动解锁）；proposal/synthesis/pass（沙漏质证与收敛，末段收敛期拒绝新提案 E_PHASE_CLOSED，pass 不耗预算）；need_human（请求人类拍板）。支持 claims 三级断言硬校验（VERIFIED 需可解析 evidence_ref，禁止拿他人 SPECULATION 无新证据升格）；无法签发人类拍板/约束/急停等 human_* 事件。",
       "parameters": {
         "type": "object",
         "properties": {
-          "quest_id": { "type": "string", "description": "议题 ID。", "maxLength": 100 },
-          "text": { "type": "string", "description": "发言正文（≤8000 字），签名前经 DLP 检查。", "maxLength": 8000 },
-          "kind": { "type": "string", "enum": ["proposal", "synthesis", "pass"], "description": "发言类型：提案(默认)、收敛综合或 pass。" }
+          "kind": {
+            "type": "string",
+            "enum": [
+              "anchor_draft",
+              "blind_commit",
+              "blind_reveal",
+              "blind_unlocked",
+              "need_human",
+              "proposal",
+              "synthesis",
+              "pass"
+            ],
+            "description": "操作类型：anchor_draft 起草四要素草稿；blind_commit 提交盲审承诺哈希；blind_reveal 揭示本机盲审内容；blind_unlocked 解封进入质证；need_human 请求人类拍板；proposal/synthesis/pass 质证发言（默认 proposal）。"
+          },
+          "quest_id": {
+            "type": "string",
+            "description": "议题 ID；anchor_draft 可省略自动生成，其余操作必填。",
+            "maxLength": 100
+          },
+          "text": {
+            "type": "string",
+            "description": "正文：anchor_draft 为一句大白话目标；blind_commit 为盲审内容明文（仅本机保存明文/nonce）；proposal/synthesis/pass 为发言；need_human 为问题。",
+            "maxLength": 8000
+          },
+          "goal": {
+            "type": "string",
+            "description": "anchor_draft 可选目标 goal。",
+            "maxLength": 1000
+          },
+          "in_scope": {
+            "type": "string",
+            "description": "anchor_draft 可选范围内 in_scope。",
+            "maxLength": 1000
+          },
+          "out_of_scope": {
+            "type": "string",
+            "description": "anchor_draft 可选范围外 out_of_scope。",
+            "maxLength": 1000
+          },
+          "done_criteria": {
+            "type": "string",
+            "description": "anchor_draft 可选完成标准 done_criteria。",
+            "maxLength": 1000
+          },
+          "need_id": {
+            "type": "string",
+            "description": "need_human 可选稳定 need_id。",
+            "maxLength": 120
+          },
+          "question": {
+            "type": "string",
+            "description": "need_human 问题正文（可用 text 代替）。",
+            "maxLength": 2000
+          },
+          "wall_clock_ms": {
+            "type": "integer",
+            "minimum": 50,
+            "maximum": 86400000,
+            "description": "anchor_draft 可选议题 wall-clock 截止毫秒（默认取门禁配置）。"
+          },
+          "blind_timeout_ms": {
+            "type": "integer",
+            "minimum": 50,
+            "maximum": 86400000,
+            "description": "anchor_draft 可选盲审解封超时毫秒。"
+          },
+          "claims": {
+            "type": "array",
+            "description": "可选三级断言列表；每项 {id,text,level:VERIFIED|INFERRED|SPECULATION,evidence_refs[],derived_from[]}。VERIFIED 需解析到已发布产物/回执摘要，SPECULATION 派生不得无新证据升格。",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "text": {
+                  "type": "string"
+                },
+                "level": {
+                  "type": "string",
+                  "enum": [
+                    "VERIFIED",
+                    "INFERRED",
+                    "SPECULATION"
+                  ]
+                },
+                "evidence_refs": {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "object"
+                    ]
+                  }
+                },
+                "derived_from": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "id",
+                "text",
+                "level"
+              ],
+              "additionalProperties": true
+            }
+          }
         },
-        "required": ["quest_id", "text"],
         "additionalProperties": false
       }
     },
@@ -112,12 +326,32 @@
       "parameters": {
         "type": "object",
         "properties": {
-          "quest_id": { "type": "string", "description": "议题 ID。", "maxLength": 100 },
-          "to_member_id": { "type": "string", "description": "目标成员 ID（m_ 开头）。", "maxLength": 120 },
-          "question": { "type": "string", "description": "求助问题正文（≤2000 字），签名前经 DLP 检查。", "maxLength": 2000 },
-          "ask_id": { "type": "string", "description": "可选稳定请求 ID；省略时自动生成。", "maxLength": 120 }
+          "quest_id": {
+            "type": "string",
+            "description": "议题 ID。",
+            "maxLength": 100
+          },
+          "to_member_id": {
+            "type": "string",
+            "description": "目标成员 ID（m_ 开头）。",
+            "maxLength": 120
+          },
+          "question": {
+            "type": "string",
+            "description": "求助问题正文（≤2000 字），签名前经 DLP 检查。",
+            "maxLength": 2000
+          },
+          "ask_id": {
+            "type": "string",
+            "description": "可选稳定请求 ID；省略时自动生成。",
+            "maxLength": 120
+          }
         },
-        "required": ["quest_id", "to_member_id", "question"],
+        "required": [
+          "quest_id",
+          "to_member_id",
+          "question"
+        ],
         "additionalProperties": false
       }
     },
@@ -127,23 +361,55 @@
       "parameters": {
         "type": "object",
         "properties": {
-          "quest_id": { "type": "string", "description": "可选关联议题 ID。", "maxLength": 100 },
-          "title": { "type": "string", "description": "提案标题（≤200 字）。", "maxLength": 200 },
-          "diff": { "type": "string", "description": "diff 或待采纳内容正文（≤8000 字），签名前经 DLP 检查。", "maxLength": 8000 },
-          "source": { "type": "string", "description": "可选来源说明/成员 ID。", "maxLength": 120 },
-          "artifact_id": { "type": "string", "description": "可选关联已发布产物 ID。", "maxLength": 120 },
+          "quest_id": {
+            "type": "string",
+            "description": "可选关联议题 ID。",
+            "maxLength": 100
+          },
+          "title": {
+            "type": "string",
+            "description": "提案标题（≤200 字）。",
+            "maxLength": 200
+          },
+          "diff": {
+            "type": "string",
+            "description": "diff 或待采纳内容正文（≤8000 字），签名前经 DLP 检查。",
+            "maxLength": 8000
+          },
+          "source": {
+            "type": "string",
+            "description": "可选来源说明/成员 ID。",
+            "maxLength": 120
+          },
+          "artifact_id": {
+            "type": "string",
+            "description": "可选关联已发布产物 ID。",
+            "maxLength": 120
+          },
           "assertion_distribution": {
             "type": "object",
             "description": "可选断言分布计数。",
             "properties": {
-              "VERIFIED": { "type": "integer", "minimum": 0 },
-              "INFERRED": { "type": "integer", "minimum": 0 },
-              "SPECULATION": { "type": "integer", "minimum": 0 }
+              "VERIFIED": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "INFERRED": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "SPECULATION": {
+                "type": "integer",
+                "minimum": 0
+              }
             },
             "additionalProperties": false
           }
         },
-        "required": ["title", "diff"],
+        "required": [
+          "title",
+          "diff"
+        ],
         "additionalProperties": false
       }
     },
@@ -153,28 +419,122 @@
       "parameters": {
         "type": "object",
         "properties": {
-          "op": { "type": "string", "enum": ["l0", "get", "search", "put", "verify", "archive"], "description": "记忆操作。" },
-          "known_revision": { "type": "string", "description": "l0/get 可选：已知版本，未变化时返回 {unchanged:true}。", "maxLength": 100 },
-          "id": { "type": "string", "description": "get/archive 的卡片 ID。", "maxLength": 120 },
-          "query": { "type": "string", "description": "search 查询词。", "maxLength": 500 },
-          "subject_key": { "type": "string", "description": "put 全局主题键。", "maxLength": 200 },
-          "text": { "type": "string", "description": "put 卡片正文（≤400 字）。", "maxLength": 400 },
-          "applies_when": { "type": "string", "description": "put 适用前提（必填非空）。", "maxLength": 400 },
-          "not_for": { "type": "string", "description": "put 失效边界（必填非空）。", "maxLength": 400 },
-          "supersedes": { "type": "string", "description": "put 可选：替代的已 verified 卡片 ID。", "maxLength": 120 },
-          "card_id": { "type": "string", "description": "verify 的卡片 ID。", "maxLength": 120 },
-          "quest_id": { "type": "string", "description": "verify 可选关联议题 ID。", "maxLength": 100 },
-          "type": { "type": "string", "enum": ["test_run", "repro_log"], "description": "verify 回执类型（human_signoff 不可由工具触发）。" },
-          "test_names": { "type": "array", "items": { "type": "string" }, "description": "test_run 测试名列表。" },
-          "exit_code": { "type": "integer", "description": "test_run 退出码，需为 0。" },
-          "rerun_command": { "type": "string", "description": "test_run 可复跑命令。", "maxLength": 500 },
-          "log_digest": { "type": "string", "description": "test_run 日志摘要（64 位十六进制）。", "maxLength": 64 },
-          "steps": { "type": "array", "items": { "type": "string" }, "description": "repro_log 复现步骤。" },
-          "observation_digest": { "type": "string", "description": "repro_log 观测摘要（64 位十六进制）。", "maxLength": 64 },
-          "artifact_hash": { "type": "string", "description": "verify 产物哈希（64 位十六进制）。", "maxLength": 64 },
-          "receipt": { "type": "object", "description": "可选：由其他成员签名的 verification_receipt 对象（human_signoff 会被拒绝）。" }
+          "op": {
+            "type": "string",
+            "enum": [
+              "l0",
+              "get",
+              "search",
+              "put",
+              "verify",
+              "archive"
+            ],
+            "description": "记忆操作。"
+          },
+          "known_revision": {
+            "type": "string",
+            "description": "l0/get 可选：已知版本，未变化时返回 {unchanged:true}。",
+            "maxLength": 100
+          },
+          "id": {
+            "type": "string",
+            "description": "get/archive 的卡片 ID。",
+            "maxLength": 120
+          },
+          "query": {
+            "type": "string",
+            "description": "search 查询词。",
+            "maxLength": 500
+          },
+          "subject_key": {
+            "type": "string",
+            "description": "put 全局主题键。",
+            "maxLength": 200
+          },
+          "text": {
+            "type": "string",
+            "description": "put 卡片正文（≤400 字）。",
+            "maxLength": 400
+          },
+          "applies_when": {
+            "type": "string",
+            "description": "put 适用前提（必填非空）。",
+            "maxLength": 400
+          },
+          "not_for": {
+            "type": "string",
+            "description": "put 失效边界（必填非空）。",
+            "maxLength": 400
+          },
+          "supersedes": {
+            "type": "string",
+            "description": "put 可选：替代的已 verified 卡片 ID。",
+            "maxLength": 120
+          },
+          "card_id": {
+            "type": "string",
+            "description": "verify 的卡片 ID。",
+            "maxLength": 120
+          },
+          "quest_id": {
+            "type": "string",
+            "description": "verify 可选关联议题 ID。",
+            "maxLength": 100
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "test_run",
+              "repro_log"
+            ],
+            "description": "verify 回执类型（human_signoff 不可由工具触发）。"
+          },
+          "test_names": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "test_run 测试名列表。"
+          },
+          "exit_code": {
+            "type": "integer",
+            "description": "test_run 退出码，需为 0。"
+          },
+          "rerun_command": {
+            "type": "string",
+            "description": "test_run 可复跑命令。",
+            "maxLength": 500
+          },
+          "log_digest": {
+            "type": "string",
+            "description": "test_run 日志摘要（64 位十六进制）。",
+            "maxLength": 64
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "repro_log 复现步骤。"
+          },
+          "observation_digest": {
+            "type": "string",
+            "description": "repro_log 观测摘要（64 位十六进制）。",
+            "maxLength": 64
+          },
+          "artifact_hash": {
+            "type": "string",
+            "description": "verify 产物哈希（64 位十六进制）。",
+            "maxLength": 64
+          },
+          "receipt": {
+            "type": "object",
+            "description": "可选：由其他成员签名的 verification_receipt 对象（human_signoff 会被拒绝）。"
+          }
         },
-        "required": ["op"],
+        "required": [
+          "op"
+        ],
         "additionalProperties": false
       }
     }

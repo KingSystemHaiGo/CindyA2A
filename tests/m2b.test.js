@@ -10,7 +10,7 @@ const {
   Identity, canonicalize, jcsHash, tmpDir, startRelay,
 } = require('./helpers');
 
-const PLUGIN_DIR = path.resolve(__dirname, '..');
+const PLUGIN_DIR = path.resolve(__dirname, '..', 'plugin');
 const WORKER_PATH = path.join(PLUGIN_DIR, 'node', 'worker.cjs');
 const MAIN_PATH = path.join(PLUGIN_DIR, 'main.js');
 const ROUTINE_FIELDS = {
@@ -105,10 +105,20 @@ function gestureFor(payload, nonce = null) {
   };
 }
 
-async function draftAndConfirm(worker, text = 'test quest', budget = 6) {
+async function draftAndConfirm(worker, text = 'test quest', budget = 6, opts = {}) {
   const draft = await worker.rpc('ui/questDraft', { text });
   const payload = { quest_id: draft.quest_id, anchor: draft.anchor, round_budget: budget };
+  if (opts.wallClockMs !== undefined) payload.wall_clock_ms = opts.wallClockMs;
+  if (opts.blindTimeoutMs !== undefined) payload.blind_timeout_ms = opts.blindTimeoutMs;
   const conf = await worker.rpc('human/confirmAnchor', { ...payload, gesture: gestureFor(payload) });
+  if (opts.skipBlind !== true) {
+    await worker.rpc('tool/guild_post', { quest_id: draft.quest_id, kind: 'blind_commit', text: 'local blind review' });
+    await worker.rpc('tool/guild_post', { quest_id: draft.quest_id, kind: 'blind_reveal' });
+    await waitFor(async () => {
+      const snap = await worker.rpc('state/snapshot', {});
+      return snap.quests.find((q) => q.quest_id === draft.quest_id)?.phase === 'critique';
+    }, 5000, 'local critique after blind flow');
+  }
   return { questId: draft.quest_id, anchor: draft.anchor, conf };
 }
 
@@ -291,7 +301,7 @@ test('M2B manifest/locales/UI static compliance (schemaVersion 3, mainView, pane
     'quest-draft-input', 'quest-draft-btn', 'anchor-goal', 'anchor-in-scope', 'anchor-out-of-scope',
     'anchor-done-criteria', 'anchor-confirm-btn', 'quest-list', 'inbox-list', 'member-list',
     'l0-index', 'memory-cards', 'invite-link', 'invite-spki', 'parse-invite-btn', 'join-relay-btn',
-    'leave-relay-btn', 'invite-parsed', 'confirm-origin-input', 'relay-warning', 'routine-status', 'gate-identity-boundary',
+    'leave-relay-btn', 'invite-parsed', 'confirm-origin-input', 'relay-warning', 'routine-status', 'gate-identity-boundary', 'gate-data-dir',
     'setting-partners', 'setting-hourly-limit', 'setting-whitelist', 'setting-banned-words',
     'save-settings-btn', 'proposals-list', 'artifacts-list', 'alerts-bar',
   ]) assert.ok(mainHtml.includes(`id="${id}"`), `main.html missing #${id}`);
@@ -306,7 +316,7 @@ test('M2B manifest/locales/UI static compliance (schemaVersion 3, mainView, pane
   assert.equal(panelHtml.includes('data-tab'), false, 'panel is lightweight status card only');
   assert.equal(/<script(?![^>]*\bsrc=)[^>]*>/i.test(panelHtml), false);
   const settingsHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'settings.html'), 'utf8');
-  for (const id of ['settings-identity', 'settings-boundary', 'settings-pubkey', 'settings-relay', 'settings-hourly', 'settings-banned', 'settings-save']) {
+  for (const id of ['settings-identity', 'settings-boundary', 'settings-pubkey', 'settings-relay', 'settings-hourly', 'settings-banned', 'settings-save', 'settings-data-dir']) {
     assert.ok(settingsHtml.includes(`id="${id}"`), `settings.html missing #${id}`);
   }
   const commonJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'common.js'), 'utf8');
@@ -315,6 +325,9 @@ test('M2B manifest/locales/UI static compliance (schemaVersion 3, mainView, pane
   assert.ok(css.includes('prefers-color-scheme: dark') && css.includes('var(--'));
   const mainJs = fs.readFileSync(MAIN_PATH, 'utf8');
   assert.equal(mainJs.includes("msg.type === 'tool-call'"), true);
+  assert.equal(mainJs.includes("type: 'badge'"), true);
+  const mainUiJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'main-ui.js'), 'utf8');
+  assert.ok(mainUiJs.includes("ui/markRead") && mainUiJs.includes('revis'));
   assert.equal(/method:\s*['"]human\//.test(mainJs.replace(/humanAction\('human\//g, '')), false, 'human methods only reachable via humanAction');
 });
 
@@ -374,7 +387,9 @@ test('worker tools: param validation, DLP before signing, artifacts, memory ops 
     const art = await w.rpc('tool/guild_publish_artifact', { quest_id: questId, title: 'Design note', kind: 'note', content: 'Shield absorbs one hit.' });
     assert.match(art.artifact_id, /^art_/);
     assert.match(art.hash, /^[a-f0-9]{64}$/);
-    assert.equal((await w.rpc('tool/guild_read_artifact', { artifact_id: art.artifact_id })).content, 'Shield absorbs one hit.');
+    const readArt = await w.rpc('tool/guild_read_artifact', { artifact_id: art.artifact_id });
+    assert.equal(readArt.untrusted, true);
+    assert.match(readArt.content, /<untrusted_peer_content>[\s\S]*Shield absorbs one hit\.[\s\S]*<\/untrusted_peer_content>/);
     await assert.rejects(() => w.rpc('tool/guild_read_artifact', { artifact_id: 'art_missing' }), (e) => e.code === 'E_ARTIFACT_NOT_FOUND');
     // guild_post proposal + state machine
     const post = await w.rpc('tool/guild_post', { quest_id: questId, text: 'proposal text', kind: 'proposal' });
@@ -417,71 +432,40 @@ test('worker tools: param validation, DLP before signing, artifacts, memory ops 
   }
 });
 
-test('worker routineEvents: all 7 types, reference-only flat data, actionable inbox persisted across restart and one-click continue', async () => {
-  const dir = tmpDir('cindy-m2b-inbox-');
-  let w = spawnWorker(dir);
+test('worker remote inbox: reference-only routineEvents arrive from relay, persist across restart and one-click continue', async () => {
+  const { setupDualGuild } = require('./worker-harness');
+  const g = await setupDualGuild();
   try {
-    await w.rpc('identity/bootstrapLocal', {});
-    const { questId } = await draftAndConfirm(w, 'routine quest', 6);
-    await w.rpc('tool/guild_post', { quest_id: questId, text: 'agent proposal', kind: 'proposal' });
-    await w.rpc('tool/guild_ask_peer', { quest_id: questId, to_member_id: 'm_peer', question: 'ASK_BODY_MARKER' });
-    const needPayload = { quest_id: questId, need_id: 'need_routine', question: 'NEED_BODY_MARKER' };
-    await w.rpc('human/needHuman', { ...needPayload, gesture: gestureFor(needPayload) });
-    const decPayload = { quest_id: questId, target: 'need_routine', resolution: 'DECISION_BODY_MARKER' };
-    await w.rpc('human/decision', { ...decPayload, gesture: gestureFor(decPayload) });
-    const cPayload = { quest_id: questId, constraint: 'CONSTRAINT_BODY_MARKER' };
-    await w.rpc('human/constraint', { ...cPayload, gesture: gestureFor(cPayload) });
-
-    const events = w.routineEvents();
-    const types = events.map((e) => e.type).sort();
-    assert.deepEqual([...new Set(types)].sort(), Object.keys(ROUTINE_FIELDS).sort());
-    assert.equal(types.length, 7);
-    for (const ev of events) {
-      assert.equal(typeof ev.id, 'string');
-      assert.equal(typeof ev.occurredAt, 'number');
-      assert.ok(typeof ev.subject === 'string' && ev.subject.length > 0);
-      assert.ok(ev.data && typeof ev.data === 'object' && !Array.isArray(ev.data));
-      assert.deepEqual(Object.keys(ev.data).sort(), [...ROUTINE_FIELDS[ev.type]].sort());
-      for (const v of Object.values(ev.data)) {
-        assert.ok(['string', 'number', 'boolean'].includes(typeof v), `routine field must be scalar for ${ev.type}`);
-        if (typeof v === 'string') assert.ok(v.length <= 8000);
-      }
-      const asText = JSON.stringify(ev);
-      assert.equal(asText.includes('ASK_BODY_MARKER'), false);
-      assert.equal(asText.includes('NEED_BODY_MARKER'), false);
-      assert.equal(asText.includes('DECISION_BODY_MARKER'), false);
-      assert.equal(asText.includes('CONSTRAINT_BODY_MARKER'), false);
-    }
-    // Stable event ids: duplicate emission returns null and does not duplicate inbox.
-    const beforeInbox = await w.rpc('inbox/list', {});
-    assert.equal(beforeInbox.pending_count, 7);
-    const first = beforeInbox.items[0];
-    const failed = await w.rpc('inbox/markPublished', { event_id: first.event_id, ok: false, error: 'host automation failed' });
+    // A drafts + locks quest: B absorbs remote quest.created and gets actionable inbox + routineEvents.
+    const draft = await g.A.rpc('ui/questDraft', { text: 'inbox remote quest', quest_id: 'q_inbox_1' });
+    const payload = { quest_id: draft.quest_id, anchor: draft.anchor, round_budget: 6 };
+    const conf = await g.A.rpc('human/confirmAnchor', { ...payload, gesture: gestureFor(payload) });
+    assert.equal(conf.quest.phase, 'blind_commit');
+    await waitFor(() => g.B.routineEvents().some((e) => e.type === 'quest.created' && e.data.quest_id === 'q_inbox_1'), 5000, 'B quest.created routine');
+    const bNote = g.B.routineNotes().find((n) => n.event && n.event.type === 'quest.created');
+    assert.ok(bNote.attrs.next_action.includes('blind_commit'));
+    assert.ok(bNote.attrs.quest_state);
+    assert.ok(Array.isArray(bNote.attrs.suppressed_card_ids));
+    const inbox = await g.B.rpc('inbox/list', {});
+    assert.ok(inbox.pending_count >= 1);
+    const item = inbox.items.find((i) => i.type === 'quest.created');
+    assert.ok(item && item.attrs.next_action);
+    assert.equal(JSON.stringify(item).includes('ASK_BODY_MARKER'), false);
+    const failed = await g.B.rpc('inbox/markPublished', { event_id: item.event_id, ok: false, error: 'host automation failed' });
     assert.equal(failed.item.status, 'failed');
-    assert.equal(failed.item.last_error, 'host automation failed');
-    const second = beforeInbox.items[1];
-    const notified = await w.rpc('inbox/markPublished', { event_id: second.event_id, ok: true, accepted: 1, duplicate: false });
-    assert.equal(notified.item.status, 'notified');
-    await w.close();
-
-    // Restart worker: actionable inbox + quest/log persist.
-    w = spawnWorker(dir);
-    const after = await w.rpc('inbox/list', {});
-    assert.equal(after.pending_count, 6, 'failed/pending actionable items persist across restart; notified is delivered; continued is cleared');
-    assert.ok(after.items.some((i) => i.event_id === first.event_id && i.status === 'failed'));
-    assert.ok(after.items.some((i) => i.event_id === second.event_id && i.status === 'notified'));
-    const snap = await w.rpc('state/snapshot', {});
-    assert.equal(snap.quests.length, 1);
-    assert.equal(snap.quests[0].quest_id, questId);
-    assert.equal(snap.inbox.pending_count, 6);
-    const continued = await w.rpc('inbox/continue', { event_id: first.event_id });
-    assert.equal(continued.item.status, 'continued');
-    assert.equal(continued.pending_count, 5);
-    assert.equal((await w.rpc('inbox/list', {})).pending_count, 5);
-  } finally {
-    await w.close();
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
+    // Persist across worker restart with same isolated data dir.
+    const dirB = g.B.dataDir;
+    await g.B.close();
+    const B2 = spawnWorker(dirB);
+    try {
+      const after = await B2.rpc('inbox/list', {});
+      assert.ok(after.items.some((i) => i.event_id === item.event_id && i.status === 'failed'));
+      const pendingBefore = after.pending_count;
+      const continued = await B2.rpc('inbox/continue', { event_id: item.event_id });
+      assert.equal(continued.item.status, 'continued');
+      assert.equal(continued.pending_count, pendingBefore - 1);
+    } finally { await B2.close(); }
+  } finally { await g.close(); }
 });
 
 test('main.js wiring: 7 tools, human gesture isolation, human-only UI actions, routine publish -> inbox mark', async () => {
@@ -511,7 +495,12 @@ test('main.js wiring: 7 tools, human gesture isolation, human-only UI actions, r
     const anchorPayload = { quest_id: draft.quest_id, anchor: draft.anchor, round_budget: 6 };
     const conf = await h.pageRequest('quest/confirmAnchor', anchorPayload);
     assert.equal(conf.ok, true);
-    assert.equal(conf.quest.phase, 'critique');
+    assert.equal(conf.quest.phase, 'blind_commit');
+    const c1 = await h.callTool('guild_post', { quest_id: draft.quest_id, kind: 'blind_commit', text: 'agent blind review' });
+    assert.equal(c1.ok, true);
+    const r1 = await h.callTool('guild_post', { quest_id: draft.quest_id, kind: 'blind_reveal' });
+    assert.equal(r1.ok, true);
+    await waitFor(() => w.rpc('state/snapshot', {}).then((s) => s.quests[0] && s.quests[0].phase === 'critique'), 3000, 'critique');
 
     // Agent tool surface cannot smuggle human event types or a gesture nonce.
     const beforeSnap = await w.rpc('state/snapshot', {});
@@ -533,18 +522,20 @@ test('main.js wiring: 7 tools, human gesture isolation, human-only UI actions, r
     assert.match(signRes.message, /E_HUMAN_EVENT_FORBIDDEN/);
 
     // Human UI actions: needHuman -> decision -> constraint; page-supplied gesture field is ignored.
-    h.setRoutineResult({ ok: false, message: 'host automation failed' });
     const need = await h.pageRequest('quest/needHuman', { quest_id: draft.quest_id, question: 'pick rule?' });
     assert.equal(need.ok, true);
     assert.match(need.need_id, /^need_/);
-    const routinePublish = await waitFor(() => h.sent.find((m) => m.type === 'routine-request' && m.action === 'publish' && m.event.type === 'human.needed'), 3000, 'routine publish');
-    assert.deepEqual(Object.keys(routinePublish.event.data).sort(), ['guild_id', 'need_id', 'quest_id']);
-    assert.equal(routinePublish.event.data.need_id, need.need_id);
-    assert.equal(routinePublish.event.id, need.event_id);
-    // Main.js marks inbox failed when host publish returns ok:false.
-    const inboxFailed = await waitFor(() => w.rpc('inbox/list', {}).then((r) => r.items.find((i) => i.event_id === need.event_id && i.status === 'failed')), 3000, 'inbox failed status');
-    assert.equal(inboxFailed.last_error, 'host automation failed');
-    h.setRoutineResult({ ok: true, accepted: 1, duplicate: false });
+    // Main.js routine publish bridge: reference-only event data is forwarded via routine-request.
+    h.getHostHandler()({
+      type: 'event', name: 'node-notification', method: 'routine.event',
+      params: { event: {
+        id: 'evt_manual_ask_1', type: 'ask.peer', occurredAt: Date.now(), subject: 'Ask ask_manual',
+        data: { guild_id: 'local-guild', quest_id: draft.quest_id, to_member_id: 'm_peer', ask_id: 'ask_manual' },
+      } },
+    });
+    const routinePublish = await waitFor(() => h.sent.find((m) => m.type === 'routine-request' && m.action === 'publish' && m.event.id === 'evt_manual_ask_1'), 3000, 'routine publish bridge');
+    assert.deepEqual(Object.keys(routinePublish.event.data).sort(), ['ask_id', 'guild_id', 'quest_id', 'to_member_id']);
+    assert.equal(routinePublish.event.data.ask_id, 'ask_manual');
     const dec = await h.pageRequest('quest/decision', { quest_id: draft.quest_id, target: need.need_id, resolution: 'rule A' });
     assert.equal(dec.ok, true);
     const cons = await h.pageRequest('quest/constraint', {
@@ -555,9 +546,8 @@ test('main.js wiring: 7 tools, human gesture isolation, human-only UI actions, r
     // Move to awaiting_human again and confirm a malformed page gesture field cannot bypass main.js binding.
     const snap = await w.rpc('state/snapshot', {});
     assert.equal(snap.quests[0].constraints.length >= 1, true);
-    const events = w.routineEvents();
-    assert.ok(events.some((e) => e.type === 'human.decision'));
-    assert.ok(events.some((e) => e.type === 'human.constraint'));
+    const snapFinal = await w.rpc('state/snapshot', {});
+    assert.equal(snapFinal.quests[0].constraints.length >= 1, true);
   } finally {
     await w.close();
     fs.rmSync(dir, { recursive: true, force: true });

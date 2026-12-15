@@ -103,6 +103,7 @@
       ? (zh ? '当前固定中继：' : 'Pinned relay: ') + conn.relay_origin + (conn.spki_fingerprint ? ' · SPKI ' + conn.spki_fingerprint : '')
       : T.relayNotPinned;
     $('gate-identity-boundary').textContent = (zh ? '身份密钥托管：' : 'Identity key storage: ') + (id.source || '-') + (id.boundary ? ' · ' + id.boundary : '');
+    $('gate-data-dir').textContent = (zh ? '实例数据目录：' : 'Instance data dir: ') + ((snap.meta && snap.meta.data_dir) || '-');
   }
 
   function renderMembers(snap) {
@@ -131,12 +132,18 @@
       card.appendChild(U.el('h3', { text: q.quest_id + ' · ' + q.phase + (q.stage ? ' / ' + q.stage : '') }));
       card.appendChild(U.el('div', { className: 'status-strip' }, [
         U.el('span', { className: 'pill', text: (zh ? '轮次 ' : 'Round ') + q.rounds_used + '/' + q.round_budget }),
-        U.el('span', { className: 'pill', text: (zh ? '盲提交 ' : 'Commits ') + q.commits_count }),
+        U.el('span', { className: 'pill', text: (zh ? '盲提交 ' : 'Commits ') + q.commits_count + ' · ' + (zh ? '揭示 ' : 'Reveals ') + q.reveals_count + ' / ' + ((q.participants || []).length || '-') }),
+        U.el('span', { className: 'pill', text: (zh ? '截止 ' : 'Deadline ') + (q.deadline_at ? new Date(q.deadline_at).toLocaleTimeString() : '-') }),
         U.el('span', { className: 'pill', text: (zh ? '发言人位 ' : 'Next speaker ') + (q.next_member || '-') }),
       ]));
       if (q.anchor) {
         card.appendChild(U.el('p', { className: 'muted', text: (zh ? '锚点：' : 'Anchor: ') + q.anchor.goal + ' | ' + q.anchor.done_criteria }));
       }
+      if (q.claims && q.claims.length) {
+        var dist = q.assertion_summary || {};
+        card.appendChild(U.el('p', { className: 'muted', text: (zh ? '断言分布 V/I/S：' : 'Claims V/I/S: ') + (dist.VERIFIED || 0) + '/' + (dist.INFERRED || 0) + '/' + (dist.SPECULATION || 0) }));
+      }
+      if (q.epoch_id) card.appendChild(U.el('p', { className: 'muted', text: 'L0 Epoch: ' + q.epoch_id + (q.wall_clock_expired ? ' · wall-clock expired' : '') }));
       var needs = q.needs_human || [];
       needs.forEach(function (n) {
         var resolved = !!n.resolved;
@@ -221,7 +228,12 @@
       ]));
       card.appendChild(U.el('p', { text: c.text }));
       card.appendChild(U.el('p', { className: 'muted', text: 'applies_when: ' + c.applies_when + ' | not_for: ' + c.not_for }));
-      card.appendChild(U.el('p', { className: 'muted', text: 'id: ' + c.id + ' · rev ' + c.revision + (c.archived ? ' · L2 archived (read-only)' : '') }));
+      if (c.status === 'conflict') {
+        card.appendChild(U.el('p', { className: 'muted', text: zh ? '冲突待人类裁决：同 subject_key 存在不同已验证内容（已追加 suppression delta，读取层拒读）' : 'Conflict pending human adjudication: different verified content for the same subject_key (suppression delta appended; reads refused).' }));
+      } else if (c.suppressed) {
+        card.appendChild(U.el('p', { className: 'muted', text: zh ? '已失效/被替代（suppression）' : 'Suppressed / superseded' }));
+      }
+      card.appendChild(U.el('p', { className: 'muted', text: 'id: ' + c.id + ' · rev ' + c.revision + (c.supersedes ? ' · supersedes ' + c.supersedes : '') + (c.archived ? ' · L2 archived (read-only)' : '') }));
       if (c.receipt) {
         card.appendChild(U.el('p', { className: 'muted', text: (zh ? '回执：' : 'Receipt: ') + c.receipt.type + ' · ' + (c.receipt.rerun_command || '') + ' · ' + (c.receipt.test_names ? c.receipt.test_names.join(',') : '') }));
       }
@@ -247,6 +259,20 @@
       $('setting-cooldown').value = s.cooldownMs;
       $('setting-whitelist').value = (s.readOnlyWhitelist || []).join('\n');
       $('setting-banned-words').value = (s.bannedWords || []).join('\n');
+      $('setting-wall-clock').value = s.wallClockMs || 1800000;
+      $('setting-blind-timeout').value = s.blindTimeoutMs || 600000;
+    }
+    if (!currentDraft) {
+      var draftQuest = (snap.quests || []).find(function (q) { return q.phase === 'anchor_draft' && q.draft; });
+      if (draftQuest) {
+        currentDraft = { quest_id: draftQuest.quest_id, anchor: draftQuest.draft };
+        var a = draftQuest.draft;
+        $('anchor-goal').value = a.goal || '';
+        $('anchor-in-scope').value = a.in_scope || '';
+        $('anchor-out-of-scope').value = a.out_of_scope || '';
+        $('anchor-done-criteria').value = a.done_criteria || '';
+        $('anchor-form').classList.remove('hidden');
+      }
     }
     var root = $('proposals-list');
     root.innerHTML = '';
@@ -335,7 +361,8 @@
         done_criteria: $('anchor-done-criteria').value.trim(),
       };
       var budget = Number($('round-budget').value || 6);
-      U.request('quest/confirmAnchor', { quest_id: currentDraft.quest_id, anchor: anchor, round_budget: budget }).then(function () {
+      var wallClockMs = Number($('anchor-wall-clock-min').value || 30) * 60000;
+      U.request('quest/confirmAnchor', { quest_id: currentDraft.quest_id, anchor: anchor, round_budget: budget, wall_clock_ms: wallClockMs }).then(function () {
         currentDraft = null;
         $('anchor-form').classList.add('hidden');
       }).catch(showError);
@@ -376,14 +403,23 @@
         cooldownMs: Number($('setting-cooldown').value),
         readOnlyWhitelist: $('setting-whitelist').value.split('\n').map(function (x) { return x.trim(); }).filter(Boolean),
         bannedWords: $('setting-banned-words').value.split('\n').map(function (x) { return x.trim(); }).filter(Boolean),
+        wallClockMs: Number($('setting-wall-clock').value),
+        blindTimeoutMs: Number($('setting-blind-timeout').value),
       };
       U.request('settings/save', payload).then(function () { settingsDirty = false; }).catch(showError);
     });
-    ['setting-partners', 'setting-hourly-limit', 'setting-cooldown', 'setting-whitelist', 'setting-banned-words'].forEach(function (id) {
+    ['setting-partners', 'setting-hourly-limit', 'setting-cooldown', 'setting-whitelist', 'setting-banned-words', 'setting-wall-clock', 'setting-blind-timeout'].forEach(function (id) {
       $(id).addEventListener('input', function () { settingsDirty = true; });
     });
     U.onError(showError);
     U.onState(function (msg) { render(msg); });
+    var markRead = function () {
+      if (document.visibilityState === 'hidden') return;
+      U.request('ui/markRead', {}).catch(function () {});
+    };
+    window.addEventListener('focus', markRead);
+    document.addEventListener('visibilitychange', markRead);
+    setTimeout(markRead, 300);
   }
 
   applyI18n();

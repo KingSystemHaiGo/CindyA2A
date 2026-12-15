@@ -2,8 +2,8 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const core = require('../node/index');
-const { createRelay } = require('../../relay/relay');
+const core = require('../plugin/node/index');
+const { createRelay } = require('../relay/relay');
 
 function tmpDir(prefix = 'cindy-a2a-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
