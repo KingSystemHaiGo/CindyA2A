@@ -1,0 +1,15 @@
+{
+  "name": "cindy-a2a",
+  "version": "2.0.0",
+  "private": true,
+  "description": "CindyA2A 伙伴公会: P1 realtime sync relay + core protocol/security engine (M2A)",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test plugin/tests/core-crypto.test.js plugin/tests/origin-dlp.test.js plugin/tests/terminology.test.js plugin/tests/relay.test.js plugin/tests/engine.test.js",
+    "test:relay": "node --test plugin/tests/relay.test.js",
+    "start:relay": "node relay/relay.js"
+  }
+}

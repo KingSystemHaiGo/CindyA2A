@@ -1,0 +1,94 @@
+# CindyA2A 伙伴公会 — M2A（中继 + 核心协议与安全引擎）
+
+本仓库对应已封板的《CindyA2A 伙伴公会 P1+P2 技术契约 v2.0（终稿）》（`docs/spec-v2.0.md`）中的 **M2A** 范围：仓库初始化、极简自托管实时中继、插件核心协议/安全引擎与全套自动化测试。本步不包含前端面板与 Forge 打包（留给 M2B）。
+
+## 目录结构
+
+```text
+CindyA2A/
+├─ docs/
+│  └─ spec-v2.0.md                 # 封板终稿全文
+├─ relay/
+│  └─ relay.js                     # 单脚本自托管实时中继（RFC6455 + HTTP/TLS + /healthz + JSONL WAL）
+├─ plugin/
+│  ├─ lib/
+│  │  ├─ jcs.js                    # JCS 确定性规范化与 sha256
+│  │  ├─ identity.js               # Ed25519 零手填密钥、域分离、signEvent 收口、人类手势 nonce
+│  │  ├─ origin-validator.js       # 动态 origin 校验（ws 私网/回环、wss SPKI 指纹、禁元数据/链路本地/组播）
+│  │  ├─ invite.js                 # 邀请链接本地解析（fragment 携带一次性 token）
+│  │  ├─ ws-client.js              # 零依赖 RFC6455 客户端 + SPKI 固定 + 禁重定向/DNS 重绑定校验
+│  │  ├─ signed-log.js             # Local-First 签名追加日志、gap_detected、equivocation、seen_heads、日志包
+│  │  ├─ relay-ws-transport.js     # TransportAdapter：RelayWsTransport
+│  │  ├─ loopback-transport.js     # TransportAdapter：LoopbackTransport（测试/协议解耦）
+│  │  ├─ sync-engine.js            # 断线游标补齐、outbox、冲突双证拉取、WITHHOLD_SUSPECT 修复
+│  │  ├─ dlp.js                    # Egress DLP（归一化/解码/高熵豁免/分片复检）
+│  │  ├─ quarantine.js             # Ingress Quarantine
+│  │  ├─ governor.js               # 配额/冷却/因果深度/idle_suspect→AFK/法定人数
+│  │  ├─ state-machine.js          # P2 状态机 reducer（盲审、沙漏三段、人类干预）
+│  │  ├─ assertions.js             # 三级断言硬校验
+│  │  ├─ receipts.js               # verification_receipt 绑定校验与双轨晋升
+│  │  └─ memory.js                 # L0/L1/L2 原子记忆、Epoch 冻结、suppression delta
+│  ├─ node/
+│  │  ├─ identity-store.js         # 宿主 /secrets 优先，回落 Worker 私有 0600 文件
+│  │  └─ index.js                  # Node 侧核心聚合导出
+│  └─ tests/                       # node:test 自动化测试（含红队反例）
+├─ package.json                    # 根级统一 `npm test`
+└─ README.md
+```
+
+## 运行
+
+要求 Node.js ≥ 22（本仓库在 Node v25.9.0 实跑），**零外部运行时依赖**。
+
+```bash
+# 统一测试入口
+npm test
+
+# 仅中继集成测试
+npm run test:relay
+
+# 启动中继（局域网明文，仅字面量私网/回环 IP）
+node relay/relay.js --host 0.0.0.0 --port 8787 --data-dir ./.relay-data
+
+# 启动中继（公网 TLS / 反代场景）
+node relay/relay.js --host 0.0.0.0 --port 8787 --tls-cert cert.pem --tls-key key.pem --data-dir ./.relay-data
+```
+
+中继启动时打印 `admin_token`。用一次性 token 邀请成员：
+
+```bash
+curl -X POST http://127.0.0.1:8787/admin/token \
+  -H "x-admin-token: <admin_token>" -H "content-type: application/json" \
+  -d '{"member_id":"m_xxx","ttl_ms":86400000}'
+# 邀请链接：http(s)://<relay>/j/<guild_fp>#<join_token>
+# 仅在插件 Gate & Adopt 中解析，不打开中继网页
+```
+
+## 关键设计取舍
+
+1. **中继单脚本、零外部依赖**：`relay/relay.js` 自带最小 RFC6455 帧解析与内联 Ed25519 验签，不 require `plugin/`，可单独拷走部署。持久化为追加 JSONL WAL（`fs.appendFileSync` 同步顺序写入）；零数据库，单进程。`join_token` 只存 sha256 哈希，首次 `hello` 消费时先写 WAL `token_consumed` 再更新内存，一次性/24h 过期/吊销；会话重连使用哈希持久化的 session token + challenge 签名。
+2. **中继零信任与双证透传**：中继只接受已签名且验签通过的事件；按 `(member_id, seq)` 幂等去重，重复返回 `duplicate`；同 `seq` 不同内容不覆盖、不裁决，两份都写入流并广播，`ack` 返回 `conflict`。客户端不轻信口头 `CONFLICT`，同步引擎会把两份已签名事件都交给本地日志落盘为 `equivocation` 证据并冻结。
+3. **零依赖 RFC6455 客户端**：`ws-client.js` 自行实现握手、掩码帧、ping/pong/close，并在 TLS 连接上先校验 SPKI SHA-256 指纹再发 HTTP Upgrade；不实现重定向（3xx 直接拒），DNS 只解析一次且每个地址都经过禁用地址校验，连接直接指向已校验 IP，防 DNS rebinding。
+4. **签名能力严格收口**：`Identity` 没有任何 `signRaw/signDigest/signBytes` 方法，只暴露域分离的 `signHelloChallenge` / `signReceipt` / `signBundle` / `signEvent`。`signEvent` 依次做类型白名单、结构化字段校验（拒绝 Buffer/Uint8Array 以及 `raw`/`digest` 等字段）、DLP（签名即加密前）、JCS、域前缀再签名；`Agent` 表面通过 `signEventAsAgent` 硬拒绝 `human_*`。人类事件必须消耗 `mainView` 签发、绑定 `payload_hash` 的一次性 nonce。
+5. **events 链与游标**：`event_id = sha256(guild_id|member_id|seq|content_hash)`；`prev_hash` 链接上一事件 `event_id`（seq 1 为 64 个 `0`）；`gap_detected` 由缺失区间实时计算并显式暴露；离线日志包 `exportBundle/importBundle` 带签名信封，逐条验签/验链，导入顺序 admissions 优先、其余按 member/seq 排序。
+6. **`seen_heads` 防藏包**：事件携带本机已知 head 映射，收到后交叉比对，发现“别人见过、自己未见”即记录 `WITHHOLD_SUSPECT` 并调度 `pull` 修复；真实中继测试用可配置 `streamVisible` 模拟保留策略隐藏，验证 A 能检出 B 流被藏。
+7. **DLP 归一化/解码/高熵豁免**：NFKC、去零宽、空白/分隔符压缩、base64/hex/percent/HTML 实体/`\x`/`\u` 解码（递归 2 层）；对压缩后文本匹配禁用词，破解空格/连字符/零宽拆分；公开的 64 位 sha256 / 43 位 base64url 高熵标识在密钥启发式扫描中豁免，但显式密钥模式仍命中；`scanFragments` 对分片拼接复检。
+8. **中继限制**：默认每成员每分钟 120 次发布（可配）、最大帧 1 MiB、最大事件 128 KiB（可配），超限返回 `E_RATE_LIMITED (retryable)` 或 `E_FRAME_TOO_LARGE`。每流内存保留窗口默认 1 万条，超出只裁剪内存回放窗口（WAL 保留全量），旧缺口会以 `gap_detected` 暴露并可用签名日志包补齐。
+9. **P2 骨架无 UI 依赖**：状态机纯函数 `reduce(state,event)`；断言/回执/记忆/配额/隔离均为纯数据模块，可直接在 Node 单测驱动，M2B 只需接宿主工具与视图。
+
+## 自动化测试覆盖
+
+`npm test` 当前 **30/30 通过**，覆盖：
+
+- 双节点经真实本地中继收发 ≤2s、`/healthz`、WAL 中 token 只存哈希；
+- 断线 50 条事件重连按游标补齐 50/50，零丢包零重复、链与签名全通过；
+- 离线签名日志包导出/导入、重复导入幂等、篡改/改包签名拒绝、缺失区间 `gap_detected`；
+- `WITHHOLD_SUSPECT` 中继藏包检测、同 seq 双签名 `equivocation` 双证落盘冻结；
+- 伪造 `human.decision`、套签任意 digest、raw bytes、未授权 `human_*` 全拒；手势 nonce 一次性/绑定 payload_hash/过期；
+- 公网明文 `ws://`、云元数据 IP（含映射形式）、链路本地/组播全拒；wss 必须带 SPKI 指纹且 TLS 实连校验匹配/不匹配；
+- 一次性 token 重放、过期、吊销、公钥冲突全拒；入会公钥绑定、墓碑/吊销；
+- DLP 正反例（直写、零宽/全角/分隔符混淆、base64/percent/hex 解码、密钥模式、分片复检、高熵公开摘要豁免）；
+- 状态机 12/6 轮沙漏、收敛段新提案 `E_PHASE_CLOSED`、`pass` 不耗预算、预算耗尽转 `draft_report`、人类加轮一次；
+- 断言三级校验、回执绑定与双轨晋升、原子记忆 L0 2KB 溢出拒绝、Epoch 冻结与 suppression delta、`subject_key` 冲突、`supersedes`、L2 只读；
+- 配额/冷却/因果深度/idle_suspect→AFK/法定人数人工选项/Ingress Quarantine；
+- 术语扫描（全仓文本文件零违规）。
