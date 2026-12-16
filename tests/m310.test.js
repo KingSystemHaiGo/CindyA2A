@@ -105,7 +105,7 @@ test('v5 R5 identity attribution: no silent lcs[0] fallback, name/ID/host contex
     const hostArgPayload = { quest_id: 'q_attr', kind: 'proposal', text: 'spoof', __host_context: { companion_id: 'comp_a' } };
     assert.equal(hostArgPayload.__host_context.companion_id, 'comp_a');
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    for (let i = 0; i < 6; i++) { try { fs.rmSync(dir, { recursive: true, force: true }); break; } catch { await wait(80); } }
   }
 });
 
@@ -533,10 +533,63 @@ test('v5 UI suite: zero check cards/empty 3-step/editorial layout, live Markdown
       assert.ok(ov.sw <= ov.cw + 1, `panel overflow at ${w}px: ${ov.sw}/${ov.cw}`);
       assert.ok(ov.bodySw <= ov.cw + 1, `panel body overflow at ${w}px`);
     }
+    // 5. M3.9-fix regressions: settings has no single primary-partner picker; memory governance text cleaned; panel markdown list not diff.
+    await cdp.setViewport(1440, 900);
+    await cdp.navigate(`${origin}/main.html?demo=1&theme=dark&settings=1`);
+    await waitFor(async () => await cdp.evaluate(`!document.querySelector('#modal-settings').classList.contains('hidden') && document.querySelector('#group-profile-title').textContent.includes('本机外出伙伴与所属署名')`), 8000, 'settings modal with outbound group');
+    const settingsCheck = await cdp.evaluate(`(() => ({
+      cards: document.querySelectorAll('#modal-settings .companion-card').length,
+      oldText: /主名片|选择出战伙伴|出战伙伴/.test(document.querySelector('#modal-settings').textContent),
+      title: document.querySelector('#group-profile-title').textContent,
+      summary: document.querySelector('#settings-companion-picker').textContent,
+      passportBtn: !!document.querySelector('#open-passport-from-settings'),
+      attributionInput: !!document.querySelector('#settings-display-name')
+    }))()`);
+    assert.equal(settingsCheck.cards, 0, 'no single-select partner cards in settings');
+    assert.equal(settingsCheck.oldText, false, 'no primary-card wording remains');
+    assert.ok(settingsCheck.summary.includes('小栗') && settingsCheck.summary.includes('小爱'), 'outbound summary lists all approved partners');
+    assert.equal(settingsCheck.passportBtn && settingsCheck.attributionInput, true);
+    await cdp.navigate(`${origin}/main.html?demo=1&theme=light&view=memory`);
+    await waitFor(async () => await cdp.evaluate(`document.querySelector('#view-memory').classList.contains('active') && document.querySelectorAll('#memory-cards .memory-card-item').length >= 3`), 8000, 'memory governance demo');
+    const memCheck = await cdp.evaluate(`(() => {
+      const view = document.querySelector('#view-memory');
+      const t = view.innerText;
+      return {
+        rawIds: /quest_resolved|\bcounterexample\b|topic:|lc_demo_|pipe_demo_|q_shield|\bcompleted\b/.test(t),
+        rawAuthor: /作者\s+lc_|By\s+lc_/.test(t),
+        badgeCounts: Array.from(document.querySelectorAll('#memory-cards .memory-card-item')).map((c) => c.querySelectorAll('.memory-badges .badge').length),
+        primaryInCard: document.querySelectorAll('#memory-cards .card-actions button.primary').length,
+        confirmText: /确认存入经验/.test(view.innerText),
+        leftAligned: (() => { const b = document.querySelector('#memory-cards .memory-provenance-toggle'); const card = document.querySelector('#memory-cards .memory-card-item'); if (!b || !card) return true; const br = b.getBoundingClientRect(), cr = card.getBoundingClientRect(); return Math.abs(br.left - cr.left) <= 2; })()
+      };
+    })()`);
+    assert.equal(memCheck.rawIds, false, 'no raw English trigger/id leaks in governance UI');
+    assert.equal(memCheck.rawAuthor, false, 'partners shown by natural names, not raw member ids');
+    assert.ok(memCheck.badgeCounts.length >= 3 && memCheck.badgeCounts.every((n) => n === 1), 'exactly one clear badge per card');
+    assert.equal(memCheck.primaryInCard, 0, 'no black confirm-save primary button on already captured cards');
+    assert.equal(memCheck.confirmText, false);
+    assert.equal(memCheck.leftAligned, true, 'provenance toggle left-aligned');
+    // Panel ordinary markdown list must not be treated as a red diff block.
+    await cdp.setViewport(360, 900);
+    await cdp.navigate(`${origin}/panel.html?demo=1&theme=dark`);
+    await waitFor(async () => await cdp.evaluate(`document.querySelectorAll('#panel-topic-select option').length >= 2`), 7000, 'panel demo topics');
+    await cdp.evaluate(`(() => { const s = document.querySelector('#panel-topic-select'); s.value = 'q_boss'; s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+    await waitFor(async () => await cdp.evaluate(`!!document.querySelector('#panel-conclusion-diff .md-list')`), 5000, 'panel markdown list in conclusion preview');
+    const panelMd = await cdp.evaluate(`(() => {
+      const box = document.querySelector('#panel-conclusion-diff');
+      return {
+        diffBlocks: box.querySelectorAll('.md-diff-block').length,
+        raw: /##|\\*\\*/.test(box.textContent),
+        text: box.textContent
+      };
+    })()`);
+    assert.equal(panelMd.diffBlocks, 0, 'ordinary markdown list is not rendered as diff block');
+    assert.equal(panelMd.raw, false, 'no raw ## or ** leaked in panel markdown');
+    assert.ok(panelMd.text.includes('破盾') && panelMd.text.includes('2 秒易伤'));
   } finally {
     if (cdp) await cdp.close().catch(() => {});
     await bridge.close().catch(() => {});
     await worker.close().catch(() => {});
-    fs.rmSync(dir, { recursive: true, force: true });
+    for (let i = 0; i < 6; i++) { try { fs.rmSync(dir, { recursive: true, force: true }); break; } catch { await wait(80); } }
   }
 });

@@ -322,6 +322,7 @@ test('M3.8 UI/i18n/static quality: wallpaper-transparent shell, decentralized pe
     assert.ok(mainHtml.includes(`id="${id}"`), `main.html missing #${id}`);
   }
   assert.equal(/id="profile-avatar"|id="profile-display-name"|id="presence-toggle"|我·发起人/.test(mainHtml), false, 'no fixed human founder slot in main view');
+  assert.equal(/主名片|选择出战伙伴|settingsChoosePartner/.test(mainHtml + fs.readFileSync(path.join(PLUGIN_DIR, 'settings.html'), 'utf8') + fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'settings-view.js'), 'utf8')), false, 'single primary partner card concept fully removed');
   assert.ok(mainHtml.includes('class="spectator-bar"'), 'spectator bar must exist');
   assert.equal(/<textarea|contenteditable|<input/i.test(mainHtml.slice(mainHtml.indexOf('class="spectator-bar"'), mainHtml.indexOf('id="view-memory"'))), false, 'spectator bar has no chat input');
   assert.equal(/毫秒|\b(20000|1800000)\b/.test(mainHtml), false, 'visible UI must not expose raw millisecond values');
@@ -465,7 +466,7 @@ test('M3.8 UI/i18n/static quality: wallpaper-transparent shell, decentralized pe
   const shotsDir = path.join(ROOT, 'docs', 'screenshots');
   for (const name of ['main-wallpaper-dark.png', 'main-light.png', 'panel-sidebar-dark.png', 'passport-and-relay.png',
     'v5-empty-wallpaper-dark.png', 'v5-working-light.png', 'v5-counterexample-dark.png', 'v5-artifact-markdown-light.png',
-    'v5-panel-360-dark.png', 'v5-memory-governance-light.png']) {
+    'v5-panel-360-dark.png', 'v5-memory-governance-light.png', 'v5-settings-dark.png']) {
     const p = path.join(shotsDir, name);
     assert.ok(fs.existsSync(p), `missing screenshot ${name}`);
     const buf = fs.readFileSync(p);
@@ -501,6 +502,6 @@ test('M3.8 UI/i18n/static quality: wallpaper-transparent shell, decentralized pe
     assert.equal(names.some((n) => /(^|\/)(tests?|fixtures|screenshots)(\/|$)/.test(n)), false, `${f} contains non-runtime test assets`);
     assert.equal(names.some((n) => /\.(pem|png)$/.test(n)), false, `${f} contains fixture/image`);
     assert.ok(names.includes('ghost.json') && names.includes('ui/i18n.js') && names.includes('main.html') && names.includes('ui/demo-data.js') && names.includes('ui/settings-view.js'));
-    if (f === 'cindy-a2a-2.5.0.cindy') assert.ok(names.includes('ui/markdown.js'), 'v5 package must include shared markdown engine');
+    if (f === 'cindy-a2a-2.5.1.cindy') assert.ok(names.includes('ui/markdown.js'), 'v5 package must include shared markdown engine');
   }
 });

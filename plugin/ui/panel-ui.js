@@ -196,7 +196,7 @@
       }
       if (diffText) {
         diffBox.classList.remove('hidden');
-        var isDiff = (c.artifact && c.artifact.kind === 'diff') || /(^|\n)[+-]/.test(diffText);
+        var isDiff = !!(c.artifact && c.artifact.kind === 'diff') || /(^|\n)(--- |\+\+\+ |@@ )/.test(String(diffText || ''));
         md(diffBox, diffText, isDiff ? 'diff' : 'markdown');
       } else { clear(diffBox); diffBox.classList.add('hidden'); }
     }

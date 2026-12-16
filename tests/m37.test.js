@@ -505,7 +505,7 @@ test('M3.7 real-worker E2E + Chrome icon centering: create guild, batch add two 
     // Settings page standalone (real worker, no demo): auto-save + reload persistence, centered layout and icon centering.
     await cdp.navigate(`http://127.0.0.1:${port}/settings.html?theme=light`);
     await waitHtml(async () => await cdp.evaluate(`document.querySelector('#settings-hourly') && document.querySelector('#settings-hourly').value === '17' && document.querySelector('#settings-display-name').value === '阿澈'`), 8000, 'settings page populated from worker');
-    await waitHtml(async () => await cdp.evaluate(`document.querySelectorAll('#settings-companion-picker .companion-card').length >= 2`), 5000, 'settings page companion picker');
+    await waitHtml(async () => await cdp.evaluate(`document.querySelectorAll('#settings-companion-picker .outbound-chip').length >= 1 && document.querySelectorAll('#settings-companion-picker .companion-card').length === 0 && !/主名片|选择出战伙伴/.test(document.getElementById('modal-settings') ? document.getElementById('modal-settings').textContent : document.body.textContent)`), 5000, 'settings page outbound summary without single-select cards');
     await setInput(cdp, '#settings-hourly', '18', true);
     await waitHtml(async () => await cdp.evaluate(`document.querySelector('#settings-toast').classList.contains('visible') && document.querySelector('#settings-toast').textContent.includes('已保存')`), 5000, 'settings page auto-save toast');
     await waitHtml(async () => (await worker.rpc('state/snapshot', {})).settings.hourlyLimit === 18, 5000, 'settings page auto-save to worker');

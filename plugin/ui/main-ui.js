@@ -16,6 +16,7 @@
   var memoryFilter = { status: '', trust: '', scope: '', includeQuarantined: false };
   var memoryEditId = null;
   var anomalyAction = null;
+  var demoMode = false;
   var selectedQuestId = null;
   var activeView = 'main';
   var collapsedSquads = {};
@@ -110,6 +111,15 @@
     if (trust === 'unverified') return T.memoryTrustUnverified || (zh ? '仅作参考' : 'Reference only');
     if (trust === 'disputed') return T.memoryTrustDisputed || (zh ? '有争议' : 'Disputed');
     return T.memoryTrustTeam || (zh ? '团队结论' : 'Team conclusion');
+  }
+  function artifactKindLabel(kind) {
+    var k = String(kind || '').toLowerCase();
+    if (k === 'note') return zh ? '笔记' : 'Note';
+    if (k === 'diff') return zh ? '差异' : 'Diff';
+    if (k === 'report') return zh ? '报告' : 'Report';
+    if (k === 'code') return zh ? '代码' : 'Code';
+    if (k === 'other') return zh ? '其他' : 'Other';
+    return k || (zh ? '笔记' : 'Note');
   }
   function a2aStateLabel(q) {
     if (!q) return '';
@@ -336,7 +346,7 @@
     };
     Object.keys(extraMap).forEach(function (id) { if (extraMap[id] !== undefined) setText(id, extraMap[id]); });
     if ($('memory-search')) $('memory-search').placeholder = T.memorySearchPlaceholder || (zh ? '搜索经验、主题或来源' : 'Search experience, topic or source');
-    if ($('manage-partners-topbar-btn')) $('manage-partners-topbar-btn').textContent = T.managePartners || '';
+    if ($('manage-partners-topbar-btn')) $('manage-partners-topbar-btn').textContent = zh ? '伙伴与联机' : 'Partners & relay';
     if ($('open-passport-topbar-btn')) $('open-passport-topbar-btn').textContent = T.passportStripTitle || '';
     if ($('passport-invite-link')) $('passport-invite-link').placeholder = T.invitePlaceholder || '';
     if ($('relay-admin-input')) $('relay-admin-input').placeholder = zh ? '启动中继时打印的 admin_token' : 'admin_token printed when relay starts';
@@ -415,8 +425,9 @@
       setText('channel-title', T.pendingChanges);
       setText('channel-subtitle', T.proposalsDesc);
     } else {
-      setText('channel-title', q ? questName(q) : T.appTitle);
-      setText('channel-subtitle', q ? (q.topic || '') : T.emptyOutboundDesc);
+      var guildTitle = (snap.guild && snap.guild.name) || T.appTitle;
+      setText('channel-title', guildTitle);
+      setText('channel-subtitle', zh ? '伙伴自动协作 · 人类保留决策与责任' : 'Peer auto-collaboration · humans keep decisions and responsibility');
     }
     var cluster = $('members-avatar-cluster'); clear(cluster);
     var members = ((snap.guild && snap.guild.members) || []).filter(function (m) { return !m.revoked; }).slice(0, 4);
@@ -728,7 +739,7 @@
       badges.appendChild(el('span', { className: 'artifact-badge version', text: 'v' + (current.version || 1) + (current.parent_version ? ' ← v' + current.parent_version : '') }));
       badges.appendChild(el('span', { className: 'artifact-badge trust', text: current.verification_status === 'verified' ? (zh ? '已独立验证' : 'Independently verified') : (zh ? '未核实' : 'Unverified') }));
       if (authorName) badges.appendChild(el('span', { className: 'artifact-badge source', text: (zh ? '来源 ' : 'By ') + authorName }));
-      if (current.kind) badges.appendChild(el('span', { className: 'artifact-badge kind', text: current.kind }));
+      if (current.kind) badges.appendChild(el('span', { className: 'artifact-badge kind', text: artifactKindLabel(current.kind) }));
       var latest = art.arts.length ? art.arts[art.arts.length - 1] : current;
       if (artifactSelection.userPicked && latest && latest.artifact_id !== current.artifact_id) {
         badges.appendChild(el('span', { className: 'artifact-badge new-version', text: (zh ? '有新版本 v' : 'New version v') + (latest.version || 1), onClick: function () {
@@ -934,6 +945,51 @@
   }
 
 
+  function naturalMemberName(snap, memberId) {
+    if (!memberId) return zh ? '本机署名' : 'Local attribution';
+    var p = (snap.profiles && snap.profiles[memberId]) || null;
+    if (!p && snap.guild && Array.isArray(snap.guild.members)) {
+      var m = snap.guild.members.find(function (x) { return x.member_id === memberId; });
+      if (m && m.profile) p = m.profile;
+    }
+    if (!p && snap.guild && Array.isArray(snap.guild.local_companions)) {
+      var lc = snap.guild.local_companions.find(function (c) { return c.member_id === memberId; });
+      if (lc) p = { display_name: lc.name };
+    }
+    if (p) return p.display_name || p.agent_name || (zh ? '伙伴' : 'Partner');
+    return memberId === (snap.identity && snap.identity.member_id) ? (zh ? '本机署名' : 'Local attribution') : (zh ? '伙伴' : 'Partner');
+  }
+  function prettyKey(key) {
+    var s = String(key || '');
+    s = s.replace(/^(topic|quest|memory)[:_]/i, '');
+    return plainText(s) || (zh ? '未命名主题' : 'Untitled topic');
+  }
+  function triggerLabel(t) {
+    var k = String(t || 'auto');
+    if (k === 'quest_resolved') return zh ? '协作收敛' : 'Resolved quest';
+    if (k === 'counterexample') return zh ? '反例修正' : 'Counterexample fix';
+    if (k === 'conflict_resolved') return zh ? '冲突解决' : 'Conflict resolved';
+    return zh ? '自动沉淀' : 'Auto capture';
+  }
+  function pipelineStatusLabel(s) {
+    if (s === 'completed') return zh ? '已完成' : 'Completed';
+    if (s === 'rolled_back') return zh ? '已撤销' : 'Rolled back';
+    if (s === 'pending_confirmation') return zh ? '待确认' : 'Pending confirmation';
+    if (s === 'rejected') return zh ? '已忽略' : 'Dismissed';
+    return zh ? '处理中' : 'Processing';
+  }
+  function memorySingleBadge(c) {
+    if (c.status === 'tombstone') return { cls: 'danger', text: T.memoryStatusTombstone || (zh ? '已逻辑删除' : 'Deleted marker') };
+    if (c.status === 'quarantined' || c.quarantine_reason) return { cls: 'danger', text: T.memoryQuarantinedInjection || (zh ? '隔离：疑似指令注入' : 'Quarantined: suspected injection') };
+    if (c.status === 'disputed' || c.status === 'conflict') return { cls: 'trust-disputed', text: T.memoryTrustDisputed || (zh ? '有争议' : 'Disputed') };
+    if (c.status === 'verified' && c.verification_level === 'verified' || c.trust === 'independently_verified') return { cls: 'trust-independently_verified', text: T.memoryTrustVerified || (zh ? '已独立验证' : 'Independently verified') };
+    if (c.trust === 'unverified' || c.reference_only || c.cross_node) return { cls: 'trust-unverified', text: T.memoryTrustUnverified || (zh ? '仅作参考' : 'Reference only') };
+    return { cls: 'trust-team_conclusion', text: T.memoryTrustTeam || (zh ? '团队结论' : 'Team conclusion') };
+  }
+  function questTopicName(snap, questId) {
+    var q = (snap.quests || []).find(function (x) { return x.quest_id === questId; });
+    return q ? plainText(q.topic || questId).slice(0, 24) : (zh ? '当前协作' : 'Current quest');
+  }
   function renderMemory(snap) {
     var mem = snap.memories || {};
     var l0 = mem.l0 || { entries: [] };
@@ -941,7 +997,7 @@
     setText('l0-meta', l0.entries ? ((zh ? '精简索引 · ' : 'Concise index · ') + l0.entries.length + ' / ' + ((mem.l0_limits && mem.l0_limits.max_lines) || 200)) : (zh ? '精简索引 · 自动保持最新' : 'Concise index'));
     if (!l0.entries || !l0.entries.length) l0root.appendChild(el('div', { className: 'l0-entry' }, [el('span', { text: zh ? '暂无高优索引条目；独立复核或复跑后会进入这里' : 'No high-trust index entries yet' })]));
     else l0.entries.forEach(function (e) {
-      l0root.appendChild(el('div', { className: 'l0-entry' }, [el('strong', { text: e.subject_key }), el('span', { text: e.summary })]));
+      l0root.appendChild(el('div', { className: 'l0-entry' }, [el('strong', { text: prettyKey(e.subject_key) }), el('span', { text: e.summary })]));
     });
     // Pipelines & auto-capture audit with batch rollback.
     var pipeRoot = $('memory-pipelines'); clear(pipeRoot);
@@ -951,8 +1007,8 @@
     pipes.slice(0, 12).forEach(function (pr) {
       var row = el('div', { className: 'memory-pipeline-row' });
       row.appendChild(el('div', { className: 'memory-pipeline-main' }, [
-        el('strong', { text: pr.trigger || 'auto' }),
-        el('span', { className: 'field-hint', text: formatTime(pr.created_at) + ' · ' + (pr.quest_id || '') + ' · ' + (pr.status || '') + ' · ' + (pr.captured_ids || []).length + (zh ? ' 条' : ' cards') })
+        el('strong', { text: triggerLabel(pr.trigger) }),
+        el('span', { className: 'field-hint', text: formatTime(pr.created_at) + ' · ' + questTopicName(snap, pr.quest_id) + ' · ' + pipelineStatusLabel(pr.status) + ' · ' + (pr.captured_ids || []).length + (zh ? ' 条' : ' entries') })
       ]));
       if ((pr.captured_ids || []).length && pr.status !== 'rolled_back') {
         row.appendChild(el('button', { className: 'text-btn', text: zh ? '撤销本批' : 'Rollback batch', onClick: function () {
@@ -970,8 +1026,8 @@
       cands.forEach(function (ca) {
         var row = el('div', { className: 'memory-candidate-row' });
         row.appendChild(el('div', { className: 'memory-candidate-main' }, [
-          el('strong', { text: ca.trigger || 'candidate' }),
-          el('span', { className: 'field-hint', text: (ca.candidates || []).map(function (c) { return c.subject_key; }).join(' · ') })
+          el('strong', { text: triggerLabel(ca.trigger) }),
+          el('span', { className: 'field-hint', text: (ca.candidates || []).map(function (c) { return prettyKey(c.subject_key); }).join(' · ') })
         ]));
         row.appendChild(el('button', { className: 'primary', text: T.memoryConfirmSave || (zh ? '确认入库' : 'Confirm save'), onClick: function () {
           U.request('memory/candidateConfirm', { run_id: ca.run_id }).then(refreshSnapshot).catch(showError);
@@ -990,14 +1046,16 @@
     if (!groups.length) confRoot.appendChild(el('div', { className: 'field-hint', text: zh ? '暂无同主题争议。' : 'No conflicting conclusions.' }));
     else groups.slice(0, 6).forEach(function (grp) {
       var group = el('div', { className: 'memory-conflict-group' });
-      group.appendChild(el('div', { className: 'memory-conflict-key', text: grp.normalized_key }));
+      group.appendChild(el('div', { className: 'memory-conflict-key', text: prettyKey(grp.normalized_key) }));
       var pair = el('div', { className: 'memory-conflict-pair' });
       grp.card_ids.forEach(function (id) {
         var c = cards.find(function (x) { return x.id === id; }); if (!c) return;
+        var cxText = el('div', { className: 'md-content' });
+        mdRender(cxText, c.text || '');
         pair.appendChild(el('div', { className: 'memory-conflict-side' }, [
-          el('div', { className: 'memory-conflict-trust', text: trustLabel(c.trust || 'disputed') }),
-          el('div', { className: 'md-content', text: c.text }),
-          el('div', { className: 'field-hint', text: (c.applies_when || '') + ' · ' + (zh ? '作者 ' : 'By ') + (c.author_member || '') })
+          el('div', { className: 'memory-conflict-trust', text: T.memoryTrustDisputed || (zh ? '有争议' : 'Disputed') }),
+          cxText,
+          el('div', { className: 'field-hint', text: (c.applies_when || '') + ' · ' + (zh ? '作者 ' : 'By ') + naturalMemberName(snap, c.author_member) })
         ]));
       });
       group.appendChild(pair);
@@ -1017,22 +1075,17 @@
     if (!filtered.length) { root.appendChild(el('div', { className: 'empty-state' }, [el('h2', { text: T.noMemoryTitle || (zh ? '暂无经验条目' : 'No experience entries') }), el('p', { text: T.noMemoryDesc || '' })])); return; }
     filtered.forEach(function (c) {
       var card = el('div', { className: 'memory-card-item' });
-      var tags = el('div', { className: 'memory-badges' }, [
-        el('span', { className: 'badge trust-' + (c.trust || 'team_conclusion'), text: trustLabel(c.trust) }),
-        el('span', { className: 'badge', text: statusLabel(c.status) }),
-        c.cross_node ? el('span', { className: 'badge reference', text: zh ? '跨机参考' : 'Cross-node reference' }) : null,
-        c.quarantine_reason ? el('span', { className: 'badge danger', text: zh ? '隔离：疑似指令注入' : 'Quarantined: suspected injection' }) : null
-      ].filter(Boolean));
-      card.appendChild(tags);
+      var badge = memorySingleBadge(c);
+      card.appendChild(el('div', { className: 'memory-badges' }, [el('span', { className: 'badge memory-single-badge ' + badge.cls, text: badge.text })]));
       var textNode = el('div', { className: 'memory-text md-content' });
       mdRender(textNode, c.text || '');
       card.appendChild(textNode);
       card.appendChild(el('div', { className: 'kv-line', text: T.appliesWhen + (zh ? '：' : ': ') + (c.applies_when || '') + ' · ' + T.notFor + (zh ? '：' : ': ') + (c.not_for || '') }));
-      if (c.pipeline_run_id) card.appendChild(el('div', { className: 'kv-line', text: (zh ? '沉淀批次：' : 'Batch: ') + c.pipeline_run_id + (c.revised_from ? (zh ? ' · 修订自 ' : ' · revised from ') + c.revised_from : '') }));
+      if (c.revised_from) card.appendChild(el('div', { className: 'kv-line', text: zh ? '已生成新修订版' : 'New revision available' }));
       if (c.supersedes) card.appendChild(el('div', { className: 'kv-line', text: zh ? '替代了旧版内容' : 'Replaces an earlier version' }));
       if (c.status === 'conflict' || c.status === 'disputed') card.appendChild(el('div', { className: 'kv-line', text: T.conflictNote || (zh ? '存在不同结论，双方保留待裁决' : 'Different conclusions preserved side by side') }));
       if (c.status === 'tombstone') card.appendChild(el('div', { className: 'kv-line', text: zh ? '已逻辑删除并同步删除标记（不承诺物理销毁远端副本）' : 'Logically deleted and marker synced' }));
-      if (c.quarantine_reason) card.appendChild(el('div', { className: 'kv-line', text: zh ? '隔离原因：' + c.quarantine_reason : 'Quarantine: ' + c.quarantine_reason }));
+      if (c.quarantine_reason) card.appendChild(el('div', { className: 'kv-line', text: zh ? '检测到疑似指令注入内容，已隔离且不会影响伙伴行为。' : 'Suspected instruction injection quarantined; it cannot affect partner behavior.' }));
       if (c.receipt) card.appendChild(el('div', { className: 'kv-line', text: T.verificationBasis + (zh ? '：' : ': ') + (c.receipt.rerun_command || c.receipt.type || '') }));
       // 4-hop provenance expandable
       if (c.provenance && (Array.isArray(c.provenance.hops) ? c.provenance.hops.length : 0)) {
@@ -1043,15 +1096,16 @@
         (c.evidence || []).slice(0, 6).forEach(function (ev) {
           provBox.appendChild(el('div', { className: 'field-hint', text: (zh ? '依据：' : 'Evidence: ') + ev.type + ' · ' + ev.ref + (ev.tool_verified ? (zh ? ' · 工具复核' : ' · tool verified') : '') }));
         });
-        var provToggle = el('button', { type: 'button', className: 'text-btn', text: T.memoryShowProvenance || (zh ? '展开 4 跳来源' : 'Show 4-hop provenance'), onClick: function () { provBox.classList.toggle('hidden'); } });
+        var provToggle = el('button', { type: 'button', className: 'text-btn memory-provenance-toggle', text: T.memoryShowProvenance || (zh ? '展开 4 跳来源' : 'Show 4-hop provenance'), onClick: function () { provBox.classList.toggle('hidden'); } });
         card.appendChild(provToggle); card.appendChild(provBox);
       }
-      var actions = el('div', { className: 'card-actions' });
+      var actions = el('div', { className: 'card-actions memory-light-actions' });
+      var isVerified = (c.verification_level === 'verified' || c.trust === 'independently_verified') && c.status === 'verified';
       if (!c.archived && !c.suppressed && c.status !== 'tombstone') {
-        actions.appendChild(el('button', { className: 'primary', text: T.signoff || (zh ? '确认验证' : 'Verify'), onClick: function () {
+        if (!isVerified) actions.appendChild(el('button', { className: 'memory-light-action', text: zh ? '标记已验证' : 'Mark verified', onClick: function () {
           U.request('memory/signoff', { card_id: c.id }).then(refreshSnapshot).catch(showError);
         } }));
-        actions.appendChild(el('button', { text: T.memoryEdit || (zh ? '编辑' : 'Edit'), onClick: function () {
+        actions.appendChild(el('button', { className: 'memory-light-action', text: T.memoryEdit || (zh ? '编辑' : 'Edit'), onClick: function () {
           memoryEditId = c.id;
           $('memory-edit-id').value = c.id;
           $('memory-edit-text').value = c.text || '';
@@ -1059,15 +1113,15 @@
           $('memory-edit-notfor').value = c.not_for || '';
           openModal('modal-memory-edit');
         } }));
-        actions.appendChild(el('button', { text: T.archive || (zh ? '归档' : 'Archive'), onClick: function () {
+        actions.appendChild(el('button', { className: 'memory-light-action', text: T.archive || (zh ? '归档' : 'Archive'), onClick: function () {
           U.request('memory/archive', { card_id: c.id }).then(refreshSnapshot).catch(showError);
         } }));
-        actions.appendChild(el('button', { className: 'danger', text: T.memoryDelete || (zh ? '逻辑删除' : 'Logical delete'), onClick: function () {
+        actions.appendChild(el('button', { className: 'memory-light-action danger-text', text: T.memoryDelete || (zh ? '删除' : 'Delete'), onClick: function () {
           U.request('memory/delete', { card_id: c.id, reason: 'user_delete' }).then(function () { if (U.showToast) U.showToast(zh ? '已隐藏并同步删除标记（不承诺物理销毁远端副本）' : 'Hidden and deletion marker synced'); return refreshSnapshot(); }).catch(showError);
         } }));
       }
       if (c.archived && !c.suppressed) {
-        actions.appendChild(el('button', { text: T.memoryRestore || (zh ? '恢复归档' : 'Restore'), onClick: function () {
+        actions.appendChild(el('button', { className: 'memory-light-action', text: T.memoryRestore || (zh ? '恢复归档' : 'Restore'), onClick: function () {
           U.request('memory/restore', { card_id: c.id }).then(refreshSnapshot).catch(showError);
         } }));
       }
@@ -1242,6 +1296,7 @@
   }
   function onStateMsg(msg) {
     if (!msg || !msg.snapshot) return;
+    if (demoMode && state.snapshot) return; // deterministic front-end demo/screenshot pages ignore live host broadcasts after first render
     state.snapshot = msg.snapshot;
     if (msg.routine) state.routine = msg.routine;
     if (msg.companions !== undefined) state.companions = msg.companions;
@@ -1630,7 +1685,8 @@
     $('manage-partners-topbar-btn').addEventListener('click', function () { openPartnersModal('companions'); });
     $('add-partners-btn').addEventListener('click', function () { openPartnersModal('companions'); });
     $('open-passport-btn').addEventListener('click', openPassportModal);
-    $('open-passport-topbar-btn').addEventListener('click', openPassportModal);
+    if ($('open-passport-topbar-btn')) $('open-passport-topbar-btn').addEventListener('click', openPassportModal);
+    window.addEventListener('guild-open-passport', function () { closeModal('modal-settings'); openPassportModal(); });
     $('open-quest-btn').addEventListener('click', function () { openModal('modal-quest'); setTimeout(function () { var inp = $('quest-start-input'); if (inp) inp.focus(); }, 30); });
     $('empty-start-btn').addEventListener('click', function () { openModal('modal-quest'); });
     $('open-squad-modal-btn').addEventListener('click', function () { openModal('modal-squad'); setTimeout(function () { var n = $('new-squad-name-input'); if (n) n.focus(); }, 30); });
@@ -1895,7 +1951,7 @@
 
   bind();
   var params = new URLSearchParams(window.location.search || '');
-  var demoMode = params.get('demo') === '1';
+  demoMode = params.get('demo') === '1';
   if (params.get('theme') === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
   else if (params.get('theme') === 'light') document.documentElement.setAttribute('data-theme', 'light');
   if (demoMode && params.get('wallpaper') === '1') {

@@ -1,7 +1,6 @@
 'use strict';
 (function () {
   var bound = false;
-  var selectedCompanionId = null;
   var companions = [];
   var companionState = null;
   var lastMsg = null;
@@ -39,7 +38,7 @@
       'group-profile-title': T.settingsProfileGroup,
       'group-profile-desc': T.settingsProfileDesc,
       'label-nickname': T.settingsNickname,
-      'label-partner': T.settingsChoosePartner,
+      'label-partner': T.settingsOutboundLabel || '',
       'group-privacy-title': T.settingsPrivacyGroup,
       'group-privacy-desc': T.settingsPrivacyDesc,
       'label-hourly': T.settingsHourly,
@@ -60,7 +59,7 @@
       'settings-invite-join-btn': T.inviteJoinNow,
       'settings-invite-cancel-btn': T.cancel,
       'settings-relay-leave-btn': T.inviteLeave,
-      'settings-retry-companions': T.settingsRetryCompanions,
+      'open-passport-from-settings': T.settingsManagePassport || '',
       'settings-modal-title': T.settingsTitle,
       'settings-companion-hint': T.settingsCompanionHint,
       'group-memory-title': T.memoryGroupTitle,
@@ -109,48 +108,32 @@
     });
     companions = out;
   }
-  function renderPicker(snap) {
+  function renderOutboundSummary(snap) {
     var root = $('settings-companion-picker');
     if (!root) return;
-    while (root.firstChild) root.removeChild(root.firstChild);
-    if (!companions.length) {
-      var hint = T.settingsCompanionHint || '';
-      if (companionState && companionState.available === false) hint = companionState.reason === 'unsupported' ? (T.settingsCompanionUnsupported || hint) : (T.settingsCompanionDenied || hint);
-      root.appendChild(el('div', { className: 'field-hint', text: hint }));
-      return;
+    clear(root);
+    var local = (snap.guild && Array.isArray(snap.guild.local_companions)) ? snap.guild.local_companions : [];
+    var approved = local.filter(function (c) { return c && c.status !== 'paused'; });
+    if (approved.length) {
+      var text = (T.settingsOutboundReady || '{n} approved: {names}').replace('{n}', String(approved.length)).replace('{names}', approved.map(function (c) { return c.name; }).join('、'));
+      root.appendChild(el('div', { className: 'outbound-summary-line', text: text }));
+      var chips = el('div', { className: 'outbound-summary-chips' });
+      approved.forEach(function (c) {
+        chips.appendChild(el('span', { className: 'outbound-chip', text: (c.avatar && c.avatar.fallback ? c.avatar.fallback + ' · ' : '') + c.name }));
+      });
+      root.appendChild(chips);
+    } else {
+      root.appendChild(el('div', { className: 'field-hint', text: T.settingsOutboundNone || '' }));
     }
-    companions.forEach(function (c) {
-      var selected = selectedCompanionId === c.id || (currentProfile.companion_id && currentProfile.companion_id === (c.companion_id || c.id));
-      var status = compStatusText(c);
-      var card = el('button', {
-        type: 'button', className: 'companion-card' + (selected ? ' selected' : ''),
-        onClick: function () {
-          selectedCompanionId = c.id;
-          saveProfilePatch({ companion_id: c.id, agent_name: c.name, avatar: c.avatar || { src: null, fallback: Array.from(c.name || '伴')[0] || '伴' } });
-        }
-      }, [
-        avatarNode(c),
-        el('div', { className: 'companion-info' }, [el('strong', { text: c.name }), el('span', { text: c.description || status || '' })]),
-        el('span', { className: 'companion-status', text: status })
-      ]);
-      root.appendChild(card);
-    });
+    if (companionState && companionState.available === false) {
+      root.appendChild(el('div', { className: 'field-hint', text: companionState.reason === 'unsupported' ? (T.settingsCompanionUnsupported || '') : (T.settingsCompanionDenied || '') }));
+    }
   }
   function profilePayload(extra) {
     var cur = currentProfile || {};
     var payload = {
       display_name: ($('settings-display-name') && $('settings-display-name').value.trim()) || cur.display_name || '我'
     };
-    var chosen = companions.find(function (c) { return c.id === selectedCompanionId || (cur.companion_id && (c.id === cur.companion_id || c.companion_id === cur.companion_id)); });
-    if (chosen) {
-      payload.companion_id = chosen.id;
-      payload.agent_name = chosen.name;
-      payload.avatar = chosen.avatar || { src: null, fallback: Array.from(chosen.name || '伴')[0] || '伴' };
-    } else {
-      payload.agent_name = cur.agent_name || '本机伙伴';
-      if (cur.companion_id !== undefined) payload.companion_id = cur.companion_id;
-      if (cur.avatar !== undefined) payload.avatar = cur.avatar;
-    }
     if (extra) Object.keys(extra).forEach(function (k) { payload[k] = extra[k]; });
     return payload;
   }
@@ -158,7 +141,6 @@
     var payload = profilePayload(extra);
     return U.request('profile/save', payload).then(function (res) {
       if (res && res.profile) currentProfile = res.profile;
-      selectedCompanionId = currentProfile.companion_id || (extra && extra.companion_id) || null;
       U.showToast(T.settingsSaved || T.saved || 'Saved');
       render(lastMsg);
       return res;
@@ -265,7 +247,6 @@
     currentProfile = profile;
     var nameInput = $('settings-display-name');
     if (nameInput && document.activeElement !== nameInput) nameInput.value = profile.display_name || '';
-    selectedCompanionId = profile.companion_id || null;
     if (snap.settings) {
       var s = snap.settings;
       var setVal = function (id, v) { var n = $(id); if (n && document.activeElement !== n) n.value = v; };
@@ -286,9 +267,7 @@
         });
       }
     }
-    var retry = $('settings-retry-companions');
-    if (retry) retry.classList.toggle('hidden', !(companionState && companionState.available === false));
-    renderPicker(snap);
+    renderOutboundSummary(snap);
   }
   function bindInvite(opts) {
     var o = opts || {};
@@ -410,9 +389,10 @@
       techPanel.classList.toggle('hidden', !open);
       techToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
     });
-    var retry = $('settings-retry-companions');
-    if (retry) retry.addEventListener('click', function () {
-      U.request('companions/refresh', {}).then(function () { U.showToast(T.saved || 'Saved'); }).catch(function (e) { U.showToast((e && e.message) || ''); });
+    var passportBtn = $('open-passport-from-settings');
+    if (passportBtn) passportBtn.addEventListener('click', function () {
+      window.dispatchEvent(new CustomEvent('guild-open-passport'));
+      if (document.body.classList.contains('settings-view')) U.showToast(T.settingsOutboundOpenHint || 'Open the outbound partner passport from the main view');
     });
     bindInvite({
       link: 'settings-invite-link', code: 'settings-invite-code',

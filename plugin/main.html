@@ -69,7 +69,7 @@
         </div>
         <div class="topbar-actions">
           <button class="topbar-connection" id="topbar-connection" title="查看连接详情"><i class="conn-dot" id="topbar-connection-dot"></i><span id="topbar-connection-label">本机模式</span></button>
-          <button class="topbar-btn" id="open-passport-topbar-btn" title="外出伙伴护照与外部联机">外出护照</button>
+          <button class="topbar-btn hidden" id="open-passport-topbar-btn" title="外出伙伴护照与外部联机" aria-hidden="true">外出护照</button>
           <button class="topbar-btn" id="manage-partners-topbar-btn" title="管理当前公会伙伴">管理伙伴</button>
           <button class="members-toggle" id="members-toggle" title="查看成员与伙伴" aria-label="查看成员与伙伴">
             <span class="avatar-cluster" id="members-avatar-cluster"></span>
@@ -423,18 +423,18 @@
         <div class="settings-wrap">
           <div class="settings-group">
             <div class="settings-group-head">
-              <h3 id="group-profile-title">我的身份与出战伙伴</h3>
-              <p id="group-profile-desc">修改昵称，点选一位伙伴作为主名片；更多伙伴可在「管理伙伴」中添加。</p>
+              <h3 id="group-profile-title">本机外出伙伴与所属署名</h3>
+              <p id="group-profile-desc">对外所属署名供所有获准外出伙伴的 Agent Card 使用；所有获准伙伴平等放行，无需指定单一伙伴。</p>
             </div>
             <div class="settings-row">
-              <div class="settings-row-label"><div class="title" id="label-nickname">你的昵称</div></div>
-              <div class="settings-row-control"><input id="settings-display-name" maxlength="40" placeholder="例如：阿澈" autocomplete="off"></div>
+              <div class="settings-row-label"><div class="title" id="label-nickname">对外所属署名（可选）</div></div>
+              <div class="settings-row-control"><input id="settings-display-name" maxlength="40" placeholder="例如：星火游戏工坊 / 阿澈" autocomplete="off"></div>
             </div>
             <div class="settings-row">
-              <div class="settings-row-label"><div class="title" id="label-partner">主名片伙伴</div><div class="desc" id="settings-companion-hint">点选一位真实伙伴立即生效；暂无授权时可添加自定义本地伙伴。</div></div>
+              <div class="settings-row-label"><div class="title" id="label-partner">已放行外出伙伴</div><div class="desc" id="settings-companion-hint">每位获准伙伴都有独立签名子身份与 Agent Card，可随时在护照中增减。</div></div>
               <div class="settings-row-control">
-                <div id="settings-companion-picker" class="companion-picker"></div>
-                <button id="settings-retry-companions" class="secondary-btn hidden">重新读取伙伴</button>
+                <div id="settings-companion-picker" class="settings-outbound-summary"></div>
+                <button id="open-passport-from-settings" class="secondary-btn">管理外出伙伴护照 →</button>
               </div>
             </div>
           </div>

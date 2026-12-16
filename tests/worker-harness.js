@@ -103,8 +103,9 @@ function spawnWorker(dataDir, extraEnv = {}) {
       try { child.stdout.destroy(); } catch { /* ignore */ }
       try { child.stderr.destroy(); } catch { /* ignore */ }
       try { child.kill(); } catch { /* ignore */ }
-      await Promise.race([exitPromise, wait(600)]);
+      await Promise.race([exitPromise, wait(1200)]);
       try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      await Promise.race([exitPromise, wait(400)]);
       try { child.unref(); } catch { /* ignore */ }
     },
   };
