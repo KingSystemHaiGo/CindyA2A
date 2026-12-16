@@ -30,7 +30,7 @@ const EVENT_TYPES = new Set([
   'human.constraint', 'quest.abort', 'human.signoff', 'presence.heartbeat',
   'presence.status', 'ask.peer', 'round.advanced', 'draft.report', 'memory.put',
   'memory.verify', 'verification.receipt', 'artifact.published', 'guild.post',
-  'adopt.proposed', 'agent.card',
+  'adopt.proposed', 'agent.card', 'security.ban',
 ]);
 const HUMAN_EVENT_TYPES = new Set(['human.decision', 'human.constraint', 'quest.abort', 'human.signoff']);
 
@@ -270,8 +270,20 @@ function createRelay(options = {}) {
     now: options.now || (() => Date.now()),
     ...options,
   };
+  if (opts.publicOrigin) {
+    try {
+      const pu = new URL(opts.publicOrigin);
+      let proto = pu.protocol;
+      if (proto === 'https:') proto = 'wss:';
+      else if (proto === 'http:') proto = 'ws:';
+      if ((proto === 'wss:' || proto === 'ws:') && !pu.username && !pu.password && (!pu.pathname || pu.pathname === '/')) {
+        opts.publicOrigin = `${proto}//${pu.host}`;
+      } else opts.publicOrigin = null;
+    } catch { opts.publicOrigin = null; }
+  } else opts.publicOrigin = null;
   fs.mkdirSync(opts.dataDir, { recursive: true });
   const walPath = path.join(opts.dataDir, 'relay.wal.jsonl');
+  const pendingJoinRequests = [];
   const tokens = new Map(); // token_hash -> record
   const sessions = new Map(); // session_hash -> {member_id, pubkey}
   const bindings = new Map(); // member_id -> pubkey
@@ -383,7 +395,7 @@ function createRelay(options = {}) {
     if (req.method === 'POST' && req.url === '/admin/token') {
       const t = issueToken({ ttlMs: payload.ttl_ms, memberId: payload.member_id || null });
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, ...t, guild_id: opts.guildId }));
+      res.end(JSON.stringify({ ok: true, ...t, guild_id: opts.guildId, public_origin: opts.publicOrigin || null }));
       return;
     }
     if (req.method === 'POST' && req.url === '/admin/revoke') {
@@ -402,6 +414,7 @@ function createRelay(options = {}) {
       res.end(JSON.stringify({
         ok: true, guild_id: opts.guildId, uptime_ms: opts.now() - startedAt,
         streams: streams.size, clients: [...clients].filter((c) => c.authed).length,
+        public_origin: opts.publicOrigin || null,
       }));
       return;
     }
@@ -410,6 +423,36 @@ function createRelay(options = {}) {
       // never needs to receive the fragment token. Return a minimal notice.
       res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
       res.end('CindyA2A invite: open this link inside 伙伴公会 > Gate & Adopt.\n');
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/join-request') {
+      let body = '';
+      req.on('data', (c) => {
+        body += c;
+        if (body.length > 64 * 1024) req.destroy();
+      });
+      req.on('end', () => {
+        let payload = {};
+        try { payload = JSON.parse(body || '{}'); } catch { payload = {}; }
+        if (!payload || typeof payload !== 'object' || typeof payload.invite_id !== 'string' || typeof payload.pubkey !== 'string' || typeof payload.sig !== 'string') {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'E_JOIN_REQUEST_INVALID' }));
+          return;
+        }
+        const frame = {
+          type: 'join_request', guild_id: opts.guildId, invite_id: payload.invite_id,
+          invite_nonce: String(payload.invite_nonce || ''), member_id: String(payload.member_id || ''),
+          pubkey: payload.pubkey, sig: payload.sig,
+        };
+        pendingJoinRequests.push({ ...frame, at: opts.now() });
+        if (pendingJoinRequests.length > 100) pendingJoinRequests.splice(0, pendingJoinRequests.length - 100);
+        for (const c of clients) {
+          if (!c.authed) continue;
+          try { c.ws.sendJson(frame); } catch { /* ignore */ }
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
       return;
     }
     if (req.url.startsWith('/admin/')) {
@@ -523,6 +566,9 @@ function createRelay(options = {}) {
         try { c.ws.sendJson({ type: 'member_joined', member_id: msg.member_id, pubkey: msg.pubkey }); } catch { /* ignore */ }
       }
     }
+    for (const reqFrame of pendingJoinRequests) {
+      try { conn.ws.sendJson(reqFrame); } catch { /* ignore */ }
+    }
   }
 
   function checkRate(conn) {
@@ -533,19 +579,47 @@ function createRelay(options = {}) {
     return true;
   }
 
+  function isLocalChildOf(conn, ev) {
+    if (!ev || ev.member_id === conn.memberId) return true;
+    const expectedPub = bindings.get(ev.member_id);
+    if (!expectedPub || expectedPub !== ev.pubkey) return false;
+    const parentStream = streams.get(conn.memberId);
+    if (!parentStream) return false;
+    for (const arr of parentStream.values()) {
+      for (const e of arr) {
+        if (e.type === 'member.admitted' && e.payload && e.payload.member_id === ev.member_id &&
+            e.payload.pubkey === ev.pubkey && e.payload.parent_member_id === conn.memberId && e.payload.local_child === true) return true;
+      }
+    }
+    return false;
+  }
+
   function handlePublish(conn, msg) {
     const ev = msg.event;
     if (!ev || typeof ev !== 'object') return sendError(conn, 'E_EVENT_INVALID');
     if (ev.guild_id !== opts.guildId) return sendError(conn, 'E_GUILD_MISMATCH');
-    if (ev.member_id !== conn.memberId) return sendError(conn, 'E_MEMBER_MISMATCH');
     if (!Number.isInteger(ev.seq) || ev.seq < 1) return sendError(conn, 'E_EVENT_INVALID');
-    if (ev.pubkey && ev.pubkey !== conn.pubkey) return sendError(conn, 'E_PUBKEY_CONFLICT');
+    let eventPub = conn.pubkey;
+    if (ev.member_id !== conn.memberId) {
+      if (!isLocalChildOf(conn, ev)) return sendError(conn, 'E_MEMBER_MISMATCH');
+      eventPub = bindings.get(ev.member_id);
+    }
+    if (ev.pubkey && ev.pubkey !== eventPub) return sendError(conn, 'E_PUBKEY_CONFLICT');
     const size = Buffer.byteLength(JSON.stringify(ev), 'utf8');
     if (size > opts.maxEventBytes) return sendError(conn, 'E_FRAME_TOO_LARGE');
-    const ver = verifySignedEvent(ev, conn.pubkey);
+    const ver = verifySignedEvent(ev, eventPub);
     if (!ver.ok) return sendError(conn, ver.code || 'E_BAD_SIGNATURE');
-    const stream = streams.get(conn.memberId) || new Map();
-    if (!streams.has(conn.memberId)) streams.set(conn.memberId, stream);
+    if (ev.type === 'member.admitted' && ev.payload && typeof ev.payload.member_id === 'string' && typeof ev.payload.pubkey === 'string') {
+      const prevBound = bindings.get(ev.payload.member_id);
+      if (prevBound && prevBound !== ev.payload.pubkey) {
+        // conflicting admission stays in log evidence, do not rebind
+      } else if (!prevBound) {
+        bindings.set(ev.payload.member_id, ev.payload.pubkey);
+        appendWal({ t: 'binding', member_id: ev.payload.member_id, pubkey: ev.payload.pubkey, ts: opts.now() });
+      }
+    }
+    const stream = streams.get(ev.member_id) || new Map();
+    if (!streams.has(ev.member_id)) streams.set(ev.member_id, stream);
     const existing = stream.get(ev.seq) || [];
     const same = existing.find((e) => e.event_id === ev.event_id && e.content_hash === ev.content_hash);
     if (same) {
@@ -564,7 +638,7 @@ function createRelay(options = {}) {
     stream.set(ev.seq, [ev]);
     appendWal({ t: 'event', event: ev, ts: opts.now() });
     // Retention bound (config, default 10000 events per stream).
-    const max = streamHead(conn.memberId);
+    const max = streamHead(ev.member_id);
     if (max > opts.maxEventsPerStream) {
       // Keep WAL intact; only bound in-memory replay window. Old missing
       // ranges then surface as gap_detected on clients until bundle import.
@@ -684,6 +758,7 @@ if (require.main === module) {
     tlsCert: get('--tls-cert', null),
     tlsKey: get('--tls-key', null),
     adminToken: get('--admin-token', process.env.RELAY_ADMIN_TOKEN || crypto.randomBytes(18).toString('base64url')),
+    publicOrigin: get('--public-origin', null),
   });
   relay.listen().then(({ origin }) => {
     const scheme = origin.startsWith('https') ? 'wss' : 'ws';
@@ -691,6 +766,7 @@ if (require.main === module) {
       relay: 'cindy-a2a', guild_id: relay.opts.guildId, http: origin,
       ws: origin.replace(/^http/, 'ws'), healthz: `${origin}/healthz`,
       admin_token: relay.opts.adminToken, data_dir: relay.opts.dataDir,
+      public_origin: relay.opts.publicOrigin || null,
     }, null, 2));
   }).catch((e) => { console.error(e); process.exit(1); });
 }

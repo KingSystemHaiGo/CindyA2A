@@ -197,7 +197,7 @@ test('M3.5 activity stream v3: ordered structured cards with profiles, conclusio
     // B's local activity uses B's own outbound peer profile (no human founder slot).
     await waitFor(async () => (await g.B.rpc('state/snapshot', {})).activity.some((x) => x.kind === 'human_decision'), 5000, 'B human_decision activity');
     const snapB = await g.B.rpc('state/snapshot', {});
-    const bPass = snapB.activity.find((x) => x.kind === 'pass' && x.member_id === bId);
+    const bPass = snapB.activity.find((x) => x.kind === 'pass' && x.member && x.member.display_name === '小爱');
     assert.equal(bPass.member.display_name, '小爱');
     assert.equal(bPass.member.description, '风险审查');
     assert.equal(bPass.member.role, 'member');

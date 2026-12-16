@@ -158,12 +158,12 @@ function validateRelayOrigin(origin, opts = {}) {
       address: c, warning: 'PLAINTEXT_LAN_ONLY',
     };
   }
-  // wss://
-  if (!opts.spkiFingerprint) {
-    return { ok: false, code: 'E_SPKI_REQUIRED', reason: 'wss:// requires a pinned certificate SPKI fingerprint' };
+  // wss://: with SPKI pin => pinned self-signed mode; without pin => standard public CA validation.
+  let fp = null;
+  if (opts.spkiFingerprint) {
+    fp = normalizeFingerprint(opts.spkiFingerprint);
+    if (!fp) return { ok: false, code: 'E_SPKI_INVALID', reason: 'SPKI fingerprint must be sha256 base64 or hex' };
   }
-  const fp = normalizeFingerprint(opts.spkiFingerprint);
-  if (!fp) return { ok: false, code: 'E_SPKI_INVALID', reason: 'SPKI fingerprint must be sha256 base64 or hex' };
   if (hostIsIp) {
     const c = classifyAddress(host);
     if (!c.valid || c.forbidden) return { ok: false, code: 'E_ADDRESS_FORBIDDEN', reason: c.reason || 'forbidden address', address: c };
@@ -174,7 +174,7 @@ function validateRelayOrigin(origin, opts = {}) {
   return {
     ok: true, protocol: 'wss:', transport: 'wss', host, port,
     origin: `wss://${host.includes(':') ? `[${host}]` : host}:${port}`,
-    spki: fp, warning: null,
+    spki: fp, caMode: !fp, caValidated: !fp, warning: null,
   };
 }
 

@@ -11,6 +11,7 @@
   var U = window.GuildUI;
 
   function $(id) { return document.getElementById(id); }
+  function clear(node) { while (node && node.firstChild) node.removeChild(node.firstChild); }
   function setText(id, text) { var n = $(id); if (n && text !== undefined && text !== null) n.textContent = text; }
   function el(tag, attrs, children) {
     var n = document.createElement(tag);
@@ -239,7 +240,42 @@
     var parseBtn = $(o.parseBtn); var linkInput = $(o.link); var codeInput = $(o.code);
     var confirm = $(o.confirm); var guildName = $(o.guildName); var guildAddress = $(o.guildAddress);
     var warning = $(o.warning); var joinBtn = $(o.joinBtn); var cancelBtn = $(o.cancelBtn); var leaveBtn = $(o.leaveBtn);
+    var preflightBtn = $(o.preflightBtn); var preflightResult = $(o.preflightResult);
     var parsed = null;
+    if (preflightBtn && linkInput) preflightBtn.addEventListener('click', function () {
+      var link = linkInput.value.trim();
+      var code = codeInput ? codeInput.value.trim() : '';
+      if (!link) { U.showToast(T.partnerInviteNoLink || T.inputRequired || ''); return; }
+      U.request('relay/preflight', { link: link, spkiFingerprint: code }).then(function (res) {
+        if (!preflightResult) return;
+        preflightResult.classList.remove('hidden', 'ok', 'warn', 'err');
+        clear(preflightResult);
+        var labels = {
+          unreachable: T.preflightUnreachable || 'Address unreachable',
+          certificate_error: T.preflightCertificate || 'Certificate error',
+          invite_expired: T.preflightExpired || 'Invite expired',
+          invite_invalid: T.preflightInvalid || 'Invite invalid',
+          identity_pending: T.preflightIdentity || 'Identity pending',
+          ok: T.preflightOk || 'Relay reachable'
+        };
+        var cat = res && res.category || (res && res.ok ? 'ok' : 'unreachable');
+        var cls = cat === 'ok' || cat === 'identity_pending' ? (cat === 'identity_pending' ? 'warn' : 'ok') : 'err';
+        preflightResult.classList.add(cls);
+        preflightResult.setAttribute('data-category', cat);
+        preflightResult.appendChild(el('strong', { text: labels[cat] || cat }));
+        if (res && res.reason) preflightResult.appendChild(el('span', { text: String(res.reason) }));
+        if (cat === 'identity_pending') preflightResult.appendChild(el('span', { text: T.preflightIdentityHint || '' }));
+        if (res && res.origin) preflightResult.appendChild(el('span', { text: (T.relayOriginRow || 'Relay') + ': ' + res.origin }));
+        if (res && res.expires_at) preflightResult.appendChild(el('span', { text: new Date(res.expires_at).toLocaleString() }));
+      }).catch(function (e) {
+        if (!preflightResult) return;
+        preflightResult.classList.remove('hidden', 'ok', 'warn', 'err');
+        preflightResult.classList.add('err');
+        clear(preflightResult);
+        preflightResult.appendChild(el('strong', { text: T.preflightUnreachable || 'Address unreachable' }));
+        preflightResult.appendChild(el('span', { text: e && e.message ? e.message : String(e) }));
+      });
+    });
     if (!parseBtn || !linkInput) return;
     parseBtn.addEventListener('click', function () {
       var link = linkInput.value.trim();

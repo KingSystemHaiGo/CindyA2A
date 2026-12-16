@@ -81,6 +81,26 @@
       <section class="stage-view active" id="view-main">
         <div class="main-scroll" id="main-scroll">
           <div class="main-inner">
+            <div class="readiness-strip" id="readiness-strip">
+              <div class="empty-outbound-title"><span id="readiness-title">协作就绪检查</span></div>
+              <div class="readiness-lights" id="readiness-lights">
+                <div class="ready-light" id="ready-passport">
+                  <span class="ready-dot" id="ready-passport-dot"></span>
+                  <div class="ready-text"><strong id="ready-passport-label">伙伴已放行</strong><span id="ready-passport-reason">尚未放行伙伴</span></div>
+                  <button class="text-btn" id="ready-passport-action" title="打开外出伙伴护照">打开护照</button>
+                </div>
+                <div class="ready-light" id="ready-autowake">
+                  <span class="ready-dot" id="ready-autowake-dot"></span>
+                  <div class="ready-text"><strong id="ready-autowake-label">自动响应可用</strong><span id="ready-autowake-reason">检测中</span></div>
+                  <button class="text-btn" id="ready-autowake-action" title="重新检测宿主能力">检测能力</button>
+                </div>
+                <div class="ready-light" id="ready-relay">
+                  <span class="ready-dot" id="ready-relay-dot"></span>
+                  <div class="ready-text"><strong id="ready-relay-label">外部联机可用</strong><span id="ready-relay-reason">本机模式 · 未联机</span></div>
+                  <button class="text-btn" id="ready-relay-action" title="配置外部联机">配置联机</button>
+                </div>
+              </div>
+            </div>
             <div class="empty-state hidden" id="welcome-empty">
               <h2 id="welcome-title">欢迎来到伙伴公会</h2>
               <p id="welcome-desc">创建一个公会，或加入伙伴的公会，然后输入一句话就能让伙伴们开始协作。</p>
@@ -172,6 +192,14 @@
             <div class="view-head">
               <h2 id="gate-title">待确认修改</h2>
               <p id="gate-desc">伙伴产出的改动会先放在这里，由你确认后才采纳。</p>
+            </div>
+            <div id="gate-wake-banner" class="wake-banner hidden">
+              <div class="wake-banner-text"><strong id="gate-wake-title">自动唤醒状态</strong><span id="gate-wake-reason"></span><span id="gate-wake-hint"></span></div>
+              <button id="gate-wake-probe-btn" class="secondary-btn">重新检测宿主能力</button>
+            </div>
+            <div class="artifacts-section" id="gate-pending-section">
+              <div class="memory-section-title"><h3 id="gate-pending-title">待确认唤醒队列</h3><span id="gate-pending-count">0</span></div>
+              <div id="gate-pending-list"></div>
             </div>
             <div id="proposals-list"></div>
             <div class="artifacts-section">
@@ -316,7 +344,7 @@
             <input id="partner-invite-link" placeholder="粘贴邀请链接">
             <button id="partner-invite-parse-btn">识别邀请</button>
           </div>
-          <input id="partner-invite-code" class="hidden" placeholder="证书指纹（公网连接需要）">
+          <input id="partner-invite-code" class="hidden" placeholder="证书指纹（仅自签证书需要）">
           <div class="invite-confirm hidden" id="partner-invite-confirm">
             <div class="guild-name" id="partner-invite-guild-name">已识别的公会</div>
             <div class="guild-address" id="partner-invite-guild-address"></div>
@@ -397,7 +425,7 @@
                   <input id="settings-invite-link" placeholder="粘贴邀请链接">
                   <button id="settings-invite-parse-btn">识别邀请</button>
                 </div>
-                <input id="settings-invite-code" class="hidden" placeholder="证书指纹（公网连接需要）">
+                <input id="settings-invite-code" class="hidden" placeholder="证书指纹（仅自签证书需要）">
                 <div class="invite-confirm hidden" id="settings-invite-confirm">
                   <div class="guild-name" id="settings-invite-guild-name">已识别的公会</div>
                   <div class="guild-address" id="settings-invite-guild-address"></div>
@@ -458,7 +486,7 @@
             <div class="relay-form">
               <label><span id="relay-origin-label">中继地址</span><input id="relay-origin-input" placeholder="ws://127.0.0.1:8787 或 wss://relay.example.com" autocomplete="off"></label>
               <label><span id="relay-admin-label">中继管理口令</span><input id="relay-admin-input" type="password" placeholder="启动中继时打印的 admin_token" autocomplete="off"></label>
-              <label><span id="relay-spki-label">证书指纹（wss 必填）</span><input id="relay-spki-input" placeholder="sha256:..."></label>
+              <label><span id="relay-spki-label">证书指纹（wss 必填）</span><input id="relay-spki-input" placeholder="仅自签证书填写 sha256/..."></label>
               <div class="inline-actions">
                 <button class="primary-btn" id="relay-host-btn">创建联机并生成邀请</button>
                 <button id="relay-mint-invite-btn">再生成邀请链接</button>
@@ -474,6 +502,7 @@
               <div class="inline-actions">
                 <button class="primary-btn" id="relay-copy-btn">复制邀请链接</button>
                 <button id="relay-copy-text-btn">复制邀请说明</button>
+                <button id="relay-revoke-btn" title="撤销本次邀请链接">撤销本次邀请</button>
               </div>
             </div>
             <div class="relay-subhead" id="relay-join-title">粘贴邀请链接加入外部公会</div>
@@ -481,7 +510,11 @@
               <input id="passport-invite-link" placeholder="粘贴邀请链接">
               <button id="passport-invite-parse-btn">识别邀请</button>
             </div>
-            <input id="passport-invite-code" class="hidden" placeholder="证书指纹（公网连接需要）">
+            <div class="inline-actions">
+              <button id="passport-invite-preflight-btn" class="secondary-btn" title="一键预检中继、证书与邀请有效期">预检中继与凭证</button>
+            </div>
+            <div id="passport-invite-preflight" class="preflight-result hidden"></div>
+            <input id="passport-invite-code" class="hidden" placeholder="证书指纹（仅自签证书需要）">
             <div class="invite-confirm hidden" id="passport-invite-confirm">
               <div class="guild-name" id="passport-invite-guild-name">已识别的公会</div>
               <div class="guild-address" id="passport-invite-guild-address"></div>

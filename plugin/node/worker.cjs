@@ -11,13 +11,15 @@ const crypto = require('node:crypto');
 const http = require('node:http');
 const https = require('node:https');
 const tls = require('node:tls');
+const net = require('node:net');
+const dns = require('node:dns').promises;
 const readline = require('node:readline');
 
-const { Identity } = require('../lib/identity');
+const { Identity, verifyHelloChallenge } = require('../lib/identity');
 const { canonicalize, jcsHash, sha256Hex } = require('../lib/jcs');
 const { scan: dlpScan } = require('../lib/dlp');
 const { parseInvite } = require('../lib/invite');
-const { validateRelayOrigin, spkiFingerprintFromCert } = require('../lib/origin-validator');
+const { validateRelayOrigin, validateResolvedAddress, classifyAddress, normalizeFingerprint, spkiFingerprintFromCert } = require('../lib/origin-validator');
 const { SignedLog } = require('../lib/signed-log');
 const { RelayWsTransport } = require('../lib/relay-ws-transport');
 const { SyncEngine } = require('../lib/sync-engine');
@@ -130,40 +132,66 @@ function readJsonFile(file, fallback = null) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; }
 }
 
-async function postJsonPinned(urlStr, headers, payload, opts = {}) {
+async function requestJsonPinned(method, urlStr, headers, payload, opts = {}) {
   const u = new URL(urlStr);
   const isHttps = u.protocol === 'https:';
   const host = u.hostname;
   const port = Number(u.port || (isHttps ? 443 : 80));
-  const body = JSON.stringify(payload === undefined ? {} : payload);
+  const body = payload === undefined || payload === null ? null : JSON.stringify(payload);
   let socket = null;
   if (isHttps) {
+    let targetIp = host;
+    let servername = net.isIP(host) ? undefined : host;
+    if (!net.isIP(host)) {
+      let answers;
+      try { answers = await dns.lookup(host, { all: true, verbatim: true }); } catch (e) { throw Object.assign(new Error('E_DNS_FAILED: ' + e.message), { code: 'E_DNS_FAILED' }); }
+      if (!answers || !answers.length) throw Object.assign(new Error('E_DNS_FAILED: no address'), { code: 'E_DNS_FAILED' });
+      for (const a of answers) {
+        const rv = validateResolvedAddress(a.address);
+        if (!rv.ok) throw Object.assign(new Error(`${rv.code}: ${rv.reason}`), { code: rv.code });
+      }
+      targetIp = answers[0].address;
+    } else {
+      const c = classifyAddress(host.replace(/^\[|\]$/g, ''));
+      if (!c.valid || c.forbidden) throw Object.assign(new Error('E_ADDRESS_FORBIDDEN: forbidden address'), { code: 'E_ADDRESS_FORBIDDEN' });
+    }
     socket = await new Promise((resolve, reject) => {
-      const s = tls.connect({ host, port, servername: host, rejectUnauthorized: false });
+      const pinned = !!opts.expectedSpki;
+      const s = tls.connect({ host: targetIp, port, servername, rejectUnauthorized: !pinned });
       const timer = setTimeout(() => { try { s.destroy(); } catch { /* ignore */ } reject(Object.assign(new Error('E_RELAY_TIMEOUT: tls connect timed out'), { code: 'E_RELAY_TIMEOUT' })); }, opts.timeoutMs || 5000);
       s.once('secureConnect', () => {
         clearTimeout(timer);
         try {
-          const cert = s.getPeerCertificate(true);
-          const raw = cert && (cert.raw || cert);
-          const fp = raw ? spkiFingerprintFromCert(raw) : null;
-          if (!fp || !fp.canonical || !opts.expectedSpki || fp.canonical !== opts.expectedSpki) {
+          if (pinned) {
+            const cert = s.getPeerCertificate(true);
+            const raw = cert && (cert.raw || cert);
+            const fp = raw ? spkiFingerprintFromCert(raw) : null;
+            if (!fp || !fp.canonical || fp.canonical !== opts.expectedSpki) {
+              s.destroy();
+              reject(Object.assign(new Error('E_SPKI_MISMATCH: relay certificate SPKI pin mismatch'), { code: 'E_SPKI_MISMATCH' }));
+              return;
+            }
+          } else if (!s.authorized) {
             s.destroy();
-            reject(Object.assign(new Error('E_SPKI_MISMATCH: relay certificate SPKI pin mismatch'), { code: 'E_SPKI_MISMATCH' }));
+            reject(Object.assign(new Error('E_TLS_CERT: certificate chain or hostname verification failed'), { code: 'E_TLS_CERT' }));
             return;
           }
           resolve(s);
         } catch (e) { s.destroy(); reject(e); }
       });
-      s.once('error', (e) => { clearTimeout(timer); reject(e); });
+      s.once('error', (e) => {
+        clearTimeout(timer);
+        if (!pinned && e && /CERT|SELF_SIGNED|ALTNAME|UNABLE_TO_VERIFY|ERR_TLS|ERR_SSL|TLS/.test(String(e.code || ''))) {
+          reject(Object.assign(new Error('E_TLS_CERT: ' + e.message), { code: 'E_TLS_CERT', tls_code: e.code }));
+        } else reject(e);
+      });
     });
   }
   return new Promise((resolve, reject) => {
     const mod = isHttps ? https : http;
-    const reqOpts = {
-      host, port, path: u.pathname + u.search, method: 'POST',
-      headers: { ...headers, 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) },
-    };
+    const reqHeaders = { ...headers };
+    if (body !== null) { reqHeaders['content-type'] = 'application/json'; reqHeaders['content-length'] = Buffer.byteLength(body); }
+    const reqOpts = { host, port, path: u.pathname + u.search, method, headers: reqHeaders };
     if (socket) reqOpts.createConnection = () => socket;
     const req = mod.request(reqOpts, (res) => {
       let data = '';
@@ -176,8 +204,12 @@ async function postJsonPinned(urlStr, headers, payload, opts = {}) {
     });
     req.setTimeout(opts.timeoutMs || 5000, () => req.destroy(Object.assign(new Error('E_RELAY_TIMEOUT: relay request timed out'), { code: 'E_RELAY_TIMEOUT' })));
     req.on('error', reject);
-    req.end(body);
+    if (body === null) req.end(); else req.end(body);
   });
+}
+
+async function postJsonPinned(urlStr, headers, payload, opts = {}) {
+  return requestJsonPinned('POST', urlStr, headers, payload, opts);
 }
 
 class WorkerCore {
@@ -213,6 +245,28 @@ class WorkerCore {
     this.routineStatus = this.state.routineStatus || { listening: false, status: 'disconnected' };
     this.guilds = this.state.guilds && typeof this.state.guilds === 'object' ? this.state.guilds : {};
     this.passport = this.state.passport && typeof this.state.passport === 'object' && !Array.isArray(this.state.passport) ? this.state.passport : {};
+    this.invites = this.state.invites && typeof this.state.invites === 'object' && !Array.isArray(this.state.invites) ? this.state.invites : {};
+    this.blockedPubkeys = this.state.blockedPubkeys && typeof this.state.blockedPubkeys === 'object' && !Array.isArray(this.state.blockedPubkeys) ? this.state.blockedPubkeys : {};
+    this.securityBans = this.state.securityBans && typeof this.state.securityBans === 'object' && !Array.isArray(this.state.securityBans) ? this.state.securityBans : {};
+    this.deliveryLedger = this.state.deliveryLedger && typeof this.state.deliveryLedger === 'object' && !Array.isArray(this.state.deliveryLedger) ? this.state.deliveryLedger : {};
+    this.pendingWakes = this.state.pendingWakes && typeof this.state.pendingWakes === 'object' && !Array.isArray(this.state.pendingWakes) ? this.state.pendingWakes : {};
+    this.wakeStatus = this.state.wakeStatus && typeof this.state.wakeStatus === 'object' ? { ...this.state.wakeStatus } : {
+      targets_available: false, tasks_available: false, ensure_lane_available: false,
+      companion_im_lanes: false, create_permission_mode: false, message_context: false, message_relay: false,
+      tasks_capabilities_ok: false, probe_error: null, probe_error_code: null,
+      needs_permission_confirm: false, permission_hint: '', last_error: null, last_error_code: null,
+      last_channel: null, last_event_id: null, last_at: null, probe: null, detected_at: null,
+    };
+    this.wakeBudget = this.state.wakeBudget && typeof this.state.wakeBudget === 'object' ? this.state.wakeBudget : {};
+    this.wakeBudget.perCompanion = this.wakeBudget.perCompanion || {};
+    this.wakeBudget.deviceHour = Array.isArray(this.wakeBudget.deviceHour) ? this.wakeBudget.deviceHour : [];
+    this.wakeBudget.topicCalls = this.wakeBudget.topicCalls || {};
+    this.wakeBudget.inFlight = this.wakeBudget.inFlight || {};
+    this.wakeBudget.failures = this.wakeBudget.failures || {};
+    this.wakeBudget.generation = this.wakeBudget.generation || {};
+    this.wakeBudget.reservations = this.wakeBudget.reservations || {};
+    this.wakeBudget.circuitOpenUntil = this.wakeBudget.circuitOpenUntil || 0;
+    this._companionIdentityCache = new Map();
     this.localPresence = this.state.localPresence || 'active';
     this._relayLeaving = false;
     this._reconnectTimer = null;
@@ -299,18 +353,100 @@ class WorkerCore {
       },
       added_at: typeof raw.added_at === 'number' ? raw.added_at : this.now(),
       updated_at: typeof raw.updated_at === 'number' ? raw.updated_at : this.now(),
+      card_version: Number.isInteger(raw.card_version) && raw.card_version > 0 ? raw.card_version : 1,
     };
   }
 
   _passportKey(companionId) { return String(companionId || ''); }
 
+  _companionIdentity(lc) {
+    const key = String(lc.companion_id || lc.id);
+    if (!this._companionIdentityCache.has(key)) {
+      this._companionIdentityCache.set(key, this.identity.deriveChildIdentity(key));
+    }
+    return this._companionIdentityCache.get(key);
+  }
+
+  _isBlockedPubkey(pubkey) {
+    return !!(pubkey && this.blockedPubkeys && this.blockedPubkeys[pubkey]);
+  }
+
+  _blockPubkeyLocal(pubkey, reason = 'local_block') {
+    if (typeof pubkey !== 'string' || !pubkey) return null;
+    this.blockedPubkeys[pubkey] = { pubkey, reason: clampStr(reason, 200), at: this.now() };
+    // Stop local companion immediately if its derived key is blocked.
+    for (const g of Object.values(this.guilds)) {
+      if (!Array.isArray(g.local_companions)) continue;
+      const kept = [];
+      for (const lc of g.local_companions) {
+        let childPub = null;
+        try { childPub = this._companionIdentity(lc).publicKeyBase64; } catch { childPub = null; }
+        if (childPub === pubkey) {
+          const pid = this._passportKey(lc.companion_id || lc.id);
+          if (this.passport[pid]) { this.passport[pid].allowed = false; this.passport[pid].guild_ids = []; }
+        } else kept.push(lc);
+      }
+      g.local_companions = kept;
+    }
+    // Remove pending wakes and in-flight reservations targeting blocked identities.
+    for (const [id, item] of Object.entries(this.pendingWakes)) {
+      if (item && item.pubkey === pubkey) { item.status = 'cancelled'; item.reason = 'blocked'; item.error_code = 'E_AUTHOR_BLOCKED'; }
+    }
+    this._saveState();
+    return this.blockedPubkeys[pubkey];
+  }
+
+  _notePassBudget(companion, questId) {
+    const now = this.now();
+    const cid = companion.companion_id || companion.id;
+    const prune = (arr, windowMs) => (Array.isArray(arr) ? arr : []).filter((t) => now - t < windowMs);
+    const topicKey = questId || 'none';
+    const perComp = prune(this.wakeBudget.perCompanion[cid], 3600000); perComp.push(now);
+    const deviceHour = prune(this.wakeBudget.deviceHour, 3600000); deviceHour.push(now);
+    const topicCalls = prune((this.wakeBudget.topicCalls && this.wakeBudget.topicCalls[topicKey]) || [], 600000); topicCalls.push(now);
+    this.wakeBudget.perCompanion[cid] = perComp;
+    this.wakeBudget.deviceHour = deviceHour;
+    this.wakeBudget.topicCalls = this.wakeBudget.topicCalls || {};
+    this.wakeBudget.topicCalls[topicKey] = topicCalls;
+    this.wakeBudget.passBudget = (this.wakeBudget.passBudget || 0) + 1;
+  }
+
+  _autoWakeSnapshot() {
+    const pending = Object.values(this.pendingWakes || {}).filter((x) => x && x.status === 'pending');
+    const now = this.now();
+    const topicCounts = {};
+    for (const [qid, arr] of Object.entries(this.wakeBudget.topicCalls || {})) {
+      if (Array.isArray(arr)) topicCounts[qid] = arr.filter((t) => now - t < 600000).length;
+    }
+    let companionHourMax = 0;
+    for (const arr of Object.values(this.wakeBudget.perCompanion || {})) if (Array.isArray(arr)) companionHourMax = Math.max(companionHourMax, arr.filter((t) => now - t < 3600000).length);
+    const deviceHour = (this.wakeBudget.deviceHour || []).filter((t) => now - t < 3600000).length;
+    return {
+      ...this.wakeStatus,
+      pending_count: pending.length,
+      pending: pending.slice(-20).map((x) => ({ ...x })),
+      ledger_size: Object.keys(this.deliveryLedger || {}).length,
+      circuit_open: (this.wakeBudget.circuitOpenUntil || 0) > now,
+      circuit_open_until: this.wakeBudget.circuitOpenUntil || 0,
+      in_flight_count: Object.keys(this.wakeBudget.inFlight || {}).length,
+      budget: { companion_hour_max: companionHourMax, device_hour: deviceHour, topic_counts: topicCounts },
+      ready: !!(!this.wakeStatus.needs_permission_confirm && !this.wakeStatus.probe_error_code && (this.wakeStatus.targets_available || this.wakeStatus.ensure_lane_available || this.wakeStatus.tasks_available)),
+      permission_entry: this.wakeStatus.needs_permission_confirm ? '插件详情 → 重新确认伙伴/任务权限' : null,
+    };
+  }
+
   _cardPayloadFor(lc, stateOverride = null) {
     const ownerId = this.log?.memberId || this.config.memberId || null;
     const fp = this.identity ? String(this.identity.fingerprint || '').slice(0, 16) : null;
     const state = stateOverride || (lc.status === 'paused' ? 'paused' : 'active');
+    let pubkey = null;
+    try { pubkey = this._companionIdentity(lc).publicKeyBase64; } catch { pubkey = null; }
     return {
       card_id: `card_${String(lc.member_id || this._localCompanionMemberId(lc.id)).slice(3)}`,
       agent_id: lc.member_id || this._localCompanionMemberId(lc.id),
+      guild_id: this.config.guildId || null,
+      pubkey: pubkey || this.config.memberId || 'missing-pubkey',
+      version: Number.isInteger(lc.card_version) && lc.card_version > 0 ? lc.card_version : 1,
       companion_id: lc.companion_id || lc.id,
       name: lc.name,
       specialty: lc.description || '',
@@ -335,9 +471,57 @@ class WorkerCore {
       owner_member_id: payload.owner_member_id ? clampStr(String(payload.owner_member_id), 120) : null,
       owner_fingerprint: payload.owner_fingerprint ? clampStr(String(payload.owner_fingerprint), 32) : null,
       state: payload.state === 'removed' ? 'removed' : payload.state === 'paused' ? 'paused' : 'active',
+      pubkey: payload.pubkey ? clampStr(String(payload.pubkey), 400) : null,
+      guild_id: payload.guild_id ? clampStr(String(payload.guild_id), 120) : null,
+      version: Number.isInteger(payload.version) && payload.version > 0 ? payload.version : 1,
       updated_at: this.now(),
       ...extra,
     };
+  }
+
+  async _ensureCompanionAdmitted(lc) {
+    this._ensureReady();
+    const child = this._companionIdentity(lc);
+    const existing = this.log.pubkeys.get(lc.member_id);
+    if (existing) {
+      if (existing !== child.publicKeyBase64) fail('E_PUBKEY_CONFLICT', 'companion member id bound to a different public key');
+      return child;
+    }
+    if (this._isBlockedPubkey(child.publicKeyBase64)) fail('E_AUTHOR_BLOCKED', 'companion identity is locally blocked');
+    const localRole = this.log.roles.get(this.log.memberId) || 'member';
+    const childProofNonce = canonicalize({
+      guild_id: this.config.guildId, parent_member_id: this.log.memberId,
+      child_member_id: lc.member_id, child_pubkey: child.publicKeyBase64,
+    });
+    const childSig = child.signHelloChallenge(childProofNonce);
+    const admissionPayload = {
+      member_id: lc.member_id, pubkey: child.publicKeyBase64, admitted_by: this.log.memberId,
+      role: 'member', via: 'local_companion',
+      local_child: true, parent_member_id: this.log.memberId, child_sig: childSig,
+    };
+    await this._appendEvent('member.admitted', admissionPayload, { ts: this.now() });
+    return child;
+  }
+
+  _resolveActor(asCompanion) {
+    this._ensureReady();
+    const meta = this._activeGuildMeta();
+    const lcs = (meta.local_companions || []).filter((c) => c && c.status === 'active');
+    let lc = null;
+    if (asCompanion !== undefined && asCompanion !== null && asCompanion !== '') {
+      const key = String(asCompanion);
+      lc = (meta.local_companions || []).find((c) => c && (c.id === key || c.companion_id === key || c.member_id === key)) || null;
+      if (!lc) fail('E_COMPANION_NOT_FOUND', `local companion not found: ${key}`);
+      if (lc.status !== 'active') fail('E_COMPANION_PAUSED', `local companion is paused: ${lc.member_id}`);
+    } else if (lcs.length > 0) {
+      lc = lcs[0];
+    }
+    if (lc) {
+      const child = this._companionIdentity(lc);
+      if (this._isBlockedPubkey(child.publicKeyBase64)) fail('E_AUTHOR_BLOCKED', 'companion identity is blocked');
+      return { identity: child, memberId: lc.member_id, companion: lc, isCompanion: true };
+    }
+    return { identity: this.identity, memberId: this.log.memberId, companion: null, isCompanion: false };
   }
 
   _migratePassport() {
@@ -382,12 +566,16 @@ class WorkerCore {
 
   async _publishAgentCard(lc, stateOverride = null) {
     const meta = this._activeGuildMeta();
+    if (!lc || !lc.member_id) return null;
+    const child = await this._ensureCompanionAdmitted(lc);
     const payload = this._cardPayloadFor(lc, stateOverride);
     const card = this._cardObjectFromPayload(payload, { local: true });
     if (!card) return null;
     meta.agent_cards[card.agent_id] = card;
     try {
-      const ev = await this._appendEvent('agent.card', payload, { agentSurface: true, ts: this.now() });
+      const ev = await this._appendEvent('agent.card', payload, {
+        agentSurface: true, ts: this.now(), signerIdentity: child, memberId: lc.member_id,
+      });
       card.event_id = ev.event_id;
       meta.agent_cards[card.agent_id] = card;
       this._saveState();
@@ -581,7 +769,7 @@ class WorkerCore {
         agent_name: lc.description || lc.name,
         companion_id: lc.companion_id || lc.id,
         avatar: lc.avatar,
-        role: lc.role,
+        role: 'member',
         is_local_companion: true,
         description: lc.description,
         local_status: lc.status,
@@ -595,14 +783,14 @@ class WorkerCore {
     const profiles = this._resolveProfiles();
     const activeMeta = this._activeGuildMeta();
     const localComps = activeMeta.local_companions || [];
-    const remoteCards = Object.values(activeMeta.agent_cards || {}).filter((c) => c && c.owner_member_id !== (this.log ? this.log.memberId : null) && c.state !== 'removed');
+    const remoteCards = Object.values(activeMeta.agent_cards || {}).filter((c) => c && c.owner_member_id !== (this.log ? this.log.memberId : null) && c.state !== 'removed' && !this._isBlockedPubkey(c.pubkey || null));
     const actorProfile = (ev) => {
       if (this.log && ev.member_id === this.log.memberId) {
         const lc = localComps.find((c) => c.status !== 'paused') || localComps[0];
         if (lc) return { ...(profiles[lc.member_id] || {}), role: 'member', is_local_companion: true };
         return { member_id: ev.member_id, display_name: '本机伙伴', agent_name: '本机伙伴', description: '', avatar: { src: null, fallback: '伴' }, role: 'member' };
       }
-      const card = remoteCards.find((c) => c.owner_member_id === ev.member_id);
+      const card = remoteCards.find((c) => c.agent_id === ev.member_id || c.owner_member_id === ev.member_id);
       if (card) {
         return {
           member_id: card.agent_id, display_name: card.name, agent_name: card.specialty || card.name,
@@ -619,7 +807,9 @@ class WorkerCore {
     const items = [];
     for (const ev of sorted) {
       const payload = ev.payload || {};
-      if (ev.type === 'agent.card' || ev.type === 'member.admitted') continue;
+      if (ev.type === 'agent.card' || ev.type === 'member.admitted' || ev.type === 'security.ban') continue;
+      const evSigner = this.log ? this.log.pubkeys.get(ev.member_id) : null;
+      if (evSigner && this._isBlockedPubkey(evSigner)) continue;
       if (questId && payload.quest_id && payload.quest_id !== questId) continue;
       if (questId && !payload.quest_id) continue;
       const member = actorProfile(ev);
@@ -740,6 +930,13 @@ class WorkerCore {
       routineStatus: ctx.routineStatus || this.routineStatus,
       localPresence: this.localPresence,
       passport: this.passport,
+      invites: this.invites,
+      blockedPubkeys: this.blockedPubkeys,
+      securityBans: this.securityBans,
+      deliveryLedger: this.deliveryLedger,
+      pendingWakes: this.pendingWakes,
+      wakeStatus: this.wakeStatus,
+      wakeBudget: this.wakeBudget,
     };
     writeJsonAtomic(this.statePath, data, 0o600);
   }
@@ -820,7 +1017,7 @@ class WorkerCore {
   }
 
   _makeEngine(invite) {
-    const transport = new RelayWsTransport({ identity: this.identity, onMemberJoined: (info) => { this._handleRelayMemberJoined(info).catch(() => {}); } });
+    const transport = new RelayWsTransport({ identity: this.identity, onJoinRequest: (info) => { this._handleJoinRequest(info).catch(() => {}); } });
     const engine = new SyncEngine({
       log: this.log,
       transport,
@@ -846,26 +1043,6 @@ class WorkerCore {
     this.transport = transport;
     this.engine = engine;
     return { transport, engine };
-  }
-
-  async _handleRelayMemberJoined(info) {
-    if (!info || !info.member_id || !info.pubkey) return;
-    if (!this.log || !this.identity) return;
-    if (info.member_id === this.log.memberId) return;
-    if (this.log.pubkeys.has(info.member_id)) return;
-    const localRole = this.log.roles.get(this.log.memberId) || 'member';
-    if (localRole !== 'founder' && localRole !== 'admin') return;
-    if (this.log.revocations.has(info.member_id)) return;
-    try {
-      await this._appendEvent('member.admitted', {
-        member_id: info.member_id, pubkey: info.pubkey, admitted_by: this.log.memberId, role: 'member',
-        via: 'relay_invite',
-      }, { ts: this.now() });
-      this._saveState();
-      this._emitStateChanged();
-    } catch (e) {
-      this._recordValidationError(e.code || 'E_ADMISSION', e.message);
-    }
   }
 
   _cancelReconnect() {
@@ -947,15 +1124,18 @@ class WorkerCore {
 
   _notifyWakeEvent(ev, fromRemote) {
     if (!ev || !ev.event_id) return;
-    const types = new Set(['quest.created', 'critique.proposal', 'synthesis', 'artifact.published', 'ask.peer']);
+    const types = new Set(['quest.created', 'ask.peer', 'round.advanced']);
     if (!types.has(ev.type)) return;
+    const signerPub = this.log ? this.log.pubkeys.get(ev.member_id) : null;
+    if (signerPub && this._isBlockedPubkey(signerPub)) return;
     const p = ev.payload || {};
     const summary = p.topic || p.text || p.summary || p.title || p.question || '';
     try {
       this._notify('wake.event', {
         event_id: ev.event_id, type: ev.type, quest_id: p.quest_id || null,
         topic: p.topic || null, text: p.text || null, summary: clampStr(String(summary), 800),
-        title: p.title || null, from_remote: !!fromRemote, actor_member_id: ev.member_id,
+        title: p.title || null, next_member: p.next_member || null,
+        from_remote: !!fromRemote, actor_member_id: ev.member_id,
         ts: ev.ts, guild_id: this.config.guildId, guild_name: this._activeGuildMeta().name,
       });
     } catch { /* wake notification is best effort */ }
@@ -1112,10 +1292,55 @@ class WorkerCore {
     if (!this.log) this._ensureReady();
     // Never treat locally authored events as remote wake triggers.
     const isOwn = ev.member_id === this.log.memberId;
+    const signerPubkey = this.log.pubkeys.get(ev.member_id) || null;
+    if (signerPubkey && this._isBlockedPubkey(signerPubkey)) return;
+    if (ev.type === 'security.ban') {
+      const p = ev.payload || {};
+      if (p.ban_id && p.target_pubkey) {
+        const ban = this.securityBans[p.ban_id] || { ban_id: p.ban_id, target_pubkey: p.target_pubkey, signers: {}, active: false, created_at: this.now() };
+        const signer = signerPubkey || p.pubkey || this.log.pubkeys.get(ev.member_id);
+        if (signer && ev.member_id) {
+          ban.signers[ev.member_id] = signer;
+          ban.updated_at = this.now();
+          if (Object.keys(ban.signers).length >= 2 && !ban.active) {
+            ban.active = true;
+            ban.activated_at = this.now();
+            this._blockPubkeyLocal(p.target_pubkey, `cross_node_ban:${p.ban_id}`);
+          }
+          this.securityBans[p.ban_id] = ban;
+          this._saveState();
+          this._emitStateChanged();
+        }
+      }
+      return;
+    }
     if (ev.type === 'agent.card') {
-      const card = this._cardObjectFromPayload(ev.payload, { local: false, event_id: ev.event_id });
+      const p = ev.payload || {};
+      if (p.guild_id && p.guild_id !== this.config.guildId) {
+        this._recordValidationError('E_CARD_GUILD_MISMATCH', 'agent.card guild_id mismatch (replay rejected)');
+        return;
+      }
+      if (p.agent_id !== ev.member_id) {
+        this._recordValidationError('E_CARD_IMPERSONATION', 'agent.card agent_id must equal signing member');
+        return;
+      }
+      const admittedPubkey = this.log.pubkeys.get(ev.member_id);
+      if (!admittedPubkey || p.pubkey !== admittedPubkey) {
+        this._recordValidationError('E_CARD_PUBKEY_MISMATCH', 'agent.card pubkey does not match admitted member key');
+        return;
+      }
+      if (this._isBlockedPubkey(p.pubkey)) return;
+      const version = Number.isInteger(p.version) && p.version > 0 ? p.version : 0;
+      if (version < 1) { this._recordValidationError('E_CARD_VERSION', 'agent.card version required'); return; }
+      const meta = this._activeGuildMeta();
+      const existing = meta.agent_cards[p.agent_id];
+      if (existing && (existing.event_id !== ev.event_id) && ((existing.version || 0) >= version)) {
+        this._recordValidationError('E_CARD_REPLAY', 'stale or replayed agent.card version rejected');
+        return;
+      }
+      const card = this._cardObjectFromPayload(p, { local: false, event_id: ev.event_id });
       if (card) {
-        const meta = this._activeGuildMeta();
+        card.pubkey = p.pubkey; card.guild_id = p.guild_id || this.config.guildId; card.version = version;
         meta.agent_cards[card.agent_id] = card;
         this._saveState();
         this._emitStateChanged();
@@ -1268,6 +1493,10 @@ class WorkerCore {
           guild_id: this.config.guildId, quest_id: questId, round: q.state.round,
           phase: q.state.stage, next_member: next, to_member_id: this.log.memberId,
         }, `Round ${q.state.round} ${questId}`, questId);
+        this._notifyWakeEvent({
+          event_id: `${ev.event_id}:handoff`, type: 'round.advanced', member_id: ev.member_id, ts: this.now(),
+          payload: { quest_id: questId, next_member: next, summary: ev.payload?.text || ev.payload?.summary || '' },
+        }, true);
       }
     }
     if (ev.type === 'need.human' && !isOwn) {
@@ -1344,6 +1573,8 @@ class WorkerCore {
     this._ensureReady();
     const payload = { ...params };
     delete payload.gesture;
+    const actor = this._resolveActor(payload.as_companion);
+    if (actor.isCompanion) await this._ensureCompanionAdmitted(actor.companion);
     const topic = payload.text !== undefined ? payload.text : payload.topic;
     if (typeof topic !== 'string' || !topic.trim()) fail('E_INVALID_ARGS', 'text (topic) is required');
     if (topic.length > 2000) fail('E_INVALID_ARGS', 'text must be at most 2000 characters');
@@ -1371,8 +1602,10 @@ class WorkerCore {
       participants, issuer: this.log.memberId, squad_id: squadId,
       default_assumption: defaultAssumption, alternatives,
     };
-    const ev = await this._appendEvent('quest.created', eventPayload, { agentSurface: true, ts: this.now() });
-    const r = reduce(state, { type: 'quest.created', payload: eventPayload, event_id: ev.event_id, member_id: this.log.memberId, ts: ev.ts });
+    const ev = await this._appendEvent('quest.created', eventPayload, {
+      agentSurface: true, ts: this.now(), signerIdentity: actor.identity, memberId: actor.memberId,
+    });
+    const r = reduce(state, { type: 'quest.created', payload: eventPayload, event_id: ev.event_id, member_id: actor.memberId, ts: ev.ts });
     if (!r.ok) fail(r.code, r.message);
     state = r.state;
     let epochId = null;
@@ -1524,7 +1757,7 @@ class WorkerCore {
       activity: lc.activity || { phase: 'idle', summary: null },
     }));
     const localAgentIds = new Set((activeMeta.local_companions || []).map((lc) => lc.member_id));
-    const remoteCards = Object.values(activeMeta.agent_cards || {}).filter((c) => c && c.owner_member_id !== log.memberId && c.state !== 'removed' && !localAgentIds.has(c.agent_id));
+    const remoteCards = Object.values(activeMeta.agent_cards || {}).filter((c) => c && c.owner_member_id !== log.memberId && c.state !== 'removed' && !localAgentIds.has(c.agent_id) && !this._isBlockedPubkey(c.pubkey || null));
     const remoteCardMembers = remoteCards.map((card) => ({
       member_id: card.agent_id,
       role: 'member',
@@ -1545,8 +1778,12 @@ class WorkerCore {
       paused: card.state === 'paused',
       online: card.state !== 'paused',
     }));
-    const cardOwners = new Set(remoteCards.map((c) => c.owner_member_id).filter(Boolean));
-    const remoteFallbackMembers = [...log.pubkeys.keys()].filter((m) => m !== log.memberId && !cardOwners.has(m)).map((m) => {
+    const cardOwners = new Set();
+    for (const c of remoteCards) {
+      if (c.owner_member_id) cardOwners.add(c.owner_member_id);
+      if (c.agent_id) cardOwners.add(c.agent_id);
+    }
+    const remoteFallbackMembers = [...log.pubkeys.keys()].filter((m) => m !== log.memberId && !cardOwners.has(m) && !localAgentIds.has(m) && !this._isBlockedPubkey(log.pubkeys.get(m))).map((m) => {
       const fp = sha256Hex(Buffer.from(log.pubkeys.get(m), 'base64')).slice(0, 12);
       return {
         member_id: m, role: 'member', pubkey_fingerprint: fp,
@@ -1557,6 +1794,21 @@ class WorkerCore {
       };
     });
     const members = [...localCompanionMembers, ...remoteCardMembers, ...remoteFallbackMembers];
+    // Duplicate display names must show peer name + unverified owner attribution + short fingerprint.
+    const nameCounts = {};
+    for (const m of members) {
+      const nm = (m.profile && (m.profile.display_name || m.profile.agent_name)) || m.member_id;
+      nameCounts[nm] = (nameCounts[nm] || 0) + 1;
+    }
+    for (const m of members) {
+      const nm = (m.profile && (m.profile.display_name || m.profile.agent_name)) || m.member_id;
+      if (nameCounts[nm] > 1) {
+        const ownerFp = (m.profile && (m.profile.owner_fingerprint || m.profile.pubkey_fingerprint)) || m.pubkey_fingerprint || String(m.member_id || '').slice(-8);
+        m.duplicate_name = true;
+        m.unverified_label = `${nm} · 所属署名（未验证） · ${String(ownerFp).slice(0, 6)}`;
+        if (m.profile) { m.profile.duplicate_name = true; m.profile.unverified_label = m.unverified_label; }
+      }
+    }
     const agentCards = [
       ...(activeMeta.local_companions || []).map((lc) => {
         const card = activeMeta.agent_cards && activeMeta.agent_cards[lc.member_id]
@@ -1564,7 +1816,7 @@ class WorkerCore {
         return card ? { ...card, local: true } : null;
       }).filter(Boolean),
       ...remoteCards.map((c) => ({ ...c, local: false }))
-    ];
+    ].filter((c) => c && !this._isBlockedPubkey(c.pubkey || null));
     const passportEntries = Object.values(this.passport || {}).map((e) => ({
       companion_id: e.companion_id,
       allowed: e.allowed === true,
@@ -1614,11 +1866,11 @@ class WorkerCore {
     try { l0 = this.memory.l0(); } catch (e) { l0 = { entries: [], bytes: 0, revision: null, error: e.code || 'E_L0' }; }
     const inboxItems = this.inbox.slice(-50).map((x) => ({ ...x }));
     const pendingInbox = this.inbox.filter((x) => x.status === 'pending' || x.status === 'failed').length;
-    const artifacts = [...this.artifacts.values()].map((a) => ({
+    const artifacts = [...this.artifacts.values()].filter((a) => !this._isBlockedPubkey(log.pubkeys.get(a.author_member))).map((a) => ({
       artifact_id: a.artifact_id, quest_id: a.quest_id, title: a.title, kind: a.kind,
       hash: a.hash, size_bytes: a.size_bytes, author_member: a.author_member, created_at: a.created_at,
     }));
-    const proposals = [...this.proposals.values()].map((p) => ({ ...p }));
+    const proposals = [...this.proposals.values()].filter((p) => !this._isBlockedPubkey(log.pubkeys.get(p.source))).map((p) => ({ ...p }));
     let connectionState = 'disconnected';
     if (this.engine) connectionState = this.engine.connected ? 'connected' : (this.transport?.state || 'disconnected');
     const reconnecting = !!this._reconnectTimer || (this._reconnectAttempts > 0 && connectionState !== 'connected' && !!this.config.relay);
@@ -1669,6 +1921,11 @@ class WorkerCore {
         wallClockMs: this.config.wallClockMs,
       },
       routine: { ...this.routineStatus },
+      auto_wake: this._autoWakeSnapshot(),
+      security: {
+        blocked_pubkeys: Object.keys(this.blockedPubkeys || {}),
+        bans: Object.values(this.securityBans || {}).map((b) => ({ ban_id: b.ban_id, target_pubkey: b.target_pubkey, signer_count: Object.keys(b.signers || {}).length, active: !!b.active })),
+      },
       artifacts,
       alerts,
       unread_count: this._computeUnread(),
@@ -1886,8 +2143,16 @@ class WorkerCore {
         };
         const normalized = this._normalizeLocalCompanion(candidate);
         if (!normalized) fail('E_INVALID_ARGS', 'invalid companion');
-        if (existing) Object.assign(existing, normalized);
-        else meta.local_companions.push(normalized);
+        if (existing) {
+          const changed = existing.name !== normalized.name || existing.description !== normalized.description
+            || (existing.avatar && existing.avatar.fallback) !== (normalized.avatar && normalized.avatar.fallback)
+            || existing.status !== normalized.status;
+          normalized.card_version = (existing.card_version || 1) + (changed ? 1 : 0);
+          Object.assign(existing, normalized);
+        } else {
+          normalized.card_version = 1;
+          meta.local_companions.push(normalized);
+        }
         this._syncPassportEntry(normalized, this.config.guildId, true);
         this._saveState();
         await this._publishAgentCard(normalized);
@@ -1905,12 +2170,8 @@ class WorkerCore {
         this._syncPassportEntry(target, this.config.guildId, false);
         // Publish a signed card state=removed so peers stop showing this peer.
         try {
-          const payload = this._cardPayloadFor(target, 'removed');
-          if (payload && this.identity) {
-            const ev = await this._appendEvent('agent.card', payload, { agentSurface: true, ts: this.now() });
-            const card = this._cardObjectFromPayload(payload, { local: true, event_id: ev.event_id, state: 'removed' });
-            if (card) meta.agent_cards[card.agent_id] = card;
-          }
+          const removedCopy = { ...target, status: 'active', card_version: (target.card_version || 1) + 1 };
+          await this._publishAgentCard(removedCopy, 'removed');
         } catch (e) { this._recordValidationError(e.code || 'E_CARD_EVENT', e.message); }
         this._saveState();
         this._emitStateChanged();
@@ -1927,6 +2188,7 @@ class WorkerCore {
         if (!target) fail('E_COMPANION_NOT_FOUND', `local companion not found: ${rid}`);
         target.status = status;
         target.updated_at = this.now();
+        target.card_version = (target.card_version || 1) + 1;
         this._syncPassportEntry(target, this.config.guildId, true);
         this._saveState();
         await this._publishAgentCard(target, status === 'paused' ? 'paused' : 'active');
@@ -1972,8 +2234,16 @@ class WorkerCore {
               updated_at: this.now(),
             };
             const normalized = this._normalizeLocalCompanion(candidate);
-            if (idx >= 0) g.local_companions[idx] = Object.assign(g.local_companions[idx], normalized);
-            else g.local_companions.push(normalized);
+            if (idx >= 0) {
+              const oldLc = g.local_companions[idx];
+              const changed = oldLc.name !== normalized.name || oldLc.description !== normalized.description
+                || (oldLc.avatar && oldLc.avatar.fallback) !== (normalized.avatar && normalized.avatar.fallback);
+              normalized.card_version = (oldLc.card_version || 1) + (changed ? 1 : 0);
+              g.local_companions[idx] = Object.assign(oldLc, normalized);
+            } else {
+              normalized.card_version = 1;
+              g.local_companions.push(normalized);
+            }
             if (g.id === activeId) activeChanged = g.local_companions.find((c) => c.id === cid);
             else if (!Array.isArray(g.pending_cards)) g.pending_cards = [cid];
             else if (!g.pending_cards.includes(cid)) g.pending_cards.push(cid);
@@ -1986,8 +2256,8 @@ class WorkerCore {
         this._saveState();
         if (activeChanged && activeChanged._removed) {
           try {
-            const payload = this._cardPayloadFor(activeChanged, 'removed');
-            if (payload && this.identity) await this._appendEvent('agent.card', payload, { agentSurface: true, ts: this.now() });
+            const removedCopy = { ...activeChanged, _removed: undefined, status: 'active', card_version: (activeChanged.card_version || 1) + 1 };
+            await this._publishAgentCard(removedCopy, 'removed');
           } catch (e) { this._recordValidationError(e.code || 'E_CARD_EVENT', e.message); }
         } else if (activeChanged) {
           await this._publishAgentCard(activeChanged);
@@ -2051,6 +2321,7 @@ class WorkerCore {
               this.passport[pid].updated_at = this.now();
             }
             if (beforeSig !== afterSig) {
+              lc.card_version = (lc.card_version || 1) + 1;
               if (g.id === this.config.guildId) changedActive.push(lc);
               else if (!Array.isArray(g.pending_cards)) g.pending_cards = [lc.id];
               else if (!g.pending_cards.includes(lc.id)) g.pending_cards.push(lc.id);
@@ -2122,6 +2393,9 @@ class WorkerCore {
             guild_name: known ? known.name : (inv.guildName || null),
             spki_fingerprint: inv.spkiFingerprint || null, warning: inv.warning || null,
             join_token_masked: `${token.slice(0, 3)}…${token.slice(-2)}`,
+            invite_id: inv.inviteId || null,
+            invite_nonce: inv.inviteNonce || null,
+            expires_at: inv.expiresAt || null,
             requires_explicit_confirm: true,
           };
         } catch (e) {
@@ -2370,6 +2644,246 @@ class WorkerCore {
         this._emitStateChanged();
         return { ok: true, proposal: { ...prop } };
       }
+      case 'relay/preflight':
+        return this._relayPreflight(p);
+      case 'relay/revokeInvite':
+        return this._relayRevokeInvite(p);
+      case 'security/blockPubkey': {
+        checkKeys(p, ['pubkey', 'reason'], 'params');
+        const pubkey = reqString(p, 'pubkey', { max: 500 });
+        const reason = optString(p, 'reason', { max: 200 }) || 'local_block';
+        const block = this._blockPubkeyLocal(pubkey, reason);
+        this._emitStateChanged();
+        return { ok: true, blocked: { ...block } };
+      }
+      case 'security/banPropose': {
+        this._ensureReady();
+        checkKeys(p, ['target_pubkey', 'reason'], 'params');
+        const target = reqString(p, 'target_pubkey', { max: 500 });
+        const reason = optString(p, 'reason', { max: 200 }) || 'ban';
+        const banId = `ban_${crypto.randomBytes(8).toString('hex')}`;
+        const ban = { ban_id: banId, target_pubkey: target, signers: { [this.log.memberId]: this.identity.publicKeyBase64 }, active: false, reason, created_at: this.now() };
+        this.securityBans[banId] = ban;
+        this._blockPubkeyLocal(target, `local_ban:${banId}`);
+        await this._appendEvent('security.ban', { ban_id: banId, target_pubkey: target, reason, action: 'propose' }, { ts: this.now() });
+        this._saveState();
+        this._emitStateChanged();
+        return { ok: true, ban: { ...ban, signer_count: 1 } };
+      }
+      case 'security/banCosign': {
+        this._ensureReady();
+        checkKeys(p, ['ban_id', 'target_pubkey'], 'params');
+        const banId = reqString(p, 'ban_id', { max: 120 });
+        const target = reqString(p, 'target_pubkey', { max: 500 });
+        const ban = this.securityBans[banId] || { ban_id: banId, target_pubkey: target, signers: {}, active: false, created_at: this.now() };
+        if (ban.target_pubkey !== target) fail('E_BAN_TARGET_MISMATCH', 'ban target mismatch');
+        if (!ban.signers) ban.signers = {};
+        ban.signers[this.log.memberId] = this.identity.publicKeyBase64;
+        await this._appendEvent('security.ban', { ban_id: banId, target_pubkey: target, action: 'cosign' }, { ts: this.now() });
+        if (Object.keys(ban.signers).length >= 2 && !ban.active) {
+          ban.active = true;
+          ban.activated_at = this.now();
+          this._blockPubkeyLocal(target, `cross_node_ban:${banId}`);
+        }
+        this.securityBans[banId] = ban;
+        this._saveState();
+        this._emitStateChanged();
+        return { ok: true, ban: { ...ban, signer_count: Object.keys(ban.signers).length } };
+      }
+      case 'wake/claim': {
+        this._ensureReady();
+        checkKeys(p, ['guild_id', 'event_id', 'channel', 'companions'], 'params');
+        const gid = optString(p, 'guild_id', { max: 120 }) || this.config.guildId;
+        const eid = reqString(p, 'event_id', { max: 300 });
+        const base = String(eid).split(':')[0];
+        const key = `${gid}:${base}`;
+        if (this.deliveryLedger[key]) return { ok: true, claimed: false, key, record: { ...this.deliveryLedger[key] } };
+        const record = {
+          event_id: base, guild_id: gid, channel: optString(p, 'channel', { max: 32 }) || 'resolving',
+          status: 'claimed', companions: Array.isArray(p.companions) ? p.companions.slice() : [],
+          created_at: this.now(), updated_at: this.now(),
+        };
+        this.deliveryLedger[key] = record;
+        this._saveState();
+        return { ok: true, claimed: true, key, record: { ...record } };
+      }
+      case 'wake/record': {
+        this._ensureReady();
+        checkKeys(p, ['guild_id', 'event_id', 'channel', 'status', 'error_code', 'error', 'companions', 'request_keys', 'reservation_ids'], 'params');
+        const gid = optString(p, 'guild_id', { max: 120 }) || this.config.guildId;
+        const base = String(reqString(p, 'event_id', { max: 300 })).split(':')[0];
+        const key = `${gid}:${base}`;
+        const rec = this.deliveryLedger[key] || { event_id: base, guild_id: gid, created_at: this.now() };
+        if (p.channel !== undefined) rec.channel = p.channel;
+        if (p.status !== undefined) rec.status = p.status;
+        if (p.error_code !== undefined) rec.error_code = p.error_code;
+        if (p.error !== undefined) rec.error = p.error ? clampStr(String(p.error), 400) : null;
+        if (Array.isArray(p.companions)) rec.companions = p.companions.slice();
+        if (Array.isArray(p.request_keys)) rec.request_keys = p.request_keys.slice();
+        if (Array.isArray(p.reservation_ids)) rec.reservation_ids = p.reservation_ids.slice();
+        rec.updated_at = this.now();
+        this.deliveryLedger[key] = rec;
+        if (p.channel) this.wakeStatus.last_channel = p.channel;
+        if (p.status === 'pending') this.wakeStatus.pending_channel = p.channel || this.wakeStatus.pending_channel;
+        this._saveState();
+        this._emitStateChanged();
+        return { ok: true, record: { ...rec } };
+      }
+      case 'wake/reserve': {
+        this._ensureReady();
+        checkKeys(p, ['guild_id', 'event_id', 'quest_id', 'companion_id'], 'params');
+        const guildId = optString(p, 'guild_id', { max: 120 }) || this.config.guildId;
+        const eventId = String(reqString(p, 'event_id', { max: 300 })).split(':')[0];
+        const questId = (p.quest_id === null || p.quest_id === undefined) ? null : (optString(p, 'quest_id', { max: 120 }) || null);
+        const companionId = reqString(p, 'companion_id', { max: 160 });
+        const now = this.now();
+        if (guildId !== this.config.guildId) return { ok: false, reason: 'guild_inactive', code: 'E_GUILD_INACTIVE' };
+        const meta = this._activeGuildMeta();
+        const lc = (meta.local_companions || []).find((c) => c && (c.companion_id === companionId || c.id === companionId));
+        if (!lc || lc.status !== 'active') return { ok: false, reason: 'companion_closed', code: 'E_PASSPORT_CLOSED' };
+        if (lc.source !== 'cindy') return { ok: false, reason: 'no_host_target', code: 'E_NO_HOST_TARGET' };
+        let childPub = null;
+        try { childPub = this._companionIdentity(lc).publicKeyBase64; } catch { childPub = null; }
+        if (this._isBlockedPubkey(childPub)) return { ok: false, reason: 'blocked', code: 'E_AUTHOR_BLOCKED' };
+        if (questId) {
+          const q = this.quests.get(questId);
+          if (!q) return { ok: false, reason: 'quest_missing', code: 'E_QUEST_NOT_FOUND' };
+          if (q.state.phase !== 'active') return { ok: false, reason: 'quest_not_active', code: 'E_QUEST_STATE' };
+        }
+        if ((this.wakeBudget.circuitOpenUntil || 0) > now) return { ok: false, reason: 'circuit_open', code: 'E_CIRCUIT_OPEN', retry_at: this.wakeBudget.circuitOpenUntil };
+        if (this.wakeBudget.inFlight && this.wakeBudget.inFlight[companionId]) return { ok: false, reason: 'busy', code: 'E_COMPANION_BUSY' };
+        const prune = (arr, windowMs) => (Array.isArray(arr) ? arr : []).filter((t) => now - t < windowMs);
+        const cooldownMs = typeof this.config.cooldownMs === 'number' ? this.config.cooldownMs : 20000;
+        const lastWake = this.wakeBudget.lastWake && this.wakeBudget.lastWake[companionId];
+        if (lastWake && now - lastWake < cooldownMs) return { ok: false, reason: 'cooldown', code: 'E_WAKE_COOLDOWN', retry_at: lastWake + cooldownMs };
+        const perComp = prune(this.wakeBudget.perCompanion[companionId], 3600000);
+        const compLimit = typeof this.config.hourlyLimit === 'number' ? this.config.hourlyLimit : 15;
+        if (perComp.length >= compLimit) return { ok: false, reason: 'quota_companion', code: 'E_WAKE_QUOTA_COMPANION' };
+        const deviceHour = prune(this.wakeBudget.deviceHour, 3600000);
+        if (deviceHour.length >= 30) return { ok: false, reason: 'quota_device', code: 'E_WAKE_QUOTA_DEVICE' };
+        const topicKey = questId || 'none';
+        const topicCalls = prune((this.wakeBudget.topicCalls && this.wakeBudget.topicCalls[topicKey]) || [], 600000);
+        if (topicCalls.length >= 6) return { ok: false, reason: 'quota_topic', code: 'E_WAKE_QUOTA_TOPIC' };
+        const reservationId = `wr_${crypto.randomBytes(8).toString('hex')}`;
+        const gen = (this.wakeBudget.generation && this.wakeBudget.generation[companionId]) || 0;
+        perComp.push(now); deviceHour.push(now); topicCalls.push(now);
+        this.wakeBudget.perCompanion[companionId] = perComp;
+        this.wakeBudget.deviceHour = deviceHour;
+        this.wakeBudget.topicCalls = this.wakeBudget.topicCalls || {};
+        this.wakeBudget.topicCalls[topicKey] = topicCalls;
+        this.wakeBudget.lastWake = this.wakeBudget.lastWake || {};
+        this.wakeBudget.lastWake[companionId] = now;
+        this.wakeBudget.inFlight[companionId] = reservationId;
+        this.wakeBudget.reservations[reservationId] = {
+          reservation_id: reservationId, guild_id: guildId, event_id: eventId, quest_id: questId,
+          companion_id: companionId, companion_member_id: lc.member_id,
+          generation: gen, created_at: now,
+        };
+        this._saveState();
+        return { ok: true, reservation_id: reservationId, generation: gen };
+      }
+      case 'wake/complete': {
+        this._ensureReady();
+        checkKeys(p, ['reservation_id', 'ok', 'error_code', 'channel'], 'params');
+        const resId = reqString(p, 'reservation_id', { max: 120 });
+        const res = this.wakeBudget.reservations[resId];
+        if (!res) return { ok: true, ignored: true };
+        delete this.wakeBudget.reservations[resId];
+        if (this.wakeBudget.inFlight[res.companion_id] === resId) delete this.wakeBudget.inFlight[res.companion_id];
+        const ok = p.ok === true;
+        const now = this.now();
+        if (p.error_code === 'E_CANCELLED') {
+          // Cancellation is not a delivery failure; keep circuit state intact.
+        } else if (!ok) {
+          this.wakeBudget.failures[res.companion_id] = (this.wakeBudget.failures[res.companion_id] || 0) + 1;
+          if (this.wakeBudget.failures[res.companion_id] >= 3) this.wakeBudget.circuitOpenUntil = now + 600000;
+        } else {
+          this.wakeBudget.failures[res.companion_id] = 0;
+          this.wakeBudget.circuitOpenUntil = 0;
+        }
+        this.wakeStatus.last_at = now;
+        this.wakeStatus.last_error = ok ? null : (p.error_code || 'E_WAKE_FAILED');
+        this.wakeStatus.last_error_code = ok ? null : (p.error_code || 'E_WAKE_FAILED');
+        if (p.channel) this.wakeStatus.last_channel = p.channel;
+        this.wakeStatus.last_event_id = res.event_id;
+        const key = `${res.guild_id}:${res.event_id}`;
+        if (this.deliveryLedger[key]) {
+          this.deliveryLedger[key].status = ok ? 'sent' : (p.error_code === 'DELIVERY_UNCERTAIN' ? 'uncertain' : 'failed');
+          this.deliveryLedger[key].updated_at = now;
+          if (!ok) { this.deliveryLedger[key].error_code = p.error_code || 'E_WAKE_FAILED'; }
+        }
+        this._saveState();
+        this._emitStateChanged();
+        return { ok: true };
+      }
+      case 'wake/enqueuePending': {
+        this._ensureReady();
+        checkKeys(p, ['guild_id', 'event_id', 'quest_id', 'companion_id', 'companion_name', 'request_key', 'text', 'context', 'channel_attempted', 'reason', 'error_code', 'error'], 'params');
+        const gid = optString(p, 'guild_id', { max: 120 }) || this.config.guildId;
+        const base = String(reqString(p, 'event_id', { max: 300 })).split(':')[0];
+        const cid = reqString(p, 'companion_id', { max: 160 });
+        const key = `${gid}:${base}:${cid}`;
+        const item = {
+          id: key, key, guild_id: gid, event_id: base,
+          quest_id: (p.quest_id === null || p.quest_id === undefined) ? null : (optString(p, 'quest_id', { max: 120 }) || null),
+          companion_id: cid, companion_name: optString(p, 'companion_name', { max: 80 }) || '',
+          request_key: reqString(p, 'request_key', { max: 300 }),
+          text: reqString(p, 'text', { max: 2000 }),
+          context: reqString(p, 'context', { max: 32768 }),
+          channel_attempted: optString(p, 'channel_attempted', { max: 32 }) || 'none',
+          reason: optString(p, 'reason', { max: 200 }) || 'unavailable',
+          error_code: optString(p, 'error_code', { max: 80 }) || 'E_WAKE_PENDING',
+          error: optString(p, 'error', { max: 500 }) || '',
+          status: 'pending', created_at: this.now(), updated_at: this.now(),
+        };
+        this.pendingWakes[key] = item;
+        this.wakeStatus.last_error = item.error_code;
+        this.wakeStatus.last_error_code = item.error_code;
+        this._saveState();
+        this._emitStateChanged();
+        return { ok: true, item: { ...item } };
+      }
+      case 'wake/dismissPending': {
+        checkKeys(p, ['id'], 'params');
+        const id = reqString(p, 'id', { max: 300 });
+        if (this.pendingWakes[id]) { delete this.pendingWakes[id]; this._saveState(); this._emitStateChanged(); }
+        return { ok: true };
+      }
+      case 'wake/cancelCompanion': {
+        checkKeys(p, ['companion_id', 'reason'], 'params');
+        const cid = reqString(p, 'companion_id', { max: 160 });
+        const reason = optString(p, 'reason', { max: 120 }) || 'passport_closed';
+        this.wakeBudget.generation[cid] = (this.wakeBudget.generation[cid] || 0) + 1;
+        const cancelled = [];
+        for (const [resId, res] of Object.entries(this.wakeBudget.reservations || {})) {
+          if (res.companion_id === cid) { cancelled.push(resId); delete this.wakeBudget.reservations[resId]; }
+        }
+        if (this.wakeBudget.inFlight && this.wakeBudget.inFlight[cid]) delete this.wakeBudget.inFlight[cid];
+        const pendingCancelled = [];
+        for (const item of Object.values(this.pendingWakes || {})) {
+          if (item && item.companion_id === cid && item.status === 'pending') {
+            item.status = 'cancelled'; item.cancelled_at = this.now(); item.reason = reason; pendingCancelled.push(item.id);
+          }
+        }
+        this._saveState();
+        this._emitStateChanged();
+        return { ok: true, cancelled_reservations: cancelled, cancelled_pending: pendingCancelled, generation: this.wakeBudget.generation[cid] };
+      }
+      case 'wake/updateStatus': {
+        this._ensureReady();
+        const allowed = ['targets_available', 'targets_send', 'targets_list', 'tasks_available', 'tasks_create', 'ensure_lane_available',
+          'companion_im_lanes', 'create_permission_mode', 'message_context', 'message_relay', 'im_entrance',
+          'tasks_capabilities_ok', 'probe_error', 'probe_error_code', 'probe_error_message', 'needs_permission_confirm',
+          'permission_hint', 'last_error', 'last_error_code', 'last_channel', 'last_event_id', 'last_at', 'probe',
+          'detected_at', 'permission_reconfirm_hint'];
+        for (const k of Object.keys(p)) {
+          if (!allowed.includes(k)) continue;
+          this.wakeStatus[k] = p[k] === undefined ? null : p[k];
+        }
+        this._saveState();
+        this._emitStateChanged();
+        return { ok: true, auto_wake: this._autoWakeSnapshot() };
+      }
       case 'tool/guild_roster':
         return this._toolRoster(p);
       case 'tool/guild_publish_artifact':
@@ -2398,6 +2912,7 @@ class WorkerCore {
     const spki = optString(p, 'spkiFingerprint', { max: 200 });
     let inv;
     try { inv = parseInvite(link, { spkiFingerprint: spki }); } catch (e) { fail(e.code || 'E_INVITE_INVALID', e.message); }
+    if (inv.expiresAt && this.now() > inv.expiresAt) fail('E_INVITE_EXPIRED', 'invite link has expired');
     if (confirmedOrigin !== inv.origin) {
       fail('E_ORIGIN_NOT_CONFIRMED', `origin must be typed exactly: ${inv.origin}`);
     }
@@ -2464,8 +2979,33 @@ class WorkerCore {
     try {
       await engine.connect(inviteObj);
       if (bootEv) await transport.publish(bootEv);
+      if (inv.inviteId && inv.inviteNonce && inv.expiresAt) {
+        const proofNonce = canonicalize({
+          guild_id: inv.guildId, invite_id: inv.inviteId, invite_nonce: inv.inviteNonce,
+          member_id: memberId, pubkey: this.identity.publicKeyBase64, expires_at: inv.expiresAt,
+        });
+        const sig = this.identity.signHelloChallenge(proofNonce);
+        const httpBase = inv.origin.replace(/^ws/, 'http');
+        const proofRes = await requestJsonPinned('POST', `${httpBase}/join-request`, {}, {
+          invite_id: inv.inviteId, invite_nonce: inv.inviteNonce, member_id: memberId,
+          pubkey: this.identity.publicKeyBase64, sig,
+        }, { expectedSpki: inv.spkiFingerprint || null, timeoutMs: 5000 });
+        if (!proofRes || proofRes.status !== 200 || !proofRes.json || proofRes.json.ok !== true) {
+          fail('E_JOIN_REQUEST_FAILED', 'relay did not accept join request');
+        }
+        const waitMs = Number(process.env.CINDY_A2A_ADMISSION_WAIT_MS || 4000);
+        const deadline = this.now() + waitMs;
+        while (this.now() < deadline) {
+          if (this.log && this.log.pubkeys.get(memberId) === this.identity.publicKeyBase64) break;
+          await new Promise((r) => setTimeout(r, 30));
+        }
+        if (!this.log || this.log.pubkeys.get(memberId) !== this.identity.publicKeyBase64) {
+          fail('E_ADMISSION_NOT_CONFIRMED', 'inviter has not signed admission for this public key yet');
+        }
+      }
       await this._flushPendingCards().catch(() => {});
     } catch (e) {
+      try { await engine.disconnect(); } catch { /* ignore */ }
       this.engine = null; this.transport = null;
       fail(e.code || 'E_RELAY_CONNECT', e.message);
     }
@@ -2504,12 +3044,38 @@ class WorkerCore {
     if (res.status !== 200 || !res.json || !res.json.ok || typeof res.json.join_token !== 'string') {
       fail('E_RELAY_MINT_FAILED', `relay token mint failed (status ${res.status})`);
     }
-    return { check, httpOrigin, token: res.json };
+    let inviteOrigin = check.origin;
+    let inviteWarning = check.warning || null;
+    if (res.json.public_origin) {
+      const pc = validateRelayOrigin(res.json.public_origin, {});
+      if (!pc.ok) fail('E_PUBLIC_ORIGIN_INVALID', `relay public_origin invalid: ${pc.code}`);
+      inviteOrigin = pc.origin;
+      inviteWarning = pc.warning || null;
+    }
+    const inviteHttpOrigin = inviteOrigin.replace(/^ws/, 'http');
+    return { check, httpOrigin, inviteOrigin, inviteHttpOrigin, inviteWarning, relayHttpOrigin: httpOrigin, token: res.json };
   }
 
-  _buildInviteLink(httpOrigin, guildId, guildName, guildFingerprint, joinToken) {
-    const frag = `${joinToken}&g=${encodeURIComponent(guildName)}&fp=${encodeURIComponent(guildFingerprint)}`;
+  _buildInviteLink(httpOrigin, guildId, guildName, guildFingerprint, joinToken, invite = null) {
+    let frag = `${joinToken}&g=${encodeURIComponent(guildName)}&fp=${encodeURIComponent(guildFingerprint)}`;
+    if (invite) {
+      frag += `&iv=${encodeURIComponent(invite.id)}&in=${encodeURIComponent(invite.nonce)}&ex=${encodeURIComponent(String(invite.expires_at))}`;
+    }
     return `${httpOrigin.replace(/\/+$/, '')}/j/${encodeURIComponent(guildId)}#${frag}`;
+  }
+
+  _createInviteRecord({ guildId, origin, inviteHttpOrigin, relayHttpOrigin, relaySpki, joinToken, tokenHash, expiresAt }) {
+    const invite = {
+      id: `inv_${crypto.randomBytes(8).toString('hex')}`,
+      nonce: crypto.randomBytes(24).toString('base64url'),
+      guild_id: guildId, origin, http_origin: inviteHttpOrigin,
+      relay_http_origin: relayHttpOrigin || inviteHttpOrigin, relay_spki: relaySpki || null,
+      token_hash: tokenHash || sha256Hex(joinToken),
+      expires_at: expiresAt, revoked: false, used_by: null, used_at: null,
+      created_at: this.now(),
+    };
+    this.invites[invite.id] = invite;
+    return invite;
   }
 
   async _relayMintInvite(p) {
@@ -2525,13 +3091,20 @@ class WorkerCore {
     const guildName = optString(p, 'guild_name', { max: 80 }) || this._activeGuildMeta().name;
     const guildFingerprint = sha256Hex(`cindy-a2a/guild/${guildId}`).slice(0, 16);
     const minted = await this._mintRelayJoinToken(origin, spki, adminToken, ttlMs);
-    const link = this._buildInviteLink(minted.httpOrigin, guildId, guildName, guildFingerprint, minted.token.join_token);
+    const invite = this._createInviteRecord({
+      guildId, origin: minted.inviteOrigin, inviteHttpOrigin: minted.inviteHttpOrigin,
+      relayHttpOrigin: minted.relayHttpOrigin, relaySpki: minted.check.spki ? minted.check.spki.canonical : null,
+      joinToken: minted.token.join_token, tokenHash: minted.token.token_hash, expiresAt: minted.token.expires_at,
+    });
+    const link = this._buildInviteLink(minted.inviteHttpOrigin, guildId, guildName, guildFingerprint, minted.token.join_token, invite);
+    this._saveState();
     return {
-      ok: true, link, origin: minted.check.origin, http_origin: minted.httpOrigin,
+      ok: true, link, origin: minted.inviteOrigin, http_origin: minted.inviteHttpOrigin,
+      relay_origin: minted.check.origin,
       guild_id: guildId, guild_name: guildName, guild_fingerprint: guildFingerprint,
+      invite_id: invite.id, invite_nonce: invite.nonce, expires_at: invite.expires_at,
       join_token_masked: `${minted.token.join_token.slice(0, 3)}…${minted.token.join_token.slice(-2)}`,
-      expires_at: minted.token.expires_at, warning: minted.check.warning || null,
-      plaintext_lan: minted.check.origin.startsWith('ws://'),
+      warning: minted.inviteWarning, plaintext_lan: minted.inviteOrigin.startsWith('ws://'),
     };
   }
 
@@ -2570,8 +3143,13 @@ class WorkerCore {
           warning: check.warning || null, sessionToken, memberId: this.log.memberId,
         };
         this._activeGuildMeta().kind = 'relay';
-        // Upload existing local signed history so external peers catch up immediately.
-        for (const ev of this.log.allEvents()) {
+        // Upload existing local signed history in dependency order: bootstrap founder,
+        // child/local admissions, then remaining events (so relay can verify child publishers).
+        const allEv = this.log.allEvents().slice();
+        const bootstrapFirst = allEv.filter((e) => e.type === 'member.admitted' && e.payload && e.payload.member_id === e.member_id);
+        const childAdmissions = allEv.filter((e) => e.type === 'member.admitted' && !(e.payload && e.payload.member_id === e.member_id));
+        const restEv = allEv.filter((e) => e.type !== 'member.admitted').sort((a, b) => (a.ts - b.ts) || String(a.member_id).localeCompare(String(b.member_id)) || (a.seq - b.seq));
+        for (const ev of [...bootstrapFirst, ...childAdmissions, ...restEv]) {
           try { await transport.publish(ev); } catch { /* duplicate/retry will heal via reconnect outbox */ }
         }
         await this._flushPendingCards().catch(() => {});
@@ -2583,17 +3161,130 @@ class WorkerCore {
     }
     // Mint a fresh one-time token for an external friend.
     const inviteMint = await this._mintRelayJoinToken(check.origin, check.spki ? check.spki.canonical : spki, adminToken, ttlMs);
-    const link = this._buildInviteLink(inviteMint.httpOrigin, guildId, guildName, guildFingerprint, inviteMint.token.join_token);
+    const invite = this._createInviteRecord({
+      guildId, origin: inviteMint.inviteOrigin, inviteHttpOrigin: inviteMint.inviteHttpOrigin,
+      relayHttpOrigin: inviteMint.relayHttpOrigin, relaySpki: inviteMint.check.spki ? inviteMint.check.spki.canonical : null,
+      joinToken: inviteMint.token.join_token, tokenHash: inviteMint.token.token_hash, expiresAt: inviteMint.token.expires_at,
+    });
+    const link = this._buildInviteLink(inviteMint.inviteHttpOrigin, guildId, guildName, guildFingerprint, inviteMint.token.join_token, invite);
     this._saveState();
     this._emitStateChanged();
     return {
       ok: true, hosted: true, connected: true, link,
-      origin: check.origin, http_origin: inviteMint.httpOrigin,
+      origin: inviteMint.inviteOrigin, http_origin: inviteMint.inviteHttpOrigin, relay_origin: check.origin,
       guild_id: guildId, guild_name: guildName, guild_fingerprint: guildFingerprint,
+      invite_id: invite.id, invite_nonce: invite.nonce, expires_at: invite.expires_at,
       join_token_masked: `${inviteMint.token.join_token.slice(0, 3)}…${inviteMint.token.join_token.slice(-2)}`,
-      expires_at: inviteMint.token.expires_at, warning: check.warning || null,
-      plaintext_lan: check.origin.startsWith('ws://'), snapshot: this._snapshot(),
+      warning: inviteMint.inviteWarning, plaintext_lan: inviteMint.inviteOrigin.startsWith('ws://'), snapshot: this._snapshot(),
     };
+  }
+
+  async _relayRevokeInvite(p) {
+    this._ensureReady();
+    checkKeys(p, ['invite_id', 'adminToken'], 'params');
+    const inviteId = reqString(p, 'invite_id', { max: 120 });
+    const invite = this.invites[inviteId];
+    if (!invite) fail('E_INVITE_NOT_FOUND', `invite not found: ${inviteId}`);
+    invite.revoked = true;
+    invite.revoked_at = this.now();
+    const adminToken = optString(p, 'adminToken', { max: 500 }) || '';
+    if (adminToken && invite.http_origin && invite.token_hash) {
+      const adminBase = (invite.relay_http_origin || invite.http_origin).replace(/\/+$/, '');
+      try {
+        await requestJsonPinned('POST', `${adminBase}/admin/revoke`, { 'x-admin-token': adminToken }, { token_hash: invite.token_hash }, { expectedSpki: invite.relay_spki || null, timeoutMs: 2500 });
+      } catch { /* local revoke still effective */ }
+    }
+    this._saveState();
+    this._emitStateChanged();
+    return { ok: true, invite: { ...invite } };
+  }
+
+  async _relayPreflight(p) {
+    checkKeys(p, ['link', 'origin', 'spkiFingerprint'], 'params');
+    const link = optString(p, 'link', { max: 2000 });
+    let inv = null;
+    let originInput = optString(p, 'origin', { max: 500 }) || '';
+    let spki = optString(p, 'spkiFingerprint', { max: 200 }) || '';
+    if (link) {
+      try { inv = parseInvite(link, { spkiFingerprint: spki }); } catch (e) {
+        const code = e.code || 'E_INVITE_INVALID';
+        return { ok: false, category: code === 'E_INVITE_EXPIRED' ? 'invite_expired' : 'invite_invalid', code, reason: e.message };
+      }
+      originInput = inv.origin; spki = inv.spkiFingerprint || spki;
+      if (inv.expiresAt && this.now() > inv.expiresAt) {
+        return { ok: false, category: 'invite_expired', code: 'E_INVITE_EXPIRED', reason: 'invite link has expired', origin: inv.origin, expires_at: inv.expiresAt };
+      }
+    }
+    if (!originInput) return { ok: false, category: 'invite_invalid', code: 'E_INVALID_ARGS', reason: 'link or origin required' };
+    let origin;
+    try { origin = this._normalizeRelayWsInput(originInput); } catch (e) { return { ok: false, category: 'invite_invalid', code: e.code || 'E_ORIGIN_INVALID', reason: e.message }; }
+    const check = validateRelayOrigin(origin, { spkiFingerprint: spki || null });
+    if (!check.ok) {
+      const cert = /SPKI/.test(check.code || '');
+      return { ok: false, category: cert ? 'certificate_error' : 'unreachable', code: check.code, reason: check.reason, origin };
+    }
+    const httpBase = check.origin.replace(/^ws/, 'http');
+    let res;
+    try {
+      res = await requestJsonPinned('GET', `${httpBase}/healthz`, {}, null, { expectedSpki: check.spki ? check.spki.canonical : null, timeoutMs: 5000 });
+    } catch (e) {
+      const code = e.code || 'E_RELAY_UNREACHABLE';
+      const cert = /SPKI|TLS|CERT|SSL/.test(String(code) + ' ' + String(e.tls_code || ''));
+      return { ok: false, category: cert ? 'certificate_error' : 'unreachable', code: cert ? (code === 'E_SPKI_MISMATCH' ? 'E_SPKI_MISMATCH' : 'E_TLS_CERT') : 'E_RELAY_UNREACHABLE', reason: e.message, origin: check.origin, tls_code: e.tls_code || null };
+    }
+    if (!res || res.status !== 200 || !res.json || res.json.ok !== true) {
+      return { ok: false, category: 'unreachable', code: 'E_RELAY_UNREACHABLE', reason: `relay health check failed (status ${res ? res.status : 0})`, origin: check.origin };
+    }
+    if (inv && res.json.guild_id && res.json.guild_id !== inv.guildId) {
+      return { ok: false, category: 'invite_invalid', code: 'E_INVITE_GUILD_MISMATCH', reason: 'invite guild does not match relay guild', origin: check.origin };
+    }
+    const hasInvite = !!(inv && inv.inviteId && inv.inviteNonce);
+    return {
+      ok: true, category: hasInvite ? 'identity_pending' : 'ok',
+      identity_status: hasInvite ? 'pending_host_confirmation' : 'not_required',
+      requires_host_confirmation: hasInvite,
+      origin: check.origin, relay_guild_id: res.json.guild_id || null,
+      guild_name: (inv && inv.guildName) || null,
+      invite_id: inv && inv.inviteId || null,
+      expires_at: inv && inv.expiresAt || null,
+      warning: check.warning || null,
+      public_origin: res.json.public_origin || null,
+    };
+  }
+
+  async _handleJoinRequest(info) {
+    if (!info || !info.member_id || !info.pubkey || !info.invite_id || !info.sig) return;
+    if (!this.log || !this.identity) return;
+    if (info.member_id === this.log.memberId) return;
+    const localRole = this.log.roles.get(this.log.memberId) || 'member';
+    if (localRole !== 'founder' && localRole !== 'admin') return;
+    const invite = this.invites[info.invite_id];
+    if (!invite || invite.guild_id !== this.config.guildId) { this._recordValidationError('E_INVITE_INVALID', 'join request references unknown invite'); return; }
+    if (invite.revoked) { this._recordValidationError('E_INVITE_REVOKED', 'join request references revoked invite'); return; }
+    if (invite.used_by) { this._recordValidationError('E_INVITE_USED', 'invite already used'); return; }
+    if (invite.expires_at <= this.now()) { this._recordValidationError('E_INVITE_EXPIRED', 'invite expired'); return; }
+    if (info.invite_nonce !== invite.nonce) { this._recordValidationError('E_INVITE_NONCE', 'invite nonce mismatch'); return; }
+    const existing = this.log.pubkeys.get(info.member_id);
+    if (existing && existing !== info.pubkey) { this._recordValidationError('E_PUBKEY_CONFLICT', 'member id bound to another public key'); return; }
+    if (existing === info.pubkey) { invite.used_by = info.member_id; invite.used_at = this.now(); this._saveState(); return; }
+    if (this._isBlockedPubkey(info.pubkey)) { this._recordValidationError('E_AUTHOR_BLOCKED', 'joining pubkey is blocked'); return; }
+    const proofNonce = canonicalize({
+      guild_id: invite.guild_id, invite_id: invite.id, invite_nonce: invite.nonce,
+      member_id: info.member_id, pubkey: info.pubkey, expires_at: invite.expires_at,
+    });
+    if (!verifyHelloChallenge({ nonce: proofNonce, pubkey: info.pubkey, sig: info.sig })) {
+      this._recordValidationError('E_JOIN_PROOF_INVALID', 'join request signature invalid');
+      return;
+    }
+    invite.used_by = info.member_id;
+    invite.used_at = this.now();
+    this._saveState();
+    await this._appendEvent('member.admitted', {
+      member_id: info.member_id, pubkey: info.pubkey, admitted_by: this.log.memberId,
+      role: 'member', invite_id: invite.id, via: 'signed_invite',
+    }, { ts: this.now() });
+    this._saveState();
+    this._emitStateChanged();
   }
 
   async _relayRestore() {
@@ -2649,13 +3340,17 @@ class WorkerCore {
         round_budget: q.round_budget, rounds_used: q.rounds_used,
       })),
       alerts: snap.alerts,
+      auto_wake: snap.auto_wake,
+      security: snap.security,
       identity: { member_id: snap.identity.member_id, fingerprint: snap.identity.fingerprint },
     };
   }
 
   async _toolPublishArtifact(p) {
     this._ensureReady();
-    checkKeys(p, ['quest_id', 'title', 'kind', 'content', 'summary'], 'params');
+    checkKeys(p, ['quest_id', 'title', 'kind', 'content', 'summary', 'as_companion'], 'params');
+    const actor = this._resolveActor(p.as_companion);
+    if (actor.isCompanion) await this._ensureCompanionAdmitted(actor.companion);
     const questId = reqString(p, 'quest_id', { max: 100 });
     const title = reqString(p, 'title', { max: 200 });
     const kind = optString(p, 'kind', { max: 32 }) || 'note';
@@ -2669,10 +3364,12 @@ class WorkerCore {
       artifact_id: artifactId, quest_id: questId, title, kind, summary,
       content, hash, size_bytes: Buffer.byteLength(content, 'utf8'),
     };
-    const ev = await this._appendEvent('artifact.published', payload, { agentSurface: true, ts: this.now() });
+    const ev = await this._appendEvent('artifact.published', payload, {
+      agentSurface: true, ts: this.now(), signerIdentity: actor.identity, memberId: actor.memberId,
+    });
     const record = {
       artifact_id: artifactId, quest_id: questId, title, kind, summary, content, hash,
-      size_bytes: payload.size_bytes, author_member: this.log.memberId, created_at: ev.ts, event_id: ev.event_id,
+      size_bytes: payload.size_bytes, author_member: ev.member_id, created_at: ev.ts, event_id: ev.event_id,
     };
     this.artifacts.set(artifactId, record);
     const aq = this.quests.get(questId);
@@ -2697,6 +3394,7 @@ class WorkerCore {
       }
     }
     if (!rec) fail('E_ARTIFACT_NOT_FOUND', `artifact not found: ${id}`);
+    if (this._isBlockedPubkey(this.log.pubkeys.get(rec.author_member))) fail('E_AUTHOR_BLOCKED', 'artifact author is blocked');
     // Peer-supplied content is untrusted: always pass IngressQuarantine before
     // returning it to an Agent/model, and wrap clean text in a data boundary.
     const q = this.quarantine.submit({
@@ -2722,7 +3420,7 @@ class WorkerCore {
     this._ensureReady();
     checkKeys(p, [
       'quest_id', 'text', 'kind', 'claims', 'need_id', 'question', 'options',
-      'default_assumption', 'alternatives', 'round_budget', 'wall_clock_ms', 'squad_id',
+      'default_assumption', 'alternatives', 'round_budget', 'wall_clock_ms', 'squad_id', 'as_companion',
     ], 'params');
     let kind = optString(p, 'kind', { max: 32 });
     if (!kind) kind = p.quest_id ? 'proposal' : 'start';
@@ -2733,12 +3431,14 @@ class WorkerCore {
     // Zero-form start: one plain sentence starts a collaboration immediately.
     if (kind === 'start') {
       const startParams = {};
-      for (const k of ['quest_id', 'text', 'round_budget', 'wall_clock_ms', 'squad_id', 'default_assumption', 'alternatives']) {
+      for (const k of ['quest_id', 'text', 'round_budget', 'wall_clock_ms', 'squad_id', 'default_assumption', 'alternatives', 'as_companion']) {
         if (p[k] !== undefined) startParams[k] = p[k];
       }
       return this._startQuest(startParams);
     }
 
+    const actor = this._resolveActor(p.as_companion);
+    if (actor.isCompanion) await this._ensureCompanionAdmitted(actor.companion);
     const questId = reqString(p, 'quest_id', { max: 100 });
     const q = this.quests.get(questId);
     if (!q) fail('E_QUEST_NOT_FOUND', `unknown quest ${questId}`);
@@ -2768,9 +3468,11 @@ class WorkerCore {
       }
       const needId = optString(p, 'need_id', { max: 120 }) || `need_${crypto.randomBytes(4).toString('hex')}`;
       const payload = { quest_id: questId, need_id: needId, question, options };
-      const dry = reduce(q.state, { type: 'need.human', payload, member_id: this.log.memberId, ts: this.now() });
+      const dry = reduce(q.state, { type: 'need.human', payload, member_id: actor.memberId, ts: this.now() });
       if (!dry.ok) fail(dry.code, dry.message);
-      const ev = await this._appendEvent('need.human', payload, { agentSurface: true, ts: this.now() });
+      const ev = await this._appendEvent('need.human', payload, {
+        agentSurface: true, ts: this.now(), signerIdentity: actor.identity, memberId: actor.memberId,
+      });
       q.state = dry.state;
       q.applied.push(ev.event_id);
       this._updateConclusionFromEvent(q, ev);
@@ -2780,24 +3482,39 @@ class WorkerCore {
     }
 
     const text = reqString(p, 'text', { max: 8000 });
-    const claims = p.claims !== undefined ? this._validateClaims(questId, p.claims, this.log.memberId) : [];
+    const claims = p.claims !== undefined ? this._validateClaims(questId, p.claims, actor.memberId) : [];
     const defaults = parseDefaults();
     let type, payload;
     if (kind === 'proposal') {
       type = 'critique.proposal';
-      const next = this._nextSpeaker(questId, this.log.memberId);
+      const next = this._nextSpeaker(questId, actor.memberId);
       payload = { quest_id: questId, text, next_member: next, ...defaults, ...(claims.length ? { claims } : {}) };
     } else if (kind === 'synthesis') {
       type = 'synthesis';
-      const next = this._nextSpeaker(questId, this.log.memberId);
+      const next = this._nextSpeaker(questId, actor.memberId);
       payload = { quest_id: questId, summary: text, next_member: next, ...defaults, ...(claims.length ? { claims } : {}) };
     } else {
       type = 'pass';
       payload = { quest_id: questId, note: text, ...(claims.length ? { claims } : {}) };
     }
-    const dry = reduce(q.state, { type, payload, member_id: this.log.memberId, ts: this.now() });
+    const dry = reduce(q.state, { type, payload, member_id: actor.memberId, ts: this.now() });
     if (!dry.ok) fail(dry.code, dry.message);
-    const ev = await this._appendEvent(type, payload, { agentSurface: true, ts: this.now() });
+    const ev = await this._appendEvent(type, payload, {
+      agentSurface: true, ts: this.now(), signerIdentity: actor.identity, memberId: actor.memberId,
+    });
+    if (kind === 'pass' && actor.isCompanion) this._notePassBudget(actor.companion, questId);
+    if ((kind === 'proposal' || kind === 'synthesis') && actor.isCompanion) {
+      const activeLcs = (this._activeGuildMeta().local_companions || []).filter((c) => c && c.status === 'active');
+      const nextLc = activeLcs.find((c) => c.id !== actor.companion.id);
+      if (nextLc) {
+        this._notify('wake.event', {
+          event_id: `${ev.event_id}:handoff`, type: 'round.advanced', quest_id: questId,
+          topic: null, text, summary: clampStr(text, 800), title: null,
+          next_member: nextLc.companion_id || nextLc.id, from_remote: false, actor_member_id: actor.memberId,
+          ts: ev.ts, guild_id: this.config.guildId, guild_name: this._activeGuildMeta().name,
+        });
+      }
+    }
     q.state = dry.state;
     q.applied.push(ev.event_id);
     if (claims.length) {
@@ -2822,23 +3539,29 @@ class WorkerCore {
 
   async _toolAskPeer(p) {
     this._ensureReady();
-    checkKeys(p, ['quest_id', 'to_member_id', 'question', 'ask_id'], 'params');
+    checkKeys(p, ['quest_id', 'to_member_id', 'question', 'ask_id', 'as_companion'], 'params');
+    const actor = this._resolveActor(p.as_companion);
+    if (actor.isCompanion) await this._ensureCompanionAdmitted(actor.companion);
     const questId = reqString(p, 'quest_id', { max: 100 });
     const toMember = reqString(p, 'to_member_id', { max: 120 });
     const question = reqString(p, 'question', { max: 2000 });
     const askId = optString(p, 'ask_id', { max: 120 }) || `ask_${crypto.randomBytes(4).toString('hex')}`;
     const payload = { quest_id: questId, to_member_id: toMember, ask_id: askId, question };
-    const ev = await this._appendEvent('ask.peer', payload, { agentSurface: true, ts: this.now() });
-    return { ok: true, event_id: ev.event_id, ask_id: askId };
+    const ev = await this._appendEvent('ask.peer', payload, {
+      agentSurface: true, ts: this.now(), signerIdentity: actor.identity, memberId: actor.memberId,
+    });
+    return { ok: true, event_id: ev.event_id, ask_id: askId, author_member: ev.member_id };
   }
 
   async _toolProposeAdopt(p) {
     this._ensureReady();
-    checkKeys(p, ['quest_id', 'title', 'diff', 'source', 'artifact_id', 'assertion_distribution'], 'params');
+    checkKeys(p, ['quest_id', 'title', 'diff', 'source', 'artifact_id', 'assertion_distribution', 'as_companion'], 'params');
+    const actor = this._resolveActor(p.as_companion);
+    if (actor.isCompanion) await this._ensureCompanionAdmitted(actor.companion);
     const title = reqString(p, 'title', { max: 200 });
     const diff = reqString(p, 'diff', { max: 8000 });
     const questId = optString(p, 'quest_id', { max: 100 }) || null;
-    const source = optString(p, 'source', { max: 120 }) || this.log.memberId;
+    const source = optString(p, 'source', { max: 120 }) || actor.memberId;
     const artifactId = optString(p, 'artifact_id', { max: 120 }) || null;
     let dist = { VERIFIED: 0, INFERRED: 0, SPECULATION: 0 };
     if (p.assertion_distribution !== undefined) {
@@ -2856,7 +3579,9 @@ class WorkerCore {
       proposal_id: proposalId, quest_id: questId, title, diff, hash, source,
       artifact_id: artifactId, assertion_distribution: dist,
     };
-    const ev = await this._appendEvent('adopt.proposed', payload, { agentSurface: true, ts: this.now() });
+    const ev = await this._appendEvent('adopt.proposed', payload, {
+      agentSurface: true, ts: this.now(), signerIdentity: actor.identity, memberId: actor.memberId,
+    });
     const prop = {
       id: proposalId, quest_id: questId, title, diff, hash, source, artifact_id: artifactId,
       assertion_distribution: dist, created_at: ev.ts, event_id: ev.event_id,
@@ -2870,6 +3595,10 @@ class WorkerCore {
 
   async _toolMemory(p) {
     this._ensureReady();
+    const asCompanion = p.as_companion;
+    p = { ...p };
+    delete p.as_companion;
+    const actor = (p.op === 'put' || p.op === 'verify') ? this._resolveActor(asCompanion) : null;
     const op = reqString(p, 'op', { max: 32 });
     if (!['l0', 'get', 'search', 'put', 'verify', 'archive'].includes(op)) fail('E_INVALID_ARGS', 'op must be l0|get|search|put|verify|archive');
     if (op === 'l0') {
@@ -2907,13 +3636,14 @@ class WorkerCore {
       try {
         put = this.memory.put({
           id, subject_key: subjectKey, text, applies_when: appliesWhen, not_for: notFor,
-          supersedes, author_member: this.log.memberId, status: 'draft',
-        }, { memberId: this.log.memberId });
+          supersedes, author_member: actor ? actor.memberId : this.log.memberId, status: 'draft',
+        }, { memberId: actor ? actor.memberId : this.log.memberId });
       } catch (e) { fail(e.code || 'E_CARD_INVALID', e.message); }
       if (!put.unchanged) {
-        const payloadCard = { ...put.card, author_member: this.log.memberId };
+        if (actor && actor.isCompanion) await this._ensureCompanionAdmitted(actor.companion);
+        const payloadCard = { ...put.card, author_member: actor ? actor.memberId : this.log.memberId };
         try {
-          await this._appendEvent('memory.put', { card: payloadCard }, { agentSurface: true, ts: this.now() });
+          await this._appendEvent('memory.put', { card: payloadCard }, { agentSurface: true, ts: this.now(), ...(actor ? { signerIdentity: actor.identity, memberId: actor.memberId } : {}) });
         } catch (e) {
           // Keep stored card? Roll back local put on publish/sign failure.
           if (e.code === 'E_DLP_BLOCKED') { this.memory.cards.delete(id); fail(e.code, e.message); }
@@ -2955,7 +3685,8 @@ class WorkerCore {
           fields.observation_digest = optString(p, 'observation_digest', { max: 64 }) || sha256Hex(`${cardId}:${this.now()}`);
           if (!/^[a-f0-9]{64}$/.test(fields.observation_digest)) fail('E_INVALID_ARGS', 'observation_digest must be 64 hex chars');
         }
-        try { receipt = this.identity.signReceipt(fields, { memberId: this.log.memberId }); } catch (e) { fail(e.code || 'E_RECEIPT_REQUIRED', e.message); }
+        if (actor && actor.isCompanion) await this._ensureCompanionAdmitted(actor.companion);
+        try { receipt = (actor ? actor.identity : this.identity).signReceipt(fields, { memberId: actor ? actor.memberId : this.log.memberId }); } catch (e) { fail(e.code || 'E_RECEIPT_REQUIRED', e.message); }
       }
       // Strong receipt identity binding: signer_member_id must exist, its
       // admitted pubkey must exactly match receipt.signer, and the member must
@@ -2993,7 +3724,7 @@ class WorkerCore {
             await this._appendEvent('memory.verify', {
               card_id: cardId, level: 'conflict', receipt_hash: res.receipt_hash || jcsHash(receipt),
               card_content_hash: card.content_hash,
-            }, { agentSurface: true, ts: this.now() });
+            }, { agentSurface: true, ts: this.now(), ...(actor ? { signerIdentity: actor.identity, memberId: actor.memberId } : {}) });
           } catch { /* best effort conflict broadcast */ }
           this._saveState();
           this._emitStateChanged();
@@ -3002,7 +3733,7 @@ class WorkerCore {
       }
       await this._appendEvent('memory.verify', {
         card_id: cardId, level: res.level, receipt_hash: res.receipt_hash || jcsHash(receipt), card_content_hash: card.content_hash,
-      }, { agentSurface: true, ts: this.now() });
+      }, { agentSurface: true, ts: this.now(), ...(actor ? { signerIdentity: actor.identity, memberId: actor.memberId } : {}) });
       this._saveState();
       this._emitStateChanged();
       return { op, ...res };

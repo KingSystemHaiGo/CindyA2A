@@ -128,9 +128,10 @@
       alerts: {}, companions, unread_count: 2, local_presence: 'active',
       demo_relay_invite: {
         ok: true, hosted: true, connected: true,
-        link: 'http://192.168.1.20:8787/j/g_starfire#demo-invite-token&g=' + encodeURIComponent('星火游戏工坊') + '&fp=9f3a1c7e5b2d4a80',
+        link: 'http://192.168.1.20:8787/j/g_starfire#demo-invite-token&g=' + encodeURIComponent('星火游戏工坊') + '&fp=9f3a1c7e5b2d4a80&iv=inv_demo_001&in=demo-nonce-001&ex=' + (now + 86400000),
         origin: 'ws://192.168.1.20:8787', http_origin: 'http://192.168.1.20:8787',
         guild_id: 'g_starfire', guild_name: '星火游戏工坊', guild_fingerprint: '9f3a1c7e5b2d4a80',
+        invite_id: 'inv_demo_001', invite_nonce: 'demo-nonce-001', expires_at: now + 86400000,
         join_token_masked: 'dem…en', warning: 'PLAINTEXT_LAN_ONLY', plaintext_lan: true
       },
       meta: { data_dir_boundary: '仅本机可读', data_dir: '~/.cindy-a2a/cindy-a2a', worker_time: now }

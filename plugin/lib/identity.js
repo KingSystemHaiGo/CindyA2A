@@ -28,7 +28,7 @@ const EVENT_TYPES = Object.freeze([
   'presence.heartbeat', 'presence.status',
   'ask.peer', 'round.advanced', 'draft.report',
   'memory.put', 'memory.verify', 'verification.receipt',
-  'artifact.published', 'guild.post', 'adopt.proposed', 'agent.card',
+  'artifact.published', 'guild.post', 'adopt.proposed', 'agent.card', 'security.ban',
 ]);
 const HUMAN_EVENT_TYPES = new Set(['human.decision', 'human.constraint', 'quest.abort', 'human.signoff']);
 const EVENT_TYPE_SET = new Set(EVENT_TYPES);
@@ -188,6 +188,19 @@ class Identity {
   static fromPrivateKeyBase64(b64) {
     if (typeof b64 !== 'string' || !b64) throw makeErr('E_IDENTITY', 'invalid private key encoding');
     return new Identity({ privateKeyDer: Buffer.from(b64, 'base64') });
+  }
+
+  /**
+   * Deterministically derive an independent child identity for one local
+   * companion. The child has its own Ed25519 keypair and signing surface;
+   * callers never get raw seed bytes or generic sign methods.
+   */
+  deriveChildIdentity(label) {
+    if (typeof label !== 'string' || !label) throw makeErr('E_IDENTITY', 'child label required');
+    const parentPkcs8 = this.privateKey.export({ type: 'pkcs8', format: 'der' });
+    const seed = crypto.createHmac('sha256', parentPkcs8).update('cindy-a2a/agent-child/v1\u0000' + label).digest();
+    const prefix = Buffer.from('302e020100300506032b657004220420', 'hex');
+    return new Identity({ privateKeyDer: Buffer.concat([prefix, seed]) });
   }
 
   exportPrivateKey() {

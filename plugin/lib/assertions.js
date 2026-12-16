@@ -36,7 +36,7 @@ function validateAssertion(assertion, context = {}) {
   // 1. All evidence_refs must resolve, and if a digest is supplied it must match.
   const resolved = [];
   for (const ref of evidenceRefs) {
-    const id = typeof ref === 'string' ? ref : ref && ref.id;
+    const id = typeof ref === 'string' ? ref : ref && (ref.id || ref.artifact_id);
     if (typeof id !== 'string' || !id) return bad('E_EVIDENCE_INVALID', 'evidence_ref id required');
     const ev = evidence[id] || receipts[id];
     if (!ev) return bad('E_EVIDENCE_INVALID', `evidence_ref not found: ${id}`);

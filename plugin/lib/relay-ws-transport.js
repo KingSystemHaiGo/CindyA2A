@@ -13,7 +13,7 @@ function makeErr(code, message, extra = {}) {
 }
 
 class RelayWsTransport {
-  constructor({ identity, connectTimeoutMs = 5000, requestTimeoutMs = 5000, maxFrameBytes = 1_048_576, onMemberJoined = null } = {}) {
+  constructor({ identity, connectTimeoutMs = 5000, requestTimeoutMs = 5000, maxFrameBytes = 1_048_576, onMemberJoined = null, onJoinRequest = null } = {}) {
     if (!identity) throw makeErr('E_TRANSPORT', 'identity required');
     this.identity = identity;
     this.connectTimeoutMs = connectTimeoutMs;
@@ -29,6 +29,7 @@ class RelayWsTransport {
     this.onEvent = null;
     this.onState = null;
     this.onMemberJoined = onMemberJoined;
+    this.onJoinRequest = onJoinRequest;
     this.pendingPublish = new Map();
     this.pendingPulls = [];
     this.pendingConnect = null;
@@ -158,6 +159,13 @@ class RelayWsTransport {
     }
     if (msg.type === 'member_joined') {
       try { if (this.onMemberJoined) this.onMemberJoined({ member_id: msg.member_id, pubkey: msg.pubkey }); } catch { /* ignore */ }
+      return;
+    }
+    if (msg.type === 'join_request') {
+      try { if (this.onJoinRequest) this.onJoinRequest({
+        guild_id: msg.guild_id, invite_id: msg.invite_id, invite_nonce: msg.invite_nonce,
+        member_id: msg.member_id, pubkey: msg.pubkey, sig: msg.sig,
+      }); } catch { /* ignore */ }
       return;
     }
     if (msg.type === 'ack') {

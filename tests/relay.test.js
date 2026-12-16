@@ -420,6 +420,10 @@ test('TLS relay: wss:// connects only with matching certificate SPKI pin (fixtur
     // Valid pin but wrong port/protocol still validates origin shape.
     const trBadPin = new RelayWsTransport({ identity: id });
     await assert.rejects(() => trBadPin.connect({ ...inv, joinToken: tokBad.join_token, spkiFingerprint: 'not-a-valid-pin' }), (e) => e.code === 'E_SPKI_INVALID');
+    // Self-signed relay without SPKI pin must fail standard CA validation (E_TLS_CERT), never silently trust.
+    const tokCa = server.relay.issueToken();
+    const trCa = new RelayWsTransport({ identity: id });
+    await assert.rejects(() => trCa.connect({ origin, guildId: 'guild_tls', guildFingerprint: 'guild_tls', joinToken: tokCa.join_token }), (e) => e.code === 'E_TLS_CERT');
   } finally {
     await server.close();
   }

@@ -72,6 +72,7 @@ function spawnWorker(dataDir) {
     }
   });
   child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+  child.stdin.on('error', () => { /* ignore EPIPE when a test closes the worker with async requests in flight */ });
   function rpc(method, params = {}, extra = {}) {
     return new Promise((resolve, reject) => {
       const id = ++seq;
@@ -213,7 +214,7 @@ test('M2B manifest/locales/UI static compliance (schemaVersion 3, mainView, pane
   assert.equal(manifest.id, 'cindy-a2a');
   assert.equal(manifest.name, '伙伴公会');
   assert.equal(manifest.command, '伙伴公会');
-  assert.equal(manifest.version, '2.3.0');
+  assert.equal(manifest.version, '2.4.0');
   assert.match(manifest.minCindyVersion, /^0\.1\.\d+$/);
   assert.equal(manifest.launch, 'resident');
   assert.equal(manifest.entry, 'main.js');

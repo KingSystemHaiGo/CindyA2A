@@ -4,7 +4,7 @@
   "name": "伙伴公会",
   "description": "多伙伴自动协作、实时质证与共享团队经验的 A2A 攻坚公会：自托管中继同步、离线自动补齐、人类一键确认采纳。",
   "whenToUse": "需要多伙伴跨机协作攻坚方案或代码、游戏机制评审、自动多轮质证收敛、沉淀团队经验、提交或采纳改动提案时",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "minCindyVersion": "0.1.184",
   "command": "伙伴公会",
   "launch": "resident",
@@ -163,6 +163,11 @@
             "type": "string",
             "description": "可选摘要（≤500 字）。",
             "maxLength": 500
+          },
+          "as_companion": {
+            "type": "string",
+            "description": "可选：由本机已放行伙伴发起时填写伙伴编号或 companion_id；省略时自动匹配本机获准伙伴。",
+            "maxLength": 120
           }
         },
         "required": [
@@ -307,6 +312,11 @@
               ],
               "additionalProperties": true
             }
+          },
+          "as_companion": {
+            "type": "string",
+            "description": "可选：由本机已放行伙伴发起时填写伙伴编号或 companion_id；省略时自动匹配本机获准伙伴。",
+            "maxLength": 120
           }
         },
         "additionalProperties": false
@@ -336,6 +346,11 @@
           "ask_id": {
             "type": "string",
             "description": "可选稳定请求 ID；省略时自动生成。",
+            "maxLength": 120
+          },
+          "as_companion": {
+            "type": "string",
+            "description": "可选：由本机已放行伙伴发起时填写伙伴编号或 companion_id；省略时自动匹配本机获准伙伴。",
             "maxLength": 120
           }
         },
@@ -396,6 +411,11 @@
               }
             },
             "additionalProperties": false
+          },
+          "as_companion": {
+            "type": "string",
+            "description": "可选：由本机已放行伙伴发起时填写伙伴编号或 companion_id；省略时自动匹配本机获准伙伴。",
+            "maxLength": 120
           }
         },
         "required": [
@@ -522,6 +542,11 @@
           "receipt": {
             "type": "object",
             "description": "可选：由其他成员签名的验证回执（人类自签回执不可由工具提交）。"
+          },
+          "as_companion": {
+            "type": "string",
+            "description": "可选：由本机已放行伙伴发起时填写伙伴编号或 companion_id；省略时自动匹配本机获准伙伴。",
+            "maxLength": 120
           }
         },
         "required": [
@@ -535,5 +560,9 @@
     "companions": true,
     "tasks": true,
     "targets": true
+  },
+  "imEntrance": true,
+  "imEntranceMetadata": {
+    "name": "伙伴公会"
   }
 }

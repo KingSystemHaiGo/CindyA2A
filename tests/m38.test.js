@@ -264,7 +264,8 @@ test('M3.8 cindy.targets wake: direct bot delivery with untrusted context, stabl
     assert.equal(call.delivery, 'queue');
     assert.ok(call.requestKey.startsWith('a2a:'));
     assert.ok(call.requestKey.includes('comp_'));
-    assert.ok(call.text.includes('公会新协作主题') || call.text.includes('伙伴公会'));
+    assert.equal(call.text, internals.FIXED_WAKE_TEXT, 'wake text is fixed plugin template only');
+    assert.equal(call.text.includes('公会新协作主题'), false, 'external body must not leak into visible text');
     assert.ok(call.context.includes('<untrusted_peer_content>'));
     assert.ok(call.context.includes('guild_post') && call.context.includes('guild_publish_artifact') && call.context.includes('guild_ask_peer'));
     assert.deepEqual(calls.map((c) => c.requestKey).length, new Set(calls.map((c) => c.requestKey)).size, 'distinct companion requestKeys');
@@ -274,29 +275,28 @@ test('M3.8 cindy.targets wake: direct bot delivery with untrusted context, stabl
     vmh.getHostHandler()({ type: 'event', name: 'node-notification', method: 'wake.event', params: wakeNote.params });
     await wait(120);
     assert.equal(calls.length, 2, 'same event not re-sent');
-    // New local proposal is blocked by per-companion cooldown (default 20s).
-    await worker.rpc('tool/guild_post', { quest_id: 'q_targets', kind: 'proposal', text: '并行的新观点' });
-    await wait(120);
+    // Local explicit ask (guild_ask_peer) now triggers a local wake notification; per-companion cooldown (default 20s) blocks it.
+    await worker.rpc('tool/guild_ask_peer', { quest_id: 'q_targets', to_member_id: 'm_peer_x', question: '请协助确认边界' });
+    await wait(180);
     assert.equal(calls.length, 2, 'cooldown prevents immediate re-wake');
     assert.ok(internals.wakeState.totalSkipped >= 2);
-    // Disable cooldown; causal depth allows depth <=4 and blocks >4 for the same quest.
+    // Disable cooldown: a new explicit ask wakes again; local proposal/artifact/pass do not trigger wakes.
     await worker.rpc('settings/save', { cooldownMs: 0, hourlyLimit: 15 });
     await waitForState(vmh, (m) => m.snapshot && m.snapshot.settings && m.snapshot.settings.cooldownMs === 0, 4000, 'cooldown setting broadcast');
-    // depth currently 2 from the proposal above; add depths 3 and 4 -> both wake; depth 5 blocked.
-    await worker.rpc('tool/guild_post', { quest_id: 'q_targets', kind: 'proposal', text: '新观点三' });
-    await waitFor(() => internals.wakeState.depth.q_targets.depth >= 3, 2000, 'depth 3');
-    await wait(80);
-    const callsAtDepth3 = calls.length;
-    assert.ok(callsAtDepth3 >= 4, 'depth 3 wakes companions');
-    await worker.rpc('tool/guild_post', { quest_id: 'q_targets', kind: 'proposal', text: '新观点四' });
-    await waitFor(() => internals.wakeState.depth.q_targets.depth >= 4, 2000, 'depth 4');
-    await wait(80);
-    const callsAtDepth4 = calls.length;
-    assert.ok(callsAtDepth4 > callsAtDepth3, 'depth 4 still wakes');
-    await worker.rpc('tool/guild_post', { quest_id: 'q_targets', kind: 'proposal', text: '新观点五' });
-    await waitFor(() => internals.wakeState.depth.q_targets.depth >= 5, 2000, 'depth 5');
-    await wait(100);
-    assert.equal(calls.length, callsAtDepth4, 'causal depth >4 is blocked');
+    await worker.rpc('tool/guild_publish_artifact', { quest_id: 'q_targets', title: 'E', content: 'evidence' });
+    await wait(120);
+    assert.equal(calls.length, 2, 'artifact publish does not trigger wake');
+    await worker.rpc('tool/guild_post', { quest_id: 'q_targets', kind: 'pass', text: '暂无新增信息' });
+    await wait(120);
+    assert.equal(calls.length, 2, 'pass does not trigger wake');
+    // With two local companions, a proposal legally hands off to the next companion and triggers one handoff wake.
+    await worker.rpc('tool/guild_post', { quest_id: 'q_targets', kind: 'proposal', text: '合法接棒的新观点' });
+    await waitFor(() => calls.length >= 4, 3000, 'legal handoff wakes next companion');
+    const handoffCall = calls[calls.length - 1];
+    assert.ok(handoffCall.context.includes('合法接棒的新观点') || handoffCall.context.includes('round.advanced'));
+    // pass events count toward dispatch/call budget in the persistent wake budget.
+    const passBudgetSnap = await worker.rpc('state/snapshot', {});
+    assert.ok(passBudgetSnap.auto_wake.budget.topic_counts.q_targets >= 1);
   } finally {
     await worker.close();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -344,8 +344,10 @@ test('M3.8 cindy.targets wake: direct bot delivery with untrusted context, stabl
     uVmh.getHostHandler()({ type: 'event', name: 'node-notification', method: 'wake.event', params: uNote.params });
     await wait(120);
     assert.equal(uCalls.length, 1, 'DELIVERY_UNCERTAIN is never retried automatically');
-    assert.ok(uVmh.sandbox.__cindyA2aInternals.wakeState.uncertain.size >= 1);
-    assert.equal(uVmh.sandbox.__cindyA2aInternals.targetState.lastError, 'DELIVERY_UNCERTAIN');
+    const uAuto = (await uWorker.rpc('state/snapshot', {})).auto_wake;
+    assert.ok(uAuto.pending.length >= 1, 'DELIVERY_UNCERTAIN lands in visible pending queue');
+    assert.equal(uAuto.pending[0].error_code, 'DELIVERY_UNCERTAIN');
+    assert.equal(uVmh.sandbox.__cindyA2aInternals.targetState.lastErrorCode, 'DELIVERY_UNCERTAIN');
   } finally {
     await uWorker.close();
     fs.rmSync(uDir, { recursive: true, force: true });

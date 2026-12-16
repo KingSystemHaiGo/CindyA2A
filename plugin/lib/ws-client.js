@@ -182,22 +182,36 @@ function connectWs(origin, options = {}) {
           targetIp = answers[0].address;
           servername = v.host;
         }
-        // Pin SPKI ourselves; standard CA verification is replaced by the pin.
-        socket = tls.connect({ host: targetIp, port: v.port, servername, rejectUnauthorized: false });
+        if (v.spki) {
+          // Pinned self-signed mode: pin SPKI ourselves; standard CA verification is replaced by the pin.
+          socket = tls.connect({ host: targetIp, port: v.port, servername, rejectUnauthorized: false });
+        } else {
+          // Standard public CA mode: enforce chain + hostname validation, still on the resolved IP.
+          socket = tls.connect({ host: targetIp, port: v.port, servername, rejectUnauthorized: true });
+        }
       }
-      socket.once('error', (e) => fail(e));
+      socket.once('error', (e) => {
+        if (v.transport === 'wss' && !v.spki && e && /CERT|SELF_SIGNED|ALTNAME|UNABLE_TO_VERIFY|ERR_TLS|ERR_SSL|TLS/.test(String(e.code || ''))) {
+          return fail(Object.assign(new Error('E_TLS_CERT: ' + e.message), { code: 'E_TLS_CERT', tlsCode: e.code }));
+        }
+        fail(e);
+      });
       const onConnected = () => {
         if (v.transport === 'wss') {
-          try {
-            const cert = socket.getPeerCertificate(true);
-            if (!cert || !cert.raw) return fail(Object.assign(new Error('E_SPKI_MISSING: no peer certificate'), { code: 'E_SPKI_MISSING' }));
-            const fp = spkiFingerprintFromCert(cert.raw);
-            // Constant-time comparison of the 32-byte SPKI SHA-256 digest.
-            if (!constantTimeEqualHex(fp.hex, v.spki.hex)) {
-              return fail(Object.assign(new Error('E_SPKI_MISMATCH: certificate SPKI pin mismatch'), { code: 'E_SPKI_MISMATCH' }));
+          if (v.spki) {
+            try {
+              const cert = socket.getPeerCertificate(true);
+              if (!cert || !cert.raw) return fail(Object.assign(new Error('E_SPKI_MISSING: no peer certificate'), { code: 'E_SPKI_MISSING' }));
+              const fp = spkiFingerprintFromCert(cert.raw);
+              // Constant-time comparison of the 32-byte SPKI SHA-256 digest.
+              if (!constantTimeEqualHex(fp.hex, v.spki.hex)) {
+                return fail(Object.assign(new Error('E_SPKI_MISMATCH: certificate SPKI pin mismatch'), { code: 'E_SPKI_MISMATCH' }));
+              }
+            } catch (e) {
+              return fail(Object.assign(new Error(`E_SPKI_INVALID: ${e.message}`), { code: 'E_SPKI_INVALID' }));
             }
-          } catch (e) {
-            return fail(Object.assign(new Error(`E_SPKI_INVALID: ${e.message}`), { code: 'E_SPKI_INVALID' }));
+          } else if (!socket.authorized) {
+            return fail(Object.assign(new Error('E_TLS_CERT: certificate chain or hostname verification failed'), { code: 'E_TLS_CERT' }));
           }
         }
         sendHandshake();

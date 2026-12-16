@@ -32,6 +32,9 @@ function parseInvite(link, opts = {}) {
   if (!joinToken) throw makeErr('E_INVITE_INVALID', 'invite fragment must carry a one-time join token');
   let inviteGuildName = null;
   let inviteFingerprint = null;
+  let inviteId = null;
+  let inviteNonce = null;
+  let expiresAt = null;
   for (const part of fragParts.slice(1)) {
     const idx = part.indexOf('=');
     if (idx <= 0) continue;
@@ -40,6 +43,9 @@ function parseInvite(link, opts = {}) {
     try { v = decodeURIComponent(part.slice(idx + 1)); } catch { v = ''; }
     if (k === 'g') inviteGuildName = v.slice(0, 80) || null;
     else if (k === 'fp') inviteFingerprint = v.slice(0, 160) || null;
+    else if (k === 'iv') inviteId = v.slice(0, 120) || null;
+    else if (k === 'in') inviteNonce = v.slice(0, 200) || null;
+    else if (k === 'ex') { const n = Number(v); if (Number.isFinite(n) && n > 0) expiresAt = n; }
   }
   const origin = `${scheme}//${u.host}`;
   const check = validateRelayOrigin(origin, { spkiFingerprint: opts.spkiFingerprint || null });
@@ -50,6 +56,9 @@ function parseInvite(link, opts = {}) {
     guildFingerprint: inviteFingerprint || pathGuild,
     guildId: opts.guildId || pathGuild,
     guildName: inviteGuildName,
+    inviteId,
+    inviteNonce,
+    expiresAt,
     joinToken,
     spkiFingerprint: check.spki ? check.spki.canonical : null,
     warning: check.warning || null,

@@ -5,7 +5,7 @@
 // It also records gaps, equivocation evidence (two valid signatures at the
 // same seq), public-key bindings, revocations/tombstones, and seen_heads
 // withholding suspects.
-const { Identity, verifySignedEvent, verifyBundleSignature, makeErr } = require('./identity');
+const { Identity, verifySignedEvent, verifyBundleSignature, verifyHelloChallenge, makeErr } = require('./identity');
 const { canonicalize } = require('./jcs');
 
 const GENESIS_HASH = '0'.repeat(64);
@@ -140,10 +140,11 @@ class SignedLog {
     this.memberId = memberId;
   }
 
-  ensureLocalMember(memberId) {
+  ensureLocalMember(memberId, pubkey = null) {
     const id = memberId || this.memberId || this._autoMemberId();
+    const want = pubkey || this.identity.publicKeyBase64;
     if (this.pubkeys.has(id)) {
-      if (this.pubkeys.get(id) !== this.identity.publicKeyBase64) {
+      if (this.pubkeys.get(id) !== want) {
         throw makeErr('E_PUBKEY_CONFLICT', 'member id bound to a different public key');
       }
     }
@@ -156,7 +157,12 @@ class SignedLog {
    * opts: { ts, seenHeads, agentSurface, gesture, humanGestures, dlpBannedWords }
    */
   appendLocal(type, payload, opts = {}) {
-    const memberId = this.ensureLocalMember(opts.memberId || this.memberId);
+    const signer = opts.identity || opts.signerIdentity || this.identity;
+    const memberId = opts.memberId || this.memberId || this._autoMemberId();
+    if (this.pubkeys.has(memberId) && this.pubkeys.get(memberId) !== signer.publicKeyBase64) {
+      throw makeErr('E_PUBKEY_CONFLICT', 'member id bound to a different public key');
+    }
+    if (!this.memberId) this.memberId = memberId;
     if (this.revocations.has(memberId) && !REVOCATION_TYPES.has(type)) {
       throw makeErr('E_MEMBER_REVOKED', `member ${memberId} is revoked/tombstoned`);
     }
@@ -181,8 +187,8 @@ class SignedLog {
       dlpBannedWords: opts.dlpBannedWords,
     };
     let event;
-    if (opts.agentSurface) event = this.identity.signEventAsAgent(type, payload, ctx);
-    else event = this.identity.signEvent(type, payload, ctx);
+    if (opts.agentSurface) event = signer.signEventAsAgent(type, payload, ctx);
+    else event = signer.signEvent(type, payload, ctx);
     const res = this.ingest(event, { local: true });
     if (!res.ok) throw makeErr(res.code || 'E_INGEST', res.reason || 'local ingest failed');
     return event;
@@ -217,10 +223,21 @@ class SignedLog {
     if (!signerPub) return { ok: false, code: 'E_UNKNOWN_MEMBER', reason: 'admitting member is not admitted' };
     if (event.pubkey !== signerPub) return { ok: false, code: 'E_PUBKEY_CONFLICT', reason: 'signer pubkey does not match admitted key' };
     if (this.revocations.has(event.member_id)) return { ok: false, code: 'E_MEMBER_REVOKED', reason: 'admitting member is revoked' };
-    // Only founder or explicitly authorized admin may admit new members.
+    // Only founder or explicitly authorized admin may admit new members,
+    // except an ordinary member may admit its own cryptographically bound local child identity.
     const signerRole = this.roles.get(event.member_id) || 'member';
     if (signerRole !== 'founder' && signerRole !== 'admin') {
-      return { ok: false, code: 'E_ADMISSION_UNAUTHORIZED', reason: 'only founder/admin may admit members' };
+      let localChildOk = false;
+      if (payload.local_child === true && payload.parent_member_id === event.member_id && typeof payload.child_sig === 'string') {
+        const nonce = canonicalize({
+          guild_id: event.guild_id, parent_member_id: event.member_id,
+          child_member_id: payload.member_id, child_pubkey: payload.pubkey,
+        });
+        try { localChildOk = verifyHelloChallenge({ nonce, pubkey: payload.pubkey, sig: payload.child_sig }); } catch { localChildOk = false; }
+      }
+      if (!localChildOk) {
+        return { ok: false, code: 'E_ADMISSION_UNAUTHORIZED', reason: 'only founder/admin may admit members' };
+      }
     }
     const requestedRole = payload.role === undefined ? 'member' : payload.role;
     if (requestedRole !== 'member' && requestedRole !== 'admin') {

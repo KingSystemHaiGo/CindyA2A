@@ -239,9 +239,16 @@
       'relay-mint-invite-btn': T.relayMintBtn, 'relay-join-title': T.relayJoinTitle,
       'relay-copy-btn': T.relayCopyLink, 'relay-copy-text-btn': T.relayCopyText,
       'passport-invite-parse-btn': T.identifyInvite,
+      'passport-invite-preflight-btn': T.relayPreflightBtn,
       'passport-invite-join-btn': T.inviteJoinNow, 'passport-invite-cancel-btn': T.cancel,
       'passport-relay-leave-btn': T.inviteLeave,
-      'passport-retry-btn': T.settingsRetryCompanions
+      'passport-retry-btn': T.settingsRetryCompanions,
+      'readiness-title': T.readinessTitle,
+      'ready-passport-label': T.readyPassport, 'ready-autowake-label': T.readyAutowake, 'ready-relay-label': T.readyRelay,
+      'ready-passport-action': T.readyPassportAction, 'ready-autowake-action': T.readyAutowakeAction, 'ready-relay-action': T.readyRelayAction,
+      'gate-wake-title': T.gateWakeTitle, 'gate-wake-probe-btn': T.gateProbeBtn,
+      'gate-pending-title': T.gatePendingTitle,
+      'relay-revoke-btn': T.relayRevokeInvite
     };
     Object.keys(map).forEach(function (id) { if (map[id]) setText(id, map[id]); });
     if ($('manage-partners-topbar-btn')) $('manage-partners-topbar-btn').textContent = T.managePartners || '';
@@ -349,12 +356,16 @@
     var comps = allCompanions(snap);
     items.forEach(function (item) {
       var profile = item.member || profileForMember(snap, item.member_id) || { display_name: '', agent_name: '', avatar: { fallback: '伴' }, role: 'member' };
+      if (!profile.unverified_label && item.member_id && snap.guild && Array.isArray(snap.guild.members)) {
+        var dupM = snap.guild.members.find(function (x) { return x.member_id === item.member_id && x.unverified_label; });
+        if (dupM) { profile = Object.assign({}, profile, { unverified_label: dupM.unverified_label }); }
+      }
       var row = el('div', { className: 'activity-row' + (item.kind === 'pass' ? ' pass' : '') });
       row.appendChild(makeAvatar(profile, comps, 'avatar-md'));
       var main = el('div', { className: 'activity-main' });
       if (item.kind !== 'pass') {
         var peerActor = !!(profile.is_local_companion || profile.is_remote_peer);
-        var name = peerActor ? (profile.display_name || profile.agent_name || '') : (profile.agent_name || '');
+        var name = profile.unverified_label || (peerActor ? (profile.display_name || profile.agent_name || '') : (profile.agent_name || ''));
         var sub = peerActor ? (profile.description || profile.agent_name || '') : (profile.display_name || '');
         main.appendChild(el('div', { className: 'activity-head' }, [
           el('span', { className: 'activity-name', text: name }),
@@ -464,8 +475,40 @@
     return localCompanions(snap).some(function (lc) { return lc.id === c.id && lc.status !== 'paused' || (lc.id === c.id); })
       && (passportEntries(snap).some(function (e) { return e.companion_id === c.id && e.allowed && (e.guild_ids || []).indexOf(activeId) >= 0; }) || localCompanions(snap).some(function (lc) { return lc.id === c.id; }));
   }
+  function renderReadinessLights(snap) {
+    if (!$('readiness-lights')) return;
+    var activeCount = localCompanions(snap).filter(function (c) { return c.status !== 'paused'; }).length;
+    var pp = $('ready-passport');
+    pp.className = 'ready-light ' + (activeCount > 0 ? 'ok' : 'warn');
+    setText('ready-passport-reason', activeCount > 0 ? fmt('readyPassportOn', { n: activeCount }) : T.readyPassportOff);
+    var aw = snap.auto_wake || {};
+    var probe = (state.targets && state.targets.probe) || null;
+    var pendingCount = typeof aw.pending_count === 'number' ? aw.pending_count : ((aw.pending || []).length);
+    var needsPerm = !!(aw.needs_permission_confirm || (state.targets && state.targets.needs_permission_confirm));
+    var errCode = aw.last_error_code || aw.probe_error_code || null;
+    var ready = aw.ready === true || (state.targets && state.targets.available && !needsPerm && !errCode);
+    var autoEl = $('ready-autowake');
+    autoEl.className = 'ready-light ' + (ready ? 'ok' : (needsPerm || errCode ? 'err' : 'warn'));
+    var autoReason;
+    if (needsPerm) autoReason = (T.readyAutowakePermission || '') + (errCode ? ' · ' + errCode : '');
+    else if (errCode) autoReason = (T.readyAutowakePermission || '') + ' · ' + errCode;
+    else if (ready && pendingCount > 0) autoReason = fmt('readyAutowakePending', { n: pendingCount });
+    else if (ready) autoReason = T.readyAutowakeOn;
+    else if (pendingCount > 0) autoReason = fmt('readyAutowakePending', { n: pendingCount });
+    else autoReason = T.readyAutowakeOff;
+    setText('ready-autowake-reason', autoReason);
+    var relayEl = $('ready-relay');
+    var conn = snap.connection || {};
+    var st = conn.state || 'local';
+    var n = peerCount(snap);
+    if (st === 'connected') { relayEl.className = 'ready-light ok'; setText('ready-relay-reason', fmt('readyRelayOn', { n: n })); }
+    else if (st === 'reconnecting') { relayEl.className = 'ready-light warn'; setText('ready-relay-reason', T.readyRelayReconnecting); }
+    else { relayEl.className = 'ready-light warn'; setText('ready-relay-reason', T.readyRelayOff); }
+  }
+
   function renderOutboundQuick(snap) {
     var list = $('outbound-quick-list'); if (!list) return;
+    renderReadinessLights(snap);
     clear(list);
     var outCount = localCompanions(snap).filter(function (c) { return c.status !== 'paused'; }).length;
     setText('outbound-quick-count', fmt('passportOutboundCount', { n: outCount }));
@@ -554,6 +597,41 @@
     });
   }
   function renderGate(snap) {
+    var aw = snap.auto_wake || {};
+    var banner = $('gate-wake-banner');
+    if (banner) {
+      var pending = Array.isArray(aw.pending) ? aw.pending : [];
+      var needsPerm = !!aw.needs_permission_confirm;
+      var code = aw.last_error_code || aw.probe_error_code || (state.targets && state.targets.lastErrorCode) || null;
+      var show = needsPerm || !!code || pending.length > 0 || aw.ready === false;
+      if (show) {
+        banner.classList.remove('hidden', 'warn', 'err');
+        banner.classList.add(needsPerm || code ? 'err' : 'warn');
+        var reasonParts = [];
+        if (needsPerm) reasonParts.push(T.gateWakePermission || '');
+        else if (aw.ready === false && !code) reasonParts.push(T.readyAutowakeOff || '');
+        if (code) reasonParts.push(fmt('gateWakeErr', { code: code }));
+        if (pending.length) reasonParts.push(fmt('readyAutowakePending', { n: pending.length }));
+        setText('gate-wake-reason', reasonParts.join(' · '));
+        setText('gate-wake-hint', needsPerm ? (T.gateWakeHint || '') : (aw.permission_hint || ''));
+      } else banner.classList.add('hidden');
+      var plist = $('gate-pending-list'); clear(plist);
+      setText('gate-pending-count', String(pending.length));
+      if (!pending.length) plist.appendChild(el('div', { className: 'kv-line', text: T.gatePendingEmpty || '' }));
+      pending.forEach(function (item) {
+        var row = el('div', { className: 'wake-pending-item' });
+        row.appendChild(el('div', { className: 'wake-pending-main' }, [
+          el('strong', { text: (item.companion_name || item.companion_id || '') }),
+          el('span', { text: fmt('gatePendingReason', { reason: item.reason || item.channel_attempted || '', code: item.error_code || '' }) }),
+          el('span', { text: formatTime(item.created_at) })
+        ]));
+        var btn = el('button', { className: 'text-btn', text: T.gatePendingAction || '', onClick: function () {
+          U.request('wake/dismissPending', { id: item.id }).then(refreshSnapshot).catch(showError);
+        } });
+        row.appendChild(btn);
+        plist.appendChild(row);
+      });
+    }
     var root = $('proposals-list'); clear(root);
     var props = snap.proposals || [];
     if (!props.length) root.appendChild(el('div', { className: 'empty-state', style: 'padding:32px 16px' }, [el('h2', { text: T.noProposals }), el('p', { text: T.proposalsDesc })]));
@@ -616,8 +694,8 @@
       counts[group]++;
       var row = el('div', { className: 'member-row' + (m.local_companion ? ' local-companion' : ' peer-member') });
       row.appendChild(makeAvatar(p, comps));
-      var displayName = m.local_companion ? (m.profile ? (m.profile.display_name || m.profile.agent_name) : (p.display_name || p.agent_name || ''))
-        : (m.remote_peer ? (p.display_name || p.agent_name || '') : (p.agent_name || ''));
+      var displayName = m.unverified_label || p.unverified_label || (m.local_companion ? (m.profile ? (m.profile.display_name || m.profile.agent_name) : (p.display_name || p.agent_name || ''))
+        : (m.remote_peer ? (p.display_name || p.agent_name || '') : (p.agent_name || '')));
       var desc = m.local_companion ? (m.description || p.description || '') : (m.remote_peer ? (p.description || p.agent_name || '') : (p.display_name || ''));
       var statusText = m.paused ? (T.pausedStatus || '') : (m.online === false ? (T.offlineStatus || '') : (m.local_companion ? compStatusText(comp || m) : (m.status === 'afk' ? T.away : T.online)));
       row.appendChild(el('div', { className: 'member-text' }, [
@@ -667,6 +745,7 @@
     renderGuilds(snap);
     renderSidebar(snap);
     renderTopbar(snap, q);
+    renderReadinessLights(snap);
     $('view-main').classList.toggle('active', activeView === 'main');
     $('view-memory').classList.toggle('active', activeView === 'memory');
     $('view-gate').classList.toggle('active', activeView === 'gate');
@@ -924,6 +1003,7 @@
     });
     var relayStatus = connectionLabel(snap);
     setText('relay-status-label', relayStatus.label);
+    setText('relay-revoke-btn', T.relayRevokeInvite || '');
     if ($('relay-origin-input') && document.activeElement !== $('relay-origin-input')) {
       var origin = (snap.connection && snap.connection.relay_origin) || (snap.demo_relay_invite && snap.demo_relay_invite.origin) || '';
       if (origin && !relayInviteResult) $('relay-origin-input').value = origin;
@@ -1137,6 +1217,27 @@
       }).catch(showError);
     });
     $('relay-host-btn').addEventListener('click', function () { runRelayHostOrMint('host'); });
+    $('ready-passport-action').addEventListener('click', openPassportModal);
+    $('ready-relay-action').addEventListener('click', openPassportModal);
+    $('ready-autowake-action').addEventListener('click', function () {
+      U.request('wake/probe', {}).then(function () { return new Promise(function (r) { setTimeout(r, 180); }); }).then(refreshSnapshot).catch(showError);
+    });
+    $('gate-wake-probe-btn').addEventListener('click', function () {
+      U.request('wake/probe', {}).then(function () { return new Promise(function (r) { setTimeout(r, 180); }); }).then(refreshSnapshot).catch(showError);
+    });
+    $('relay-revoke-btn').addEventListener('click', function () {
+      var r = relayInviteResult || (state.snapshot && state.snapshot.demo_relay_invite);
+      if (!r || !r.invite_id) { showError(new Error(T.relayMissingOrigin || T.inputRequired)); return; }
+      var admin = $('relay-admin-input') ? $('relay-admin-input').value.trim() : '';
+      var payload = { invite_id: r.invite_id };
+      if (admin) payload.adminToken = admin;
+      U.request('relay/revokeInvite', payload).then(function () {
+        relayInviteResult = null;
+        renderRelayResult(null);
+        if (U.showToast) U.showToast(T.relayRevoked || T.saved || '');
+        return refreshSnapshot();
+      }).catch(showError);
+    });
     $('relay-mint-invite-btn').addEventListener('click', function () { runRelayHostOrMint('mint'); });
     $('relay-copy-btn').addEventListener('click', function () {
       var r = relayInviteResult || (state.snapshot && state.snapshot.demo_relay_invite);
@@ -1198,6 +1299,7 @@
         guildName: 'passport-invite-guild-name', guildAddress: 'passport-invite-guild-address',
         warning: 'passport-invite-warning', joinBtn: 'passport-invite-join-btn',
         cancelBtn: 'passport-invite-cancel-btn', leaveBtn: 'passport-relay-leave-btn',
+        preflightBtn: 'passport-invite-preflight-btn', preflightResult: 'passport-invite-preflight',
         onJoined: function () { refreshSnapshot(); }
       });
     }
@@ -1229,6 +1331,14 @@
     if (params.get('members') === '1') $('guild-app').classList.add('members-open');
     var demoMsg = window.GuildDemoMessage ? window.GuildDemoMessage() : null;
     if (demoMsg) {
+      if (params.get('empty') === '1') demoMsg.snapshot.quests = [];
+      if (params.get('wake') === 'pending') {
+        demoMsg.snapshot.auto_wake = Object.assign({}, demoMsg.snapshot.auto_wake || {}, {
+          ready: false, needs_permission_confirm: true, permission_hint: '需在插件详情重新确认权限',
+          last_error_code: 'PERMISSION_DENIED', last_error: 'PERMISSION_DENIED: Plugin task capability is unavailable',
+          pending_count: 1, pending: [{ id: 'demo_pending', companion_id: 'comp_1', companion_name: '小栗', reason: 'unavailable_or_denied', error_code: 'PERMISSION_DENIED', channel_attempted: 'isolated', created_at: Date.now() - 120000 }]
+        });
+      }
       onStateMsg(demoMsg);
       if (window.GuildSettingsView) window.GuildSettingsView.render(demoMsg);
     }

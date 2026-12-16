@@ -23,7 +23,6 @@ test('origin validator: public plaintext ws://, link-local, multicast and cloud 
     ['ws://[fe80::1]', 'E_ADDRESS_FORBIDDEN'],
     ['ws://224.0.0.1', 'E_ADDRESS_FORBIDDEN'],
     ['ws://0.0.0.0:8787', 'E_ADDRESS_FORBIDDEN'],
-    ['wss://relay.example.com', 'E_SPKI_REQUIRED'],
     ['ws://user:pass@127.0.0.1:8787', 'E_ORIGIN_CREDENTIALS'],
     ['https://relay.example.com', 'E_ORIGIN_PROTOCOL'],
   ];
@@ -43,15 +42,19 @@ test('origin validator: plaintext ws:// allowed only for literal private/loopbac
   }
 });
 
-test('origin validator: wss requires a valid SPKI pin and rejects forbidden addresses even when pinned', () => {
+test('origin validator: wss allows public-CA mode without pin or pinned SPKI, rejects bad pins and forbidden addresses', () => {
   const fp = 'A'.repeat(43) + '='; // valid 32-byte base64 pin shape
   const missing = validateRelayOrigin('wss://relay.example.com');
-  assert.equal(missing.code, 'E_SPKI_REQUIRED');
+  assert.equal(missing.ok, true, 'public CA wss must not require a manual SPKI pin');
+  assert.equal(missing.transport, 'wss');
+  assert.equal(missing.caMode, true);
+  assert.equal(missing.spki, null);
   const bad = validateRelayOrigin('wss://relay.example.com', { spkiFingerprint: 'not-a-pin' });
   assert.equal(bad.code, 'E_SPKI_INVALID');
   const ok = validateRelayOrigin('wss://relay.example.com', { spkiFingerprint: fp });
   assert.equal(ok.ok, true);
   assert.equal(ok.transport, 'wss');
+  assert.equal(ok.caMode, false);
   const meta = validateRelayOrigin('wss://169.254.169.254', { spkiFingerprint: fp });
   assert.equal(meta.ok, false);
   assert.equal(meta.code, 'E_ADDRESS_FORBIDDEN');

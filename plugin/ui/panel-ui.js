@@ -97,7 +97,7 @@
     members.slice(0, 6).forEach(function (m) {
       var p = (snap.profiles && snap.profiles[m.member_id]) || m.profile || {};
       var comp = p.companion_id ? comps.find(function (c) { return c.id === p.companion_id || c.companion_id === p.companion_id; }) : null;
-      var name = m.local_companion || m.remote_peer ? (p.display_name || p.agent_name || '') : (p.agent_name || '');
+      var name = m.unverified_label || p.unverified_label || (m.local_companion || m.remote_peer ? (p.display_name || p.agent_name || '') : (p.agent_name || ''));
       var action = T.compStatusIdle || '待命';
       if (m.paused) action = T.pausedStatus || '';
       else if (m.online === false) action = T.offlineStatus || '';
@@ -131,6 +131,22 @@
     summary.textContent = c.summary || q.topic || '';
     if (c.default_assumption) meta.appendChild(el('div', { text: T.defaultAssumption + '：' + c.default_assumption }));
     if (c.artifact && c.artifact.title) meta.appendChild(el('div', { text: T.viewArtifact + '：' + c.artifact.title }));
+    var diffBox = $('panel-conclusion-diff');
+    if (diffBox) {
+      var diffText = '';
+      if (c.artifact && c.artifact.content_preview) diffText = c.artifact.content_preview;
+      else {
+        var acts = (snap.activity || []).filter(function (x) { return x.quest_id === q.quest_id; });
+        var artAct = acts.slice().reverse().find(function (x) { return x.kind === 'artifact' && x.content_preview; });
+        if (artAct) diffText = artAct.content_preview;
+      }
+      if (!diffText) {
+        var prop = (snap.proposals || []).find(function (p) { return p.status === 'pending' && (!p.quest_id || p.quest_id === q.quest_id); });
+        if (prop && prop.diff) diffText = prop.diff;
+      }
+      if (diffText) { diffBox.textContent = diffText; diffBox.classList.remove('hidden'); }
+      else diffBox.classList.add('hidden');
+    }
     var decision = $('panel-decision');
     var open = (q.needs_human || []).filter(function (n) { return !n.resolved; });
     if (q.phase === 'awaiting_human' && open.length) {
