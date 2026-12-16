@@ -8,26 +8,63 @@
 </head>
 <body class="panel-view">
   <div class="panel-card">
-    <div class="panel-head">
-      <span class="guild-mark" id="panel-guild-mark">公</span>
-      <div class="panel-head-text">
-        <strong id="panel-guild-name">伙伴公会</strong>
-        <span class="conn-label"><i class="conn-dot" id="panel-conn-dot"></i><span id="panel-connection">本机模式</span></span>
+    <div class="panel-topbar">
+      <div class="panel-guild-select-wrap">
+        <select id="panel-guild-select" class="panel-guild-select" aria-label="切换公会"></select>
       </div>
-      <button class="icon-btn" id="panel-open-main" title="打开伙伴公会" aria-label="打开伙伴公会"><svg class="icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 7h10v10"/><path d="M7 17 17 7"/></svg></button>
+      <button class="icon-btn panel-icon-btn" id="panel-open-main" title="打开伙伴公会" aria-label="打开伙伴公会"><svg class="icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 7h10v10"/><path d="M7 17 17 7"/></svg></button>
     </div>
-    <div class="panel-section">
-      <div class="panel-section-title" id="panel-partners-title">出战伙伴</div>
-      <div id="panel-partners"><div class="panel-muted">尚未连接伙伴</div></div>
+    <div class="panel-connection-row">
+      <i class="conn-dot" id="panel-conn-dot"></i>
+      <span id="panel-connection">本机模式</span>
     </div>
-    <div class="panel-section">
-      <div class="panel-line"><span class="status-dot online"></span><span id="panel-quests">进行中：0</span></div>
-      <div class="panel-line"><span class="status-dot thinking"></span><span id="panel-changes">待确认：0</span></div>
-      <div class="panel-line"><span class="status-dot afk"></span><span id="panel-inbox">待决定：0</span></div>
-      <div class="panel-line"><span class="dot" id="panel-routine-dot"></span><span id="panel-routine">自动响应：未绑定</span></div>
+
+    <div class="panel-section" id="panel-who-section">
+      <div class="panel-section-head">
+        <span class="panel-section-title" id="panel-who-title">谁正在做什么</span>
+        <span class="count-text" id="panel-who-count">0 位</span>
+      </div>
+      <div class="panel-status-strip" id="panel-who-list"></div>
+    </div>
+
+    <div class="panel-section" id="panel-canvas-section">
+      <div class="panel-section-head">
+        <span class="panel-section-title" id="panel-canvas-title">当前结论</span>
+        <span class="count-text" id="panel-conclusion-status">协作中</span>
+      </div>
+      <div class="panel-canvas" id="panel-conclusion">
+        <p class="panel-canvas-summary" id="panel-conclusion-summary"></p>
+        <div class="panel-canvas-meta" id="panel-conclusion-meta"></div>
+        <div class="panel-decision hidden" id="panel-decision">
+          <div class="panel-decision-question" id="panel-decision-question"></div>
+          <div class="panel-decision-options" id="panel-decision-options"></div>
+        </div>
+        <div class="panel-canvas-actions hidden" id="panel-actions">
+          <button class="primary-btn" id="panel-accept-local">采纳到本地</button>
+          <button id="panel-save-experience">存入团队经验</button>
+        </div>
+      </div>
+      <div class="panel-proposal hidden" id="panel-proposal">
+        <div class="panel-proposal-title" id="panel-proposal-title">待确认修改</div>
+        <div class="panel-proposal-diff" id="panel-proposal-diff"></div>
+        <label class="panel-confirm-line"><input type="checkbox" id="panel-proposal-check"><span id="panel-proposal-check-label">我已核对修改内容与来源，确认采纳</span></label>
+        <div class="panel-canvas-actions">
+          <button class="primary-btn" id="panel-proposal-confirm" disabled>确认采纳</button>
+          <button id="panel-proposal-reject">忽略</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel-section" id="panel-feed-section">
+      <div class="panel-section-head">
+        <span class="panel-section-title" id="panel-feed-title">伙伴协作流</span>
+        <span class="count-text" id="panel-feed-count"></span>
+      </div>
+      <div class="panel-feed" id="panel-feed"></div>
     </div>
   </div>
   <script src="/ui/i18n.js"></script>
+  <script src="/ui/demo-data.js"></script>
   <script src="/ui/common.js"></script>
   <script src="/ui/panel-ui.js"></script>
 </body>

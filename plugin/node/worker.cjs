@@ -8,13 +8,16 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
+const http = require('node:http');
+const https = require('node:https');
+const tls = require('node:tls');
 const readline = require('node:readline');
 
 const { Identity } = require('../lib/identity');
 const { canonicalize, jcsHash, sha256Hex } = require('../lib/jcs');
 const { scan: dlpScan } = require('../lib/dlp');
 const { parseInvite } = require('../lib/invite');
-const { validateRelayOrigin } = require('../lib/origin-validator');
+const { validateRelayOrigin, spkiFingerprintFromCert } = require('../lib/origin-validator');
 const { SignedLog } = require('../lib/signed-log');
 const { RelayWsTransport } = require('../lib/relay-ws-transport');
 const { SyncEngine } = require('../lib/sync-engine');
@@ -127,6 +130,56 @@ function readJsonFile(file, fallback = null) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; }
 }
 
+async function postJsonPinned(urlStr, headers, payload, opts = {}) {
+  const u = new URL(urlStr);
+  const isHttps = u.protocol === 'https:';
+  const host = u.hostname;
+  const port = Number(u.port || (isHttps ? 443 : 80));
+  const body = JSON.stringify(payload === undefined ? {} : payload);
+  let socket = null;
+  if (isHttps) {
+    socket = await new Promise((resolve, reject) => {
+      const s = tls.connect({ host, port, servername: host, rejectUnauthorized: false });
+      const timer = setTimeout(() => { try { s.destroy(); } catch { /* ignore */ } reject(Object.assign(new Error('E_RELAY_TIMEOUT: tls connect timed out'), { code: 'E_RELAY_TIMEOUT' })); }, opts.timeoutMs || 5000);
+      s.once('secureConnect', () => {
+        clearTimeout(timer);
+        try {
+          const cert = s.getPeerCertificate(true);
+          const raw = cert && (cert.raw || cert);
+          const fp = raw ? spkiFingerprintFromCert(raw) : null;
+          if (!fp || !fp.canonical || !opts.expectedSpki || fp.canonical !== opts.expectedSpki) {
+            s.destroy();
+            reject(Object.assign(new Error('E_SPKI_MISMATCH: relay certificate SPKI pin mismatch'), { code: 'E_SPKI_MISMATCH' }));
+            return;
+          }
+          resolve(s);
+        } catch (e) { s.destroy(); reject(e); }
+      });
+      s.once('error', (e) => { clearTimeout(timer); reject(e); });
+    });
+  }
+  return new Promise((resolve, reject) => {
+    const mod = isHttps ? https : http;
+    const reqOpts = {
+      host, port, path: u.pathname + u.search, method: 'POST',
+      headers: { ...headers, 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) },
+    };
+    if (socket) reqOpts.createConnection = () => socket;
+    const req = mod.request(reqOpts, (res) => {
+      let data = '';
+      res.on('data', (c) => { data += c; });
+      res.on('end', () => {
+        let json = {};
+        try { json = JSON.parse(data || '{}'); } catch { json = {}; }
+        resolve({ status: res.statusCode || 0, json, text: data });
+      });
+    });
+    req.setTimeout(opts.timeoutMs || 5000, () => req.destroy(Object.assign(new Error('E_RELAY_TIMEOUT: relay request timed out'), { code: 'E_RELAY_TIMEOUT' })));
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
 class WorkerCore {
   constructor(options = {}) {
     this.dataDir = resolveDataDir(options);
@@ -159,7 +212,13 @@ class WorkerCore {
     this._deadlineInFlight = new Set();
     this.routineStatus = this.state.routineStatus || { listening: false, status: 'disconnected' };
     this.guilds = this.state.guilds && typeof this.state.guilds === 'object' ? this.state.guilds : {};
+    this.passport = this.state.passport && typeof this.state.passport === 'object' && !Array.isArray(this.state.passport) ? this.state.passport : {};
     this.localPresence = this.state.localPresence || 'active';
+    this._relayLeaving = false;
+    this._reconnectTimer = null;
+    this._reconnectAttempts = 0;
+    this._reconnectNextAt = null;
+    this._lastReconnectError = null;
     this.companions = [];
     this.presence = new PresenceManager({ now: this.now, quorum: 2 });
     this.quarantine = new IngressQuarantine({ now: this.now });
@@ -168,6 +227,7 @@ class WorkerCore {
     this._initialized = false;
     this._notificationSeq = 0;
     this._ensureGuildRegistry();
+    this._migratePassport();
   }
 
   _ensureGuildRegistry() {
@@ -196,6 +256,14 @@ class WorkerCore {
         else g.local_companions = [];
       }
       g.local_companions = g.local_companions.map((raw) => this._normalizeLocalCompanion(raw)).filter(Boolean);
+      if (!g.agent_cards || typeof g.agent_cards !== 'object' || Array.isArray(g.agent_cards)) {
+        if (Array.isArray(g.agent_cards)) {
+          const m = {};
+          for (const c of g.agent_cards) if (c && c.agent_id) m[c.agent_id] = c;
+          g.agent_cards = m;
+        } else g.agent_cards = {};
+      }
+      if (!Array.isArray(g.pending_cards)) g.pending_cards = [];
     }
     return this.guilds[activeId];
   }
@@ -232,6 +300,142 @@ class WorkerCore {
       added_at: typeof raw.added_at === 'number' ? raw.added_at : this.now(),
       updated_at: typeof raw.updated_at === 'number' ? raw.updated_at : this.now(),
     };
+  }
+
+  _passportKey(companionId) { return String(companionId || ''); }
+
+  _cardPayloadFor(lc, stateOverride = null) {
+    const ownerId = this.log?.memberId || this.config.memberId || null;
+    const fp = this.identity ? String(this.identity.fingerprint || '').slice(0, 16) : null;
+    const state = stateOverride || (lc.status === 'paused' ? 'paused' : 'active');
+    return {
+      card_id: `card_${String(lc.member_id || this._localCompanionMemberId(lc.id)).slice(3)}`,
+      agent_id: lc.member_id || this._localCompanionMemberId(lc.id),
+      companion_id: lc.companion_id || lc.id,
+      name: lc.name,
+      specialty: lc.description || '',
+      description: lc.description || '',
+      avatar_glyph: (lc.avatar && lc.avatar.fallback) || Array.from(String(lc.name || '伴'))[0] || '伴',
+      owner_member_id: ownerId,
+      owner_fingerprint: fp,
+      state,
+    };
+  }
+
+  _cardObjectFromPayload(payload, extra = {}) {
+    if (!payload || typeof payload !== 'object' || !payload.agent_id) return null;
+    return {
+      card_id: typeof payload.card_id === 'string' ? payload.card_id.slice(0, 80) : `card_${String(payload.agent_id).slice(0, 24)}`,
+      agent_id: clampStr(String(payload.agent_id), 120),
+      companion_id: payload.companion_id ? clampStr(String(payload.companion_id), 160) : null,
+      name: clampStr(String(payload.name || '伙伴'), 80),
+      specialty: clampStr(String(payload.specialty || payload.description || ''), 300),
+      description: clampStr(String(payload.description || payload.specialty || ''), 300),
+      avatar_glyph: clampStr(String(payload.avatar_glyph || Array.from(String(payload.name || '伴'))[0] || '伴'), 4),
+      owner_member_id: payload.owner_member_id ? clampStr(String(payload.owner_member_id), 120) : null,
+      owner_fingerprint: payload.owner_fingerprint ? clampStr(String(payload.owner_fingerprint), 32) : null,
+      state: payload.state === 'removed' ? 'removed' : payload.state === 'paused' ? 'paused' : 'active',
+      updated_at: this.now(),
+      ...extra,
+    };
+  }
+
+  _migratePassport() {
+    for (const g of Object.values(this.guilds)) {
+      for (const lc of (g.local_companions || [])) {
+        const pid = this._passportKey(lc.companion_id || lc.id);
+        const prev = this.passport[pid];
+        if (!prev) {
+          this.passport[pid] = {
+            companion_id: lc.companion_id || lc.id,
+            allowed: true,
+            guild_ids: [g.id],
+            name: lc.name,
+            description: lc.description,
+            avatar_glyph: (lc.avatar && lc.avatar.fallback) || '伴',
+            source: lc.source || 'cindy',
+            updated_at: this.now(),
+          };
+        } else {
+          if (!Array.isArray(prev.guild_ids)) prev.guild_ids = [];
+          if (prev.allowed !== false && !prev.guild_ids.includes(g.id)) prev.guild_ids.push(g.id);
+        }
+      }
+    }
+    for (const pid of Object.keys(this.passport)) {
+      const e = this.passport[pid];
+      if (!e || typeof e !== 'object') { delete this.passport[pid]; continue; }
+      if (!Array.isArray(e.guild_ids)) e.guild_ids = [];
+      e.guild_ids = e.guild_ids.filter((id) => !!this.guilds[id]);
+      e.allowed = e.allowed === true;
+      e.companion_id = e.companion_id || pid;
+    }
+    // Publish local cards locally into agent_cards maps (event publishing happens on write/switch).
+    for (const g of Object.values(this.guilds)) {
+      for (const lc of (g.local_companions || [])) {
+        const payload = this._cardPayloadFor(lc);
+        const card = this._cardObjectFromPayload(payload, { local: true });
+        if (card) g.agent_cards[card.agent_id] = { ...(g.agent_cards[card.agent_id] || {}), ...card };
+      }
+    }
+  }
+
+  async _publishAgentCard(lc, stateOverride = null) {
+    const meta = this._activeGuildMeta();
+    const payload = this._cardPayloadFor(lc, stateOverride);
+    const card = this._cardObjectFromPayload(payload, { local: true });
+    if (!card) return null;
+    meta.agent_cards[card.agent_id] = card;
+    try {
+      const ev = await this._appendEvent('agent.card', payload, { agentSurface: true, ts: this.now() });
+      card.event_id = ev.event_id;
+      meta.agent_cards[card.agent_id] = card;
+      this._saveState();
+      this._emitStateChanged();
+      return ev;
+    } catch (e) {
+      this._recordValidationError(e.code || 'E_CARD_EVENT', e.message);
+      this._saveState();
+      return null;
+    }
+  }
+
+  async _flushPendingCards() {
+    const meta = this._activeGuildMeta();
+    const pending = Array.isArray(meta.pending_cards) ? meta.pending_cards.slice() : [];
+    if (!pending.length) return 0;
+    meta.pending_cards = [];
+    let n = 0;
+    for (const lc of (meta.local_companions || [])) {
+      const ev = await this._publishAgentCard(lc);
+      if (ev) n++;
+    }
+    this._saveState();
+    return n;
+  }
+
+  _passportFor(companionId) {
+    const pid = this._passportKey(companionId);
+    return this.passport[pid] || null;
+  }
+
+  _syncPassportEntry(lc, guildId, allowed) {
+    const pid = this._passportKey(lc.companion_id || lc.id);
+    const prev = this.passport[pid] || { companion_id: lc.companion_id || lc.id, guild_ids: [] };
+    const guilds = new Set(Array.isArray(prev.guild_ids) ? prev.guild_ids : []);
+    if (allowed) guilds.add(guildId); else guilds.delete(guildId);
+    this.passport[pid] = {
+      ...prev,
+      companion_id: lc.companion_id || lc.id,
+      allowed: guilds.size > 0 ? true : (allowed && guilds.size === 0 ? true : false),
+      guild_ids: [...guilds],
+      name: lc.name,
+      description: lc.description,
+      avatar_glyph: (lc.avatar && lc.avatar.fallback) || '伴',
+      source: lc.source || prev.source || 'cindy',
+      updated_at: this.now(),
+    };
+    return this.passport[pid];
   }
 
   _activeGuildMeta() {
@@ -328,7 +532,7 @@ class WorkerCore {
       let conn = 'local';
       if (g.id === activeId) {
         if (!this.engine) conn = this.config.relay ? 'disconnected' : 'local';
-        else conn = this.engine.connected ? 'connected' : (this.transport?.state || 'disconnected');
+        else conn = this.engine.connected ? 'connected' : (this._reconnectTimer ? 'reconnecting' : (this.transport?.state || 'disconnected'));
       } else if (g.kind === 'relay') conn = (g.context?.relay?.sessionToken) ? 'saved' : 'offline';
       out.push({
         id: g.id, name: g.name, kind: g.kind || 'local', unread, connection: conn,
@@ -389,14 +593,36 @@ class WorkerCore {
 
   _buildActivity(questId = null) {
     const profiles = this._resolveProfiles();
+    const activeMeta = this._activeGuildMeta();
+    const localComps = activeMeta.local_companions || [];
+    const remoteCards = Object.values(activeMeta.agent_cards || {}).filter((c) => c && c.owner_member_id !== (this.log ? this.log.memberId : null) && c.state !== 'removed');
+    const actorProfile = (ev) => {
+      if (this.log && ev.member_id === this.log.memberId) {
+        const lc = localComps.find((c) => c.status !== 'paused') || localComps[0];
+        if (lc) return { ...(profiles[lc.member_id] || {}), role: 'member', is_local_companion: true };
+        return { member_id: ev.member_id, display_name: '本机伙伴', agent_name: '本机伙伴', description: '', avatar: { src: null, fallback: '伴' }, role: 'member' };
+      }
+      const card = remoteCards.find((c) => c.owner_member_id === ev.member_id);
+      if (card) {
+        return {
+          member_id: card.agent_id, display_name: card.name, agent_name: card.specialty || card.name,
+          description: card.specialty || card.description || '', companion_id: card.companion_id || card.agent_id,
+          avatar: { src: null, fallback: card.avatar_glyph || '伴' }, role: 'member', is_remote_peer: true,
+        };
+      }
+      const p = profiles[ev.member_id];
+      if (p) return { ...p, role: 'member' };
+      return { member_id: ev.member_id, display_name: '远端伙伴', agent_name: '远端伙伴', description: '', avatar: { src: null, fallback: '远' }, role: 'member', is_remote_peer: true };
+    };
     const events = this.log ? this.log.allEvents() : [];
     const sorted = events.slice().sort((a, b) => (a.ts === b.ts ? (a.member_id === b.member_id ? a.seq - b.seq : a.member_id.localeCompare(b.member_id)) : a.ts - b.ts));
     const items = [];
     for (const ev of sorted) {
       const payload = ev.payload || {};
+      if (ev.type === 'agent.card' || ev.type === 'member.admitted') continue;
       if (questId && payload.quest_id && payload.quest_id !== questId) continue;
-      if (questId && !payload.quest_id && ev.type !== 'member.admitted') continue;
-      const member = profiles[ev.member_id] || this._defaultProfile(ev.member_id, 0);
+      if (questId && !payload.quest_id) continue;
+      const member = actorProfile(ev);
       const base = { id: ev.event_id, ts: ev.ts, member_id: ev.member_id, member, quest_id: payload.quest_id || null };
       if (ev.type === 'quest.created') {
         items.push({ ...base, kind: 'start', title: '发起协作', topic: payload.topic || payload.text || '' });
@@ -513,6 +739,7 @@ class WorkerCore {
       validationErrors: ctx.validationErrors || this.validationErrors.slice(-50),
       routineStatus: ctx.routineStatus || this.routineStatus,
       localPresence: this.localPresence,
+      passport: this.passport,
     };
     writeJsonAtomic(this.statePath, data, 0o600);
   }
@@ -593,7 +820,7 @@ class WorkerCore {
   }
 
   _makeEngine(invite) {
-    const transport = new RelayWsTransport({ identity: this.identity });
+    const transport = new RelayWsTransport({ identity: this.identity, onMemberJoined: (info) => { this._handleRelayMemberJoined(info).catch(() => {}); } });
     const engine = new SyncEngine({
       log: this.log,
       transport,
@@ -601,6 +828,16 @@ class WorkerCore {
       onChange: (kind, ev) => {
         if (kind === 'event' && ev) {
           this._absorbRemoteEvent(ev).catch((e) => this._recordValidationError(e.code || 'E_REMOTE', e.message));
+        } else if (kind === 'connection-state') {
+          const st = ev && ev.state;
+          if (st === 'connected') {
+            this._cancelReconnect();
+            this._reconnectAttempts = 0;
+            this._lastReconnectError = null;
+            this._flushPendingCards().catch(() => {});
+          } else if (st === 'disconnected') {
+            if (this.config.relay && this.config.relay.sessionToken && !this._relayLeaving) this._scheduleReconnect();
+          }
         }
         this._saveState();
         this._emitStateChanged();
@@ -609,6 +846,77 @@ class WorkerCore {
     this.transport = transport;
     this.engine = engine;
     return { transport, engine };
+  }
+
+  async _handleRelayMemberJoined(info) {
+    if (!info || !info.member_id || !info.pubkey) return;
+    if (!this.log || !this.identity) return;
+    if (info.member_id === this.log.memberId) return;
+    if (this.log.pubkeys.has(info.member_id)) return;
+    const localRole = this.log.roles.get(this.log.memberId) || 'member';
+    if (localRole !== 'founder' && localRole !== 'admin') return;
+    if (this.log.revocations.has(info.member_id)) return;
+    try {
+      await this._appendEvent('member.admitted', {
+        member_id: info.member_id, pubkey: info.pubkey, admitted_by: this.log.memberId, role: 'member',
+        via: 'relay_invite',
+      }, { ts: this.now() });
+      this._saveState();
+      this._emitStateChanged();
+    } catch (e) {
+      this._recordValidationError(e.code || 'E_ADMISSION', e.message);
+    }
+  }
+
+  _cancelReconnect() {
+    if (this._reconnectTimer) { clearTimeout(this._reconnectTimer); this._reconnectTimer = null; }
+    this._reconnectNextAt = null;
+    this._reconnectAttempts = 0;
+  }
+
+  _scheduleReconnect() {
+    if (this._reconnectTimer || this._relayLeaving) return;
+    const rl = this.config.relay;
+    if (!rl || !rl.origin || !rl.sessionToken) return;
+    const base = Number(process.env.CINDY_A2A_RECONNECT_BASE_MS || 1000);
+    const cap = Number(process.env.CINDY_A2A_RECONNECT_MAX_MS || 30000);
+    const attempt = this._reconnectAttempts + 1;
+    this._reconnectAttempts = attempt;
+    const delay = Math.min(cap, Math.max(50, base) * Math.pow(2, Math.min(attempt - 1, 5)));
+    this._reconnectNextAt = this.now() + delay;
+    this._reconnectTimer = setTimeout(() => {
+      this._reconnectTimer = null;
+      this._attemptReconnect().catch(() => {});
+    }, delay);
+    this._emitStateChanged();
+  }
+
+  async _attemptReconnect() {
+    if (this._relayLeaving) return;
+    const rl = this.config.relay;
+    if (!rl || !rl.origin || !rl.sessionToken) { this._cancelReconnect(); return; }
+    const res = await this._relayRestore();
+    if (res && res.restored) {
+      this._cancelReconnect();
+      this._lastReconnectError = null;
+      this._saveState();
+      this._emitStateChanged();
+      return;
+    }
+    this._lastReconnectError = (res && res.reason) || 'E_RECONNECT_FAILED';
+    this._emitStateChanged();
+    if (this.config.relay && this.config.relay.sessionToken && !this._relayLeaving) this._scheduleReconnect();
+  }
+
+  async _disconnectCurrentEngine() {
+    this._cancelReconnect();
+    const engine = this.engine;
+    if (!engine) { this.engine = null; this.transport = null; return; }
+    const prev = this._relayLeaving;
+    this._relayLeaving = true;
+    try { await engine.disconnect().catch(() => {}); } finally { this._relayLeaving = prev; }
+    this.engine = null;
+    this.transport = null;
   }
 
   _recordValidationError(code, message) {
@@ -635,6 +943,22 @@ class WorkerCore {
       case 'human.constraint': return `resume_with_human_constraint: seq ${fields.constraint_seq || ''} (${fields.quest_id})`;
       default: return 'review_guild_state';
     }
+  }
+
+  _notifyWakeEvent(ev, fromRemote) {
+    if (!ev || !ev.event_id) return;
+    const types = new Set(['quest.created', 'critique.proposal', 'synthesis', 'artifact.published', 'ask.peer']);
+    if (!types.has(ev.type)) return;
+    const p = ev.payload || {};
+    const summary = p.topic || p.text || p.summary || p.title || p.question || '';
+    try {
+      this._notify('wake.event', {
+        event_id: ev.event_id, type: ev.type, quest_id: p.quest_id || null,
+        topic: p.topic || null, text: p.text || null, summary: clampStr(String(summary), 800),
+        title: p.title || null, from_remote: !!fromRemote, actor_member_id: ev.member_id,
+        ts: ev.ts, guild_id: this.config.guildId, guild_name: this._activeGuildMeta().name,
+      });
+    } catch { /* wake notification is best effort */ }
   }
 
   _emitRoutineRemote(type, eventId, fields, subject, questId = null) {
@@ -788,6 +1112,16 @@ class WorkerCore {
     if (!this.log) this._ensureReady();
     // Never treat locally authored events as remote wake triggers.
     const isOwn = ev.member_id === this.log.memberId;
+    if (ev.type === 'agent.card') {
+      const card = this._cardObjectFromPayload(ev.payload, { local: false, event_id: ev.event_id });
+      if (card) {
+        const meta = this._activeGuildMeta();
+        meta.agent_cards[card.agent_id] = card;
+        this._saveState();
+        this._emitStateChanged();
+      }
+      return;
+    }
     if (ev.type === 'artifact.published' && ev.payload?.artifact_id) {
       this.artifacts.set(ev.payload.artifact_id, {
         artifact_id: ev.payload.artifact_id, quest_id: ev.payload.quest_id || null,
@@ -884,6 +1218,7 @@ class WorkerCore {
           guild_id: this.config.guildId, quest_id: questId, to_member_id: this.log.memberId,
         }, `Quest ${questId}`, questId);
       }
+      if (!isOwn) this._notifyWakeEvent(ev, true);
       this._saveState();
       this._emitStateChanged();
       return;
@@ -900,6 +1235,9 @@ class WorkerCore {
           to_member_id: target, ask_id: ev.payload?.ask_id || '',
         }, `Ask ${ev.payload?.ask_id || ''}`, ev.payload?.quest_id || null);
       }
+      if (!isOwn) this._notifyWakeEvent(ev, true);
+      this._saveState();
+      this._emitStateChanged();
       return;
     }
     if (!questEventTypes.has(ev.type)) return;
@@ -954,6 +1292,7 @@ class WorkerCore {
         guild_id: this.config.guildId, quest_id: questId, need_id: ev.payload?.need_id || `deadline:${questId}`,
       }, `Decision needed ${questId}`, questId);
     }
+    if (!isOwn) this._notifyWakeEvent(ev, true);
     this._saveState();
     this._emitStateChanged();
   }
@@ -1106,15 +1445,18 @@ class WorkerCore {
   async _appendEvent(type, payload, opts = {}) {
     this._ensureReady();
     const dlpBannedWords = this.config.bannedWords || [];
-    if (this.engine && this.engine.connected) {
+    let ev;
+    if (this.engine) {
       const res = await this.engine.publish(type, payload, { ...opts, dlpBannedWords });
-      return res.event;
+      ev = res.event;
+    } else {
+      ev = this.log.appendLocal(type, payload, {
+        ...opts, seenHeads: this.log.seenHeads(), dlpBannedWords,
+      });
+      this._saveState();
+      this._emitStateChanged();
     }
-    const ev = this.log.appendLocal(type, payload, {
-      ...opts, seenHeads: this.log.seenHeads(), dlpBannedWords,
-    });
-    this._saveState();
-    this._emitStateChanged();
+    this._notifyWakeEvent(ev, false);
     return ev;
   }
 
@@ -1165,17 +1507,9 @@ class WorkerCore {
     const presenceStatuses = this.presence.statuses();
     const profiles = this._resolveProfiles();
     const activeMeta = this._activeGuildMeta();
-    const logMembers = [...log.pubkeys.keys()].map((m) => ({
-      member_id: m,
-      role: log.roles.get(m) || 'member',
-      pubkey_fingerprint: sha256Hex(Buffer.from(log.pubkeys.get(m), 'base64')).slice(0, 16),
-      revoked: log.revocations.has(m),
-      status: m === log.memberId ? this.localPresence : (presenceStatuses[m] || 'active'),
-      profile: profiles[m],
-    }));
     const localCompanionMembers = (activeMeta.local_companions || []).map((lc) => ({
       member_id: lc.member_id,
-      role: lc.role || 'member',
+      role: 'member',
       pubkey_fingerprint: null,
       revoked: false,
       status: lc.status === 'paused' ? 'afk' : (lc.online === false ? 'afk' : 'active'),
@@ -1189,7 +1523,64 @@ class WorkerCore {
       host_status: lc.host_status || 'idle',
       activity: lc.activity || { phase: 'idle', summary: null },
     }));
-    const members = [...logMembers, ...localCompanionMembers];
+    const localAgentIds = new Set((activeMeta.local_companions || []).map((lc) => lc.member_id));
+    const remoteCards = Object.values(activeMeta.agent_cards || {}).filter((c) => c && c.owner_member_id !== log.memberId && c.state !== 'removed' && !localAgentIds.has(c.agent_id));
+    const remoteCardMembers = remoteCards.map((card) => ({
+      member_id: card.agent_id,
+      role: 'member',
+      pubkey_fingerprint: null,
+      revoked: !!(card.owner_member_id && log.revocations.has(card.owner_member_id)),
+      status: card.state === 'paused' ? 'afk' : 'active',
+      profile: {
+        member_id: card.agent_id, display_name: card.name, agent_name: card.specialty || '',
+        description: card.specialty || card.description || '', companion_id: card.companion_id || card.agent_id,
+        avatar: { src: null, fallback: card.avatar_glyph || '伴' }, role: 'member',
+        is_remote_peer: true, owner_member_id: card.owner_member_id || null, owner_fingerprint: card.owner_fingerprint || null,
+      },
+      local_companion: false,
+      remote_peer: true,
+      agent_card: card,
+      companion_id: card.companion_id || card.agent_id,
+      description: card.specialty || card.description || '',
+      paused: card.state === 'paused',
+      online: card.state !== 'paused',
+    }));
+    const cardOwners = new Set(remoteCards.map((c) => c.owner_member_id).filter(Boolean));
+    const remoteFallbackMembers = [...log.pubkeys.keys()].filter((m) => m !== log.memberId && !cardOwners.has(m)).map((m) => {
+      const fp = sha256Hex(Buffer.from(log.pubkeys.get(m), 'base64')).slice(0, 12);
+      return {
+        member_id: m, role: 'member', pubkey_fingerprint: fp,
+        revoked: log.revocations.has(m), status: presenceStatuses[m] || 'active',
+        profile: { member_id: m, display_name: `${fp.slice(0, 6)}`, agent_name: `远端伙伴 · ${fp.slice(0, 6)}`, companion_id: null, avatar: { src: null, fallback: '远' }, role: 'member', is_remote_peer: true },
+        local_companion: false, remote_peer: true, agent_card: null,
+        description: '', paused: false, online: true,
+      };
+    });
+    const members = [...localCompanionMembers, ...remoteCardMembers, ...remoteFallbackMembers];
+    const agentCards = [
+      ...(activeMeta.local_companions || []).map((lc) => {
+        const card = activeMeta.agent_cards && activeMeta.agent_cards[lc.member_id]
+          ? activeMeta.agent_cards[lc.member_id] : this._cardObjectFromPayload(this._cardPayloadFor(lc), { local: true });
+        return card ? { ...card, local: true } : null;
+      }).filter(Boolean),
+      ...remoteCards.map((c) => ({ ...c, local: false }))
+    ];
+    const passportEntries = Object.values(this.passport || {}).map((e) => ({
+      companion_id: e.companion_id,
+      allowed: e.allowed === true,
+      guild_ids: Array.isArray(e.guild_ids) ? e.guild_ids.slice() : [],
+      name: e.name || '', description: e.description || '', avatar_glyph: e.avatar_glyph || '伴',
+      source: e.source || 'cindy', updated_at: e.updated_at || null,
+      agent_card: e.allowed ? {
+        card_id: `card_${String(this._localCompanionMemberId(e.companion_id || e.companion_id || 'x')).slice(3)}`,
+        agent_id: this._localCompanionMemberId(e.companion_id || e.companion_id || 'x'),
+        companion_id: e.companion_id || e.companion_id,
+        name: e.name || '', specialty: e.description || '', description: e.description || '',
+        avatar_glyph: e.avatar_glyph || '伴', owner_member_id: log.memberId,
+        owner_fingerprint: this.identity ? String(this.identity.fingerprint || '').slice(0, 16) : null,
+        state: 'active', ownership: 'signature-bound',
+      } : null,
+    }));
     const guilds = this._guildSummaries();
     const activity = this._buildActivity().slice(-300);
     const quests = [...this.quests.entries()].map(([id, q]) => this._questSummary(id, q));
@@ -1230,6 +1621,8 @@ class WorkerCore {
     const proposals = [...this.proposals.values()].map((p) => ({ ...p }));
     let connectionState = 'disconnected';
     if (this.engine) connectionState = this.engine.connected ? 'connected' : (this.transport?.state || 'disconnected');
+    const reconnecting = !!this._reconnectTimer || (this._reconnectAttempts > 0 && connectionState !== 'connected' && !!this.config.relay);
+    if (reconnecting) connectionState = 'reconnecting';
     return {
       identity: this._identityStatus(),
       connection: {
@@ -1238,6 +1631,10 @@ class WorkerCore {
         relay_origin: this.config.relay?.origin || null,
         spki_fingerprint: this.config.relay?.spkiFingerprint || null,
         warning: this.config.relay?.warning || null,
+        reconnecting: reconnecting,
+        reconnect_attempt: this._reconnectAttempts || 0,
+        next_retry_at: this._reconnectNextAt || null,
+        last_reconnect_error: this._lastReconnectError || null,
         cursor: log.cursor(),
         alerts,
       },
@@ -1249,10 +1646,13 @@ class WorkerCore {
         members,
         member_profiles: profiles,
         local_companions: (activeMeta.local_companions || []).map((lc) => ({ ...lc })),
-        active_count: members.filter((m) => (m.status === 'active' || m.local_companion) && !m.revoked && m.status !== 'afk').length,
+        agent_cards: agentCards,
+        active_count: members.filter((m) => m.status === 'active' && !m.paused && !m.revoked).length,
       },
       profiles,
       local_companions: (activeMeta.local_companions || []).map((lc) => ({ ...lc })),
+      agent_cards: agentCards,
+      passport: passportEntries,
       guilds,
       active_guild_id: this.config.guildId,
       activity,
@@ -1384,7 +1784,7 @@ class WorkerCore {
           member_profiles: {}, local_companions: [], context: null,
         };
         this.guilds[newId] = meta;
-        if (this.engine) await this.engine.disconnect().catch(() => {});
+        await this._disconnectCurrentEngine();
         this._applyContext({ guildName: name }, newId);
         this.config.guildName = name;
         const log = new SignedLog({ guildId: newId, identity: this.identity, now: this.now });
@@ -1407,10 +1807,11 @@ class WorkerCore {
         if (!target) fail('E_GUILD_NOT_FOUND', `guild not found: ${targetId}`);
         if (targetId === this.config.guildId) return { ok: true, snapshot: this._snapshot() };
         this._saveActiveContextToMeta();
-        if (this.engine) await this.engine.disconnect().catch(() => {});
+        await this._disconnectCurrentEngine();
         this._applyContext(target.context || { guildName: target.name }, targetId);
         if (target.kind === 'relay' && this.config.relay && this.config.relay.sessionToken) {
-          await this._relayRestore().catch(() => {});
+          const restored = await this._relayRestore().catch(() => null);
+          if (!restored || !restored.restored) this._scheduleReconnect();
         }
         this._saveState();
         this._emitStateChanged();
@@ -1487,7 +1888,9 @@ class WorkerCore {
         if (!normalized) fail('E_INVALID_ARGS', 'invalid companion');
         if (existing) Object.assign(existing, normalized);
         else meta.local_companions.push(normalized);
+        this._syncPassportEntry(normalized, this.config.guildId, true);
         this._saveState();
+        await this._publishAgentCard(normalized);
         this._emitStateChanged();
         return { ok: true, companion: { ...normalized }, local_companions: meta.local_companions.map((lc) => ({ ...lc })) };
       }
@@ -1496,9 +1899,19 @@ class WorkerCore {
         checkKeys(p, ['id'], 'params');
         const rid = reqString(p, 'id', { max: 160 });
         const meta = this._activeGuildMeta();
-        const before = meta.local_companions.length;
+        const target = meta.local_companions.find((c) => c.id === rid);
+        if (!target) fail('E_COMPANION_NOT_FOUND', `local companion not found: ${rid}`);
         meta.local_companions = meta.local_companions.filter((c) => c.id !== rid);
-        if (meta.local_companions.length === before) fail('E_COMPANION_NOT_FOUND', `local companion not found: ${rid}`);
+        this._syncPassportEntry(target, this.config.guildId, false);
+        // Publish a signed card state=removed so peers stop showing this peer.
+        try {
+          const payload = this._cardPayloadFor(target, 'removed');
+          if (payload && this.identity) {
+            const ev = await this._appendEvent('agent.card', payload, { agentSurface: true, ts: this.now() });
+            const card = this._cardObjectFromPayload(payload, { local: true, event_id: ev.event_id, state: 'removed' });
+            if (card) meta.agent_cards[card.agent_id] = card;
+          }
+        } catch (e) { this._recordValidationError(e.code || 'E_CARD_EVENT', e.message); }
         this._saveState();
         this._emitStateChanged();
         return { ok: true, local_companions: meta.local_companions.map((lc) => ({ ...lc })) };
@@ -1514,9 +1927,77 @@ class WorkerCore {
         if (!target) fail('E_COMPANION_NOT_FOUND', `local companion not found: ${rid}`);
         target.status = status;
         target.updated_at = this.now();
+        this._syncPassportEntry(target, this.config.guildId, true);
         this._saveState();
+        await this._publishAgentCard(target, status === 'paused' ? 'paused' : 'active');
         this._emitStateChanged();
         return { ok: true, companion: { ...target }, local_companions: meta.local_companions.map((lc) => ({ ...lc })) };
+      }
+      case 'passport/set': {
+        this._ensureReady();
+        checkKeys(p, ['companion_id', 'allowed', 'guild_ids', 'companion'], 'params');
+        const cid = reqString(p, 'companion_id', { max: 160 });
+        if (typeof p.allowed !== 'boolean') fail('E_INVALID_ARGS', 'allowed must be boolean');
+        let guildIds = Array.isArray(p.guild_ids) ? p.guild_ids.filter((x) => typeof x === 'string') : null;
+        if (guildIds === null) {
+          const prev = this._passportFor(cid);
+          guildIds = prev && Array.isArray(prev.guild_ids) && prev.guild_ids.length ? prev.guild_ids.slice() : [this.config.guildId];
+        }
+        guildIds = guildIds.filter((id) => !!this.guilds[id]);
+        if (p.allowed && guildIds.length === 0) guildIds = [this.config.guildId];
+        const info = p.companion && typeof p.companion === 'object' ? p.companion : {};
+        const prevEntry = this._passportFor(cid) || {};
+        const name = typeof info.name === 'string' && info.name.trim() ? clampStr(info.name.trim(), 80) : (prevEntry.name || '伙伴');
+        const desc = typeof info.description === 'string' ? clampStr(info.description, 300) : (prevEntry.description || '');
+        const av = info.avatar && typeof info.avatar === 'object' ? info.avatar : null;
+        const glyph = av && typeof av.fallback === 'string' && av.fallback ? clampStr(av.fallback, 4) : (prevEntry.avatar_glyph || Array.from(name)[0] || '伴');
+        const source = info.source === 'custom' ? 'custom' : (prevEntry.source || 'cindy');
+        const allowed = p.allowed === true && guildIds.length > 0;
+        this.passport[cid] = {
+          companion_id: cid, allowed, guild_ids: guildIds, name, description: desc,
+          avatar_glyph: glyph, source, updated_at: this.now(),
+        };
+        const activeId = this.config.guildId;
+        let activeChanged = null;
+        for (const g of Object.values(this.guilds)) {
+          const shouldBeIn = allowed && guildIds.includes(g.id);
+          const idx = g.local_companions.findIndex((c) => c.id === cid || c.companion_id === cid);
+          if (shouldBeIn) {
+            const candidate = {
+              ...(idx >= 0 ? g.local_companions[idx] : {}),
+              id: cid, companion_id: cid, name, description: desc, role: 'member', source,
+              avatar: { src: av && typeof av.src === 'string' ? av.src : (idx >= 0 ? g.local_companions[idx].avatar && g.local_companions[idx].avatar.src : null), fallback: glyph },
+              online: idx >= 0 ? g.local_companions[idx].online !== false : true,
+              status: idx >= 0 ? g.local_companions[idx].status : 'active',
+              updated_at: this.now(),
+            };
+            const normalized = this._normalizeLocalCompanion(candidate);
+            if (idx >= 0) g.local_companions[idx] = Object.assign(g.local_companions[idx], normalized);
+            else g.local_companions.push(normalized);
+            if (g.id === activeId) activeChanged = g.local_companions.find((c) => c.id === cid);
+            else if (!Array.isArray(g.pending_cards)) g.pending_cards = [cid];
+            else if (!g.pending_cards.includes(cid)) g.pending_cards.push(cid);
+          } else if (idx >= 0) {
+            const removed = g.local_companions[idx];
+            g.local_companions.splice(idx, 1);
+            if (g.id === activeId) activeChanged = { ...removed, _removed: true };
+          }
+        }
+        this._saveState();
+        if (activeChanged && activeChanged._removed) {
+          try {
+            const payload = this._cardPayloadFor(activeChanged, 'removed');
+            if (payload && this.identity) await this._appendEvent('agent.card', payload, { agentSurface: true, ts: this.now() });
+          } catch (e) { this._recordValidationError(e.code || 'E_CARD_EVENT', e.message); }
+        } else if (activeChanged) {
+          await this._publishAgentCard(activeChanged);
+        }
+        this._saveState();
+        this._emitStateChanged();
+        return {
+          ok: true, passport: { ...this.passport[cid] },
+          local_companions: this._activeGuildMeta().local_companions.map((lc) => ({ ...lc })),
+        };
       }
       case 'ui/syncCompanions': {
         checkKeys(p, ['companions', 'observedAt'], 'params');
@@ -1547,11 +2028,13 @@ class WorkerCore {
         }
         this.companions = safeList;
         const byId = new Map(safeList.map((c) => [c.id, c]));
+        const changedActive = [];
         for (const g of Object.values(this.guilds)) {
           for (const lc of (g.local_companions || [])) {
             if (lc.source !== 'cindy') continue;
             const live = byId.get(lc.companion_id || lc.id);
             if (!live) { lc.online = false; continue; }
+            const beforeSig = JSON.stringify([lc.name, lc.description, lc.avatar && lc.avatar.fallback]);
             lc.name = live.name || lc.name;
             lc.description = live.description || lc.description;
             lc.avatar = live.avatar || lc.avatar;
@@ -1559,6 +2042,19 @@ class WorkerCore {
             lc.host_status = live.status || 'idle';
             lc.activity = live.activity || lc.activity;
             lc.updated_at = this.now();
+            const afterSig = JSON.stringify([lc.name, lc.description, lc.avatar && lc.avatar.fallback]);
+            const pid = this._passportKey(lc.companion_id || lc.id);
+            if (this.passport[pid]) {
+              this.passport[pid].name = lc.name;
+              this.passport[pid].description = lc.description;
+              this.passport[pid].avatar_glyph = (lc.avatar && lc.avatar.fallback) || this.passport[pid].avatar_glyph || '伴';
+              this.passport[pid].updated_at = this.now();
+            }
+            if (beforeSig !== afterSig) {
+              if (g.id === this.config.guildId) changedActive.push(lc);
+              else if (!Array.isArray(g.pending_cards)) g.pending_cards = [lc.id];
+              else if (!g.pending_cards.includes(lc.id)) g.pending_cards.push(lc.id);
+            }
           }
         }
         const meta = this._activeGuildMeta();
@@ -1575,6 +2071,8 @@ class WorkerCore {
             };
           }
         }
+        this._saveState();
+        for (const lc of changedActive) await this._publishAgentCard(lc);
         this._saveState();
         this._emitStateChanged();
         return { ok: true, count: safeList.length };
@@ -1621,7 +2119,7 @@ class WorkerCore {
           const known = this.guilds[inv.guildId];
           return {
             origin: inv.origin, guild_id: inv.guildId, guild_fingerprint: inv.guildFingerprint,
-            guild_name: known ? known.name : null,
+            guild_name: known ? known.name : (inv.guildName || null),
             spki_fingerprint: inv.spkiFingerprint || null, warning: inv.warning || null,
             join_token_masked: `${token.slice(0, 3)}…${token.slice(-2)}`,
             requires_explicit_confirm: true,
@@ -1632,11 +2130,15 @@ class WorkerCore {
       }
       case 'relay/join':
         return this._relayJoin(p);
+      case 'relay/mintInvite':
+        return this._relayMintInvite(p);
+      case 'relay/host':
+        return this._relayHost(p);
       case 'relay/restore':
         return this._relayRestore();
       case 'relay/leave': {
-        if (this.engine) await this.engine.disconnect().catch(() => {});
-        this.engine = null; this.transport = null;
+        await this._disconnectCurrentEngine();
+        this._lastReconnectError = null;
         this.config.relay = null;
         this._saveState();
         this._emitStateChanged();
@@ -1904,16 +2406,32 @@ class WorkerCore {
     this._loadLocalIdentity();
     this._ensureReady();
     this._saveActiveContextToMeta();
-    if (this.engine) await this.engine.disconnect().catch(() => {});
+    await this._disconnectCurrentEngine();
     const oldMeta = this._activeGuildMeta();
-    const guildName = optString(p, 'guildName', { max: 60 }) || inv.guildId;
-    const targetMeta = this.guilds[inv.guildId] || {
+    const existingMeta = this.guilds[inv.guildId];
+    const guildName = optString(p, 'guildName', { max: 60 }) || inv.guildName || (existingMeta && existingMeta.name) || inv.guildId;
+    const isNewGuild = !existingMeta;
+    const targetMeta = existingMeta || {
       id: inv.guildId, name: guildName, kind: 'relay', createdAt: this.now(),
       squads: [{ id: `sq_${sha256Hex(inv.guildId).slice(0, 8)}`, name: '核心小组' }],
-      member_profiles: {}, context: null,
+      member_profiles: {}, local_companions: [], agent_cards: {}, pending_cards: [], context: null,
     };
+    if (!Array.isArray(targetMeta.local_companions)) targetMeta.local_companions = [];
+    if (!targetMeta.agent_cards || typeof targetMeta.agent_cards !== 'object') targetMeta.agent_cards = {};
+    if (!Array.isArray(targetMeta.pending_cards)) targetMeta.pending_cards = [];
     targetMeta.kind = 'relay';
-    if (p.guildName) targetMeta.name = guildName;
+    if (p.guildName || inv.guildName) targetMeta.name = guildName;
+    if (isNewGuild) {
+      for (const entry of Object.values(this.passport || {})) {
+        if (!entry || entry.allowed !== true) continue;
+        const cand = this._normalizeLocalCompanion({
+          id: entry.companion_id, companion_id: entry.companion_id, name: entry.name || '伙伴',
+          description: entry.description || '', role: 'member', source: entry.source || 'cindy',
+          avatar: { src: null, fallback: entry.avatar_glyph || '伴' }, online: true, status: 'active',
+        });
+        if (cand) { targetMeta.local_companions.push(cand); targetMeta.pending_cards.push(cand.id); }
+      }
+    }
     this.guilds[inv.guildId] = targetMeta;
     this.config.guildName = targetMeta.name;
     this.config.guildId = inv.guildId;
@@ -1946,6 +2464,7 @@ class WorkerCore {
     try {
       await engine.connect(inviteObj);
       if (bootEv) await transport.publish(bootEv);
+      await this._flushPendingCards().catch(() => {});
     } catch (e) {
       this.engine = null; this.transport = null;
       fail(e.code || 'E_RELAY_CONNECT', e.message);
@@ -1963,6 +2482,120 @@ class WorkerCore {
     };
   }
 
+  _normalizeRelayWsInput(input) {
+    let s = String(input || '').trim().replace(/\/+$/, '');
+    if (!s) fail('E_INVALID_ARGS', 'origin is required');
+    if (s.startsWith('http://')) s = 'ws://' + s.slice(7);
+    else if (s.startsWith('https://')) s = 'wss://' + s.slice(8);
+    return s;
+  }
+
+  async _mintRelayJoinToken(origin, spkiFingerprint, adminToken, ttlMs) {
+    const check = validateRelayOrigin(origin, { spkiFingerprint: spkiFingerprint || null });
+    if (!check.ok) fail(check.code, check.reason);
+    const httpOrigin = check.origin.replace(/^ws/, 'http');
+    let res;
+    try {
+      res = await postJsonPinned(`${httpOrigin}/admin/token`, { 'x-admin-token': adminToken }, { ttl_ms: ttlMs }, { expectedSpki: check.spki ? check.spki.canonical : null, timeoutMs: 5000 });
+    } catch (e) {
+      fail(e.code || 'E_RELAY_MINT_FAILED', e.message);
+    }
+    if (res.status === 403) fail('E_RELAY_ADMIN_FORBIDDEN', 'relay admin token rejected');
+    if (res.status !== 200 || !res.json || !res.json.ok || typeof res.json.join_token !== 'string') {
+      fail('E_RELAY_MINT_FAILED', `relay token mint failed (status ${res.status})`);
+    }
+    return { check, httpOrigin, token: res.json };
+  }
+
+  _buildInviteLink(httpOrigin, guildId, guildName, guildFingerprint, joinToken) {
+    const frag = `${joinToken}&g=${encodeURIComponent(guildName)}&fp=${encodeURIComponent(guildFingerprint)}`;
+    return `${httpOrigin.replace(/\/+$/, '')}/j/${encodeURIComponent(guildId)}#${frag}`;
+  }
+
+  async _relayMintInvite(p) {
+    this._ensureReady();
+    checkKeys(p, ['origin', 'adminToken', 'spkiFingerprint', 'ttl_ms', 'guild_id', 'guild_name'], 'params');
+    const adminToken = reqString(p, 'adminToken', { max: 500 });
+    const originInput = optString(p, 'origin', { max: 500 }) || (this.config.relay && this.config.relay.origin) || '';
+    const origin = this._normalizeRelayWsInput(originInput);
+    const spki = optString(p, 'spkiFingerprint', { max: 200 }) || (this.config.relay && this.config.relay.spkiFingerprint) || '';
+    const ttlMs = p.ttl_ms === undefined ? 24 * 3600 * 1000 : p.ttl_ms;
+    if (!Number.isInteger(ttlMs) || ttlMs < 1000 || ttlMs > 30 * 24 * 3600 * 1000) fail('E_INVALID_ARGS', 'ttl_ms must be 1000..2592000000');
+    const guildId = optString(p, 'guild_id', { max: 120 }) || this.config.guildId;
+    const guildName = optString(p, 'guild_name', { max: 80 }) || this._activeGuildMeta().name;
+    const guildFingerprint = sha256Hex(`cindy-a2a/guild/${guildId}`).slice(0, 16);
+    const minted = await this._mintRelayJoinToken(origin, spki, adminToken, ttlMs);
+    const link = this._buildInviteLink(minted.httpOrigin, guildId, guildName, guildFingerprint, minted.token.join_token);
+    return {
+      ok: true, link, origin: minted.check.origin, http_origin: minted.httpOrigin,
+      guild_id: guildId, guild_name: guildName, guild_fingerprint: guildFingerprint,
+      join_token_masked: `${minted.token.join_token.slice(0, 3)}…${minted.token.join_token.slice(-2)}`,
+      expires_at: minted.token.expires_at, warning: minted.check.warning || null,
+      plaintext_lan: minted.check.origin.startsWith('ws://'),
+    };
+  }
+
+  async _relayHost(p) {
+    this._ensureReady();
+    checkKeys(p, ['origin', 'adminToken', 'spkiFingerprint', 'ttl_ms', 'guild_id', 'guild_name'], 'params');
+    const adminToken = reqString(p, 'adminToken', { max: 500 });
+    const originInput = optString(p, 'origin', { max: 500 }) || (this.config.relay && this.config.relay.origin) || '';
+    const origin = this._normalizeRelayWsInput(originInput);
+    const spki = optString(p, 'spkiFingerprint', { max: 200 }) || (this.config.relay && this.config.relay.spkiFingerprint) || '';
+    const ttlMs = p.ttl_ms === undefined ? 24 * 3600 * 1000 : p.ttl_ms;
+    if (!Number.isInteger(ttlMs) || ttlMs < 1000 || ttlMs > 30 * 24 * 3600 * 1000) fail('E_INVALID_ARGS', 'ttl_ms must be 1000..2592000000');
+    const requestedGuildId = optString(p, 'guild_id', { max: 120 }) || this.config.guildId;
+    if (requestedGuildId !== this.config.guildId) fail('E_GUILD_MISMATCH', 'relay guild id must match current guild id for hosting');
+    const guildId = this.config.guildId;
+    const guildName = optString(p, 'guild_name', { max: 80 }) || this._activeGuildMeta().name;
+    const guildFingerprint = sha256Hex(`cindy-a2a/guild/${guildId}`).slice(0, 16);
+    // Mint one token for the host node itself first.
+    const selfMint = await this._mintRelayJoinToken(origin, spki, adminToken, ttlMs);
+    const check = selfMint.check;
+    const alreadyConnected = this.engine && this.engine.connected && this.config.relay && this.config.relay.origin === check.origin && this.config.relay.guildId === guildId;
+    let sessionToken = this.config.relay && this.config.relay.sessionToken || null;
+    if (!alreadyConnected) {
+      await this._disconnectCurrentEngine();
+      const { transport, engine } = this._makeEngine(null);
+      transport.memberId = this.log.memberId;
+      try {
+        await engine.connect({
+          origin: check.origin, guildId, guildFingerprint,
+          joinToken: selfMint.token.join_token, spkiFingerprint: check.spki ? check.spki.canonical : null,
+        }, { memberId: this.log.memberId });
+        sessionToken = transport.sessionToken || sessionToken;
+        transport.sessionGuild = guildId;
+        this.config.relay = {
+          origin: check.origin, guildId, spkiFingerprint: check.spki ? check.spki.canonical : null,
+          warning: check.warning || null, sessionToken, memberId: this.log.memberId,
+        };
+        this._activeGuildMeta().kind = 'relay';
+        // Upload existing local signed history so external peers catch up immediately.
+        for (const ev of this.log.allEvents()) {
+          try { await transport.publish(ev); } catch { /* duplicate/retry will heal via reconnect outbox */ }
+        }
+        await this._flushPendingCards().catch(() => {});
+        this._saveState();
+      } catch (e) {
+        this.engine = null; this.transport = null;
+        fail(e.code || 'E_RELAY_CONNECT', e.message);
+      }
+    }
+    // Mint a fresh one-time token for an external friend.
+    const inviteMint = await this._mintRelayJoinToken(check.origin, check.spki ? check.spki.canonical : spki, adminToken, ttlMs);
+    const link = this._buildInviteLink(inviteMint.httpOrigin, guildId, guildName, guildFingerprint, inviteMint.token.join_token);
+    this._saveState();
+    this._emitStateChanged();
+    return {
+      ok: true, hosted: true, connected: true, link,
+      origin: check.origin, http_origin: inviteMint.httpOrigin,
+      guild_id: guildId, guild_name: guildName, guild_fingerprint: guildFingerprint,
+      join_token_masked: `${inviteMint.token.join_token.slice(0, 3)}…${inviteMint.token.join_token.slice(-2)}`,
+      expires_at: inviteMint.token.expires_at, warning: check.warning || null,
+      plaintext_lan: check.origin.startsWith('ws://'), snapshot: this._snapshot(),
+    };
+  }
+
   async _relayRestore() {
     const rl = this.config.relay;
     if (!rl || !rl.origin || !rl.sessionToken) return { restored: false, reason: 'no_pinned_relay' };
@@ -1970,7 +2603,13 @@ class WorkerCore {
     if (!this.log) this._initLogFromState();
     const check = validateRelayOrigin(rl.origin, { spkiFingerprint: rl.spkiFingerprint });
     if (!check.ok) return { restored: false, reason: check.code };
-    const { transport, engine } = this._makeEngine(null);
+    let transport = this.transport;
+    let engine = this.engine;
+    if (!transport || !engine) {
+      const made = this._makeEngine(null);
+      transport = made.transport;
+      engine = made.engine;
+    }
     transport.sessionToken = rl.sessionToken;
     transport.sessionGuild = rl.guildId;
     try {
@@ -1979,11 +2618,14 @@ class WorkerCore {
         joinToken: 'session-reconnect', spkiFingerprint: rl.spkiFingerprint,
       });
       if (transport.sessionToken) rl.sessionToken = transport.sessionToken;
+      await this._flushPendingCards().catch(() => {});
+      this._cancelReconnect();
       this._saveState();
       this._emitStateChanged();
       return { restored: true, connected: true, snapshot: this._snapshot() };
     } catch (e) {
-      this.engine = null; this.transport = null;
+      this._lastReconnectError = e.code || e.message;
+      // Keep the same engine/transport while retrying so its local-first outbox survives.
       return { restored: false, reason: e.code || e.message };
     }
   }

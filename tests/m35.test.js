@@ -143,8 +143,8 @@ test('M3.5 activity stream v3: ordered structured cards with profiles, conclusio
   const g = await setupDualGuild();
   try {
     const bId = g.bInfo.member_id;
-    await g.A.rpc('guild/setProfile', { display_name: '阿澈', agent_name: '小栗', avatar: { src: null, fallback: '栗' } });
-    await g.B.rpc('guild/setProfile', { display_name: '粟粟', agent_name: '小爱', avatar: { src: null, fallback: '爱' } });
+    await g.A.rpc('guild/addLocalCompanion', { companion: { id: 'comp_a', companion_id: 'comp_a', name: '小栗', description: '玩法策划', role: 'member', source: 'cindy', avatar: { src: null, fallback: '栗' } } });
+    await g.B.rpc('guild/addLocalCompanion', { companion: { id: 'comp_b', companion_id: 'comp_b', name: '小爱', description: '风险审查', role: 'member', source: 'cindy', avatar: { src: null, fallback: '爱' } } });
     const questId = 'q_activity';
     await confirmAnchor(g.A, { questId, text: '过载护盾机制攻坚', wallClockMs: 60000 });
     await waitFor(async () => (await g.B.rpc('state/snapshot', {})).quests.some((q) => q.quest_id === questId && q.phase === 'active'), 5000, 'B absorbs start');
@@ -173,9 +173,10 @@ test('M3.5 activity stream v3: ordered structured cards with profiles, conclusio
     const crit = acts.find((x) => x.kind === 'critique' && x.claims && x.claims.length === 3);
     assert.ok(crit);
     assert.deepEqual(crit.claims.map((c) => c.level).sort(), ['INFERRED', 'SPECULATION', 'VERIFIED']);
-    assert.equal(crit.member.agent_name, '小栗');
-    assert.equal(crit.member.display_name, '阿澈');
-    assert.equal(crit.member.role, 'founder');
+    assert.equal(crit.member.display_name, '小栗');
+    assert.equal(crit.member.description, '玩法策划');
+    assert.equal(crit.member.role, 'member');
+    assert.equal(crit.member.is_local_companion, true);
     assert.ok(crit.member.avatar && crit.member.avatar.fallback === '栗');
     const syn = acts.find((x) => x.kind === 'synthesis');
     assert.ok(syn && syn.text === '合并为可逆默认方案');
@@ -193,12 +194,14 @@ test('M3.5 activity stream v3: ordered structured cards with profiles, conclusio
     assert.equal(qA.conclusion.default_assumption, '保留 0.5 秒无敌帧');
     assert.deepEqual(qA.conclusion.alternatives, ['移除无敌帧']);
     assert.equal(qA.conclusion.artifact.artifact_id, art.artifact_id);
-    // B's local activity also uses B's own human profile.
+    // B's local activity uses B's own outbound peer profile (no human founder slot).
     await waitFor(async () => (await g.B.rpc('state/snapshot', {})).activity.some((x) => x.kind === 'human_decision'), 5000, 'B human_decision activity');
     const snapB = await g.B.rpc('state/snapshot', {});
     const bPass = snapB.activity.find((x) => x.kind === 'pass' && x.member_id === bId);
-    assert.equal(bPass.member.agent_name, '小爱');
-    assert.equal(bPass.member.display_name, '粟粟');
+    assert.equal(bPass.member.display_name, '小爱');
+    assert.equal(bPass.member.description, '风险审查');
+    assert.equal(bPass.member.role, 'member');
+    assert.equal(snapA.guild.members.some((m) => m.member_id === snapA.identity.member_id), false, 'no fixed human founder slot in member list');
   } finally { await g.close(); }
 });
 
@@ -295,7 +298,7 @@ test('M3.5 companions integration in main.js: real list/avatar/watch sync to UI/
   assert.equal(deniedState.companions.reason, 'PERMISSION_DENIED');
 });
 
-test('M3.7 UI/i18n/static quality: own-prefix native tokens, SVG-only icons, auto-save settings, partner manager, no jargon/blind/ms residue, bilingual keys, 4 screenshots and clean package', () => {
+test('M3.8 UI/i18n/static quality: wallpaper-transparent shell, decentralized peers, passport/relay UI, panel spectator, no jargon/blind/ms residue, bilingual keys, 4 screenshots and clean package', () => {
   const mainHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'main.html'), 'utf8');
   for (const id of ['guild-app', 'guild-rail-list', 'channel-sidebar', 'main-stage', 'member-sidebar',
     'active-guild-name', 'squad-list', 'open-quest-btn', 'tab-memory', 'tab-gate',
@@ -309,14 +312,22 @@ test('M3.7 UI/i18n/static quality: own-prefix native tokens, SVG-only icons, aut
     'add-partners-btn', 'manage-partners-topbar-btn', 'open-partners-btn',
     'quest-start-input', 'quest-start-btn', 'new-guild-name-input', 'create-local-guild-btn',
     'settings-display-name', 'settings-companion-picker', 'settings-tech-details', 'settings-toast',
-    'members-online', 'members-thinking', 'members-away', 'companions-notice']) {
+    'members-online', 'members-thinking', 'members-away', 'companions-notice',
+    'topbar-connection', 'topbar-connection-label', 'open-passport-btn', 'open-passport-topbar-btn',
+    'modal-passport', 'passport-list', 'passport-summary', 'relay-origin-input', 'relay-admin-input',
+    'relay-spki-input', 'relay-host-btn', 'relay-mint-invite-btn', 'relay-result', 'relay-warning',
+    'relay-copy-btn', 'relay-copy-text-btn', 'passport-invite-link', 'passport-invite-parse-btn',
+    'passport-invite-confirm', 'passport-invite-join-btn',
+    'empty-outbound', 'outbound-quick-list', 'topic-grid', 'topic-game', 'topic-bug', 'topic-memory']) {
     assert.ok(mainHtml.includes(`id="${id}"`), `main.html missing #${id}`);
   }
+  assert.equal(/id="profile-avatar"|id="profile-display-name"|id="presence-toggle"|我·发起人/.test(mainHtml), false, 'no fixed human founder slot in main view');
   assert.ok(mainHtml.includes('class="spectator-bar"'), 'spectator bar must exist');
   assert.equal(/<textarea|contenteditable|<input/i.test(mainHtml.slice(mainHtml.indexOf('class="spectator-bar"'), mainHtml.indexOf('id="view-memory"'))), false, 'spectator bar has no chat input');
   assert.equal(/毫秒|\b(20000|1800000)\b/.test(mainHtml), false, 'visible UI must not expose raw millisecond values');
   const visibleMain = mainHtml.replace(/<[^>]*>/g, ' ');
   assert.equal(/member_id|pubkey|SPKI|actionable inbox|round_budget|\bVERIFIED\b|\bINFERRED\b|\bSPECULATION\b|\bL0\b|\bL1\b|\bL2\b/.test(visibleMain), false, 'raw technical identifiers must stay out of main screen copy');
+  assert.equal(/发起人|我·发起人/.test(visibleMain), false, 'no visible founder or human slot label in main view copy');
   assert.equal(/<script(?![^>]*\bsrc=)[^>]*>/i.test(mainHtml), false);
   assert.equal(/<textarea/i.test(mainHtml.slice(mainHtml.indexOf('id="main-stage"'), mainHtml.indexOf('id="modal-quest"'))), false, 'main stage has no form box');
   assert.equal(/<details|<summary/i.test(mainHtml), false, 'no native details/summary triangles');
@@ -334,11 +345,22 @@ test('M3.7 UI/i18n/static quality: own-prefix native tokens, SVG-only icons, aut
   assert.ok(css.includes('.icon {') && css.includes('width: 16px') && css.includes('display: block'));
   assert.ok(css.includes('[data-theme="dark"]') && css.includes('prefers-color-scheme: dark') && css.includes('var(--'));
   assert.ok(css.includes('max-width: 720px') && css.includes('grid-template-columns: minmax(0, 1fr) 280px'), 'settings 720px centered with fixed control column');
+  for (const sel of ['.app-shell {', '.guild-rail {', '.channel-sidebar {', '.main-stage {']) {
+    const idx = css.indexOf(sel);
+    assert.ok(idx >= 0, `missing ${sel}`);
+    const block = css.slice(idx, css.indexOf('}', idx));
+    assert.ok(/background:\s*transparent/.test(block), `${sel} must stay transparent for host wallpaper`);
+  }
+  assert.ok(css.includes('scrollbar-width: none') && css.includes('.guild-rail-list::-webkit-scrollbar'), 'left rail hides scrollbar arrows');
+  assert.ok(css.includes('.passport-layout') && css.includes('.relay-warning') && css.includes('--cg-status-danger'), 'passport/relay styles present');
   assert.equal(/content:\s*["']▸["']|content:\s*["']▾["']/.test(css), false, 'no pseudo-element triangle arrows');
   const mainUi = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'main-ui.js'), 'utf8');
   assert.ok(mainUi.includes("params.get('demo') === '1'") && mainUi.includes("params.get('theme')") && mainUi.includes("params.get('partners')"));
   assert.ok(mainUi.includes("quest/start") && mainUi.includes('acceptConclusion') && mainUi.includes('rememberConclusion'));
   assert.ok(mainUi.includes('partners/addLocal') && mainUi.includes('partners/removeLocal') && mainUi.includes('partners/setLocalStatus'));
+  assert.ok(mainUi.includes('passport/set') && mainUi.includes('relay/host') && mainUi.includes('relay/mintInvite'));
+  assert.ok(mainUi.includes('startQuickTopic') && mainUi.includes('demo-wallpaper') && mainUi.includes('renderOutboundQuick'));
+  assert.equal(/我·发起人|profile-avatar|presence-toggle/.test(mainUi), false, 'no human founder slot bindings');
   assert.equal(/[⚙✕×▸▶◇◈↗＋]|<details|<summary/.test(mainUi), false, 'main-ui must not use Unicode symbol icons or native details');
   assert.equal(/blind_commit|blind_reveal|blind\.unlocked|confirmAnchor|questDraft/.test(mainUi), false, 'no legacy blind/anchor UI flow');
   const settingsViewJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'settings-view.js'), 'utf8');
@@ -381,6 +403,15 @@ test('M3.7 UI/i18n/static quality: own-prefix native tokens, SVG-only icons, aut
   assert.ok(demo.snapshot.guild.local_companions.length >= 2, 'demo guild has multiple local companions');
   assert.ok(demo.snapshot.guild.local_companions.every((c) => c.id && c.avatar && c.role && c.status));
   assert.equal(demo.companions.companions.length >= 4, true, 'demo host companions available for picker');
+  assert.ok(demo.snapshot.guild.members.every((m) => m.role !== 'founder' && m.profile.display_name !== '我'), 'demo members are decentralized peers only');
+  const demoNames = demo.snapshot.guild.members.map((m) => m.profile.display_name);
+  assert.equal(new Set(demoNames).size, demoNames.length, 'no duplicate partner names in demo members');
+  assert.equal(demo.snapshot.guild.members.some((m) => m.profile.display_name === '阿澈'), false, 'no human founder slot in demo member list');
+  assert.ok(Array.isArray(demo.snapshot.passport) && demo.snapshot.passport.length >= 4);
+  assert.ok(demo.snapshot.passport.filter((p) => p.allowed).length >= 2);
+  assert.ok(demo.snapshot.passport.some((p) => p.agent_card && p.agent_card.avatar_glyph));
+  assert.ok(demo.snapshot.demo_relay_invite && demo.snapshot.demo_relay_invite.link.includes('/j/'));
+  assert.ok(JSON.stringify(demo.snapshot.guild.agent_cards).includes('小栗') && !JSON.stringify(demo.snapshot.guild.agent_cards).includes('data:image'));
   const qAwait = demo.snapshot.quests.find((q) => q.phase === 'awaiting_human');
   assert.ok(qAwait.conclusion && qAwait.conclusion.default_assumption && qAwait.conclusion.alternatives.length);
   // Bilingual dictionary key parity and non-empty strings, no jargon/master-servant terms.
@@ -391,7 +422,7 @@ test('M3.7 UI/i18n/static quality: own-prefix native tokens, SVG-only icons, aut
   const zk = Object.keys(text.zh).sort();
   const ek = Object.keys(text.en).sort();
   assert.deepEqual(zk, ek);
-  assert.ok(zk.length >= 200, `expected rich v3.7 copy keys, got ${zk.length}`);
+  assert.ok(zk.length >= 260, `expected rich v3.8 copy keys, got ${zk.length}`);
   const forbiddenCopy = /blind|commit|reveal|VERIFIED|INFERRED|SPECULATION|SPKI|actionable inbox|round_budget|毫秒|m_[a-z0-9]{4,}|\u4e3b\u4eba|\u4e3b\u4ec6/;
   for (const k of zk) {
     assert.equal(typeof text.zh[k], 'string'); assert.ok(text.zh[k].length > 0);
@@ -400,12 +431,24 @@ test('M3.7 UI/i18n/static quality: own-prefix native tokens, SVG-only icons, aut
     assert.equal(forbiddenCopy.test(text.en[k]), false, `en key ${k} has jargon: ${text.en[k]}`);
   }
   assert.equal(/\bPlease\b/.test(JSON.stringify(text.en)), false, 'English copy avoids Please per design rules');
-  // Panel & settings follow the native flat SettingsRow style and hide tech values in Tech details.
+  // Panel spectator view & settings native layout.
   const panelHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'panel.html'), 'utf8');
-  for (const id of ['panel-guild-name', 'panel-connection', 'panel-quests', 'panel-changes', 'panel-inbox', 'panel-routine', 'panel-partners']) {
+  for (const id of ['panel-guild-select', 'panel-open-main', 'panel-conn-dot', 'panel-connection', 'panel-who-list',
+    'panel-conclusion', 'panel-conclusion-summary', 'panel-conclusion-status', 'panel-decision', 'panel-decision-question',
+    'panel-decision-options', 'panel-actions', 'panel-accept-local', 'panel-save-experience', 'panel-proposal',
+    'panel-proposal-check', 'panel-proposal-confirm', 'panel-feed']) {
     assert.ok(panelHtml.includes(`id="${id}"`), `panel missing #${id}`);
   }
+  assert.ok(panelHtml.includes('/ui/demo-data.js') && panelHtml.includes('/ui/panel-ui.js'));
   assert.equal(/毫秒|\b(20000|1800000)\b/.test(panelHtml), false);
+  assert.equal(/<details|<summary/i.test(panelHtml), false, 'panel no native details/summary');
+  assert.equal(/[⚙✕×▸▶◇◈↗＋]/.test(panelHtml), false, 'panel no Unicode symbol icons');
+  const panelUi = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'panel-ui.js'), 'utf8');
+  assert.ok(panelUi.includes("U.onState") && panelUi.includes("panel-proposal-confirm") && panelUi.includes("quest/decision") && panelUi.includes("panel-feed-evidence"));
+  assert.equal(/location\.reload|刷新|手动刷新/.test(panelUi), false, 'panel has no manual refresh');
+  assert.ok(fs.existsSync(path.join(ROOT, 'docs', 'multi-peer-guide.md')), 'multi-peer guide exists');
+  const guide = fs.readFileSync(path.join(ROOT, 'docs', 'multi-peer-guide.md'), 'utf8');
+  assert.ok(guide.includes('relay/relay.js') && guide.includes('admin_token') && guide.includes('粘贴邀请链接'));
   const settingsHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'settings.html'), 'utf8');
   assert.equal(/毫秒|\b(20000|1800000)\b/.test(settingsHtml), false);
   assert.ok(settingsHtml.includes('settings-tech-details'));
@@ -420,23 +463,27 @@ test('M3.7 UI/i18n/static quality: own-prefix native tokens, SVG-only icons, aut
   assert.equal((settingsHtml.match(/粘贴邀请链接即可识别并加入公会；自动响应状态一目了然。/g) || []).length, 1, 'no duplicated connection subtitle');
   // 4 real PNG screenshots exist, differ, and stay outside plugin/.
   const shotsDir = path.join(ROOT, 'docs', 'screenshots');
-  for (const name of ['main-light.png', 'main-dark.png', 'add-partners-light.png', 'settings-light.png']) {
+  for (const name of ['main-wallpaper-dark.png', 'main-light.png', 'panel-sidebar-dark.png', 'passport-and-relay.png']) {
     const p = path.join(shotsDir, name);
     assert.ok(fs.existsSync(p), `missing screenshot ${name}`);
     const buf = fs.readFileSync(p);
     assert.deepEqual([...buf.subarray(0, 8)], [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
-    assert.equal(buf.readUInt32BE(16), 1440);
-    if (name === 'settings-light.png') assert.ok(buf.readUInt32BE(20) >= 1000, 'settings screenshot should show full page');
-    else assert.equal(buf.readUInt32BE(20), 900);
+    if (name === 'panel-sidebar-dark.png') {
+      assert.equal(buf.readUInt32BE(16), 360);
+      assert.equal(buf.readUInt32BE(20), 900);
+    } else {
+      assert.equal(buf.readUInt32BE(16), 1440);
+      assert.equal(buf.readUInt32BE(20), 900);
+    }
     assert.ok(buf.length > 50000, `${name} looks suspiciously small/blank`);
   }
   assert.notDeepEqual(
+    fs.readFileSync(path.join(shotsDir, 'main-wallpaper-dark.png')),
     fs.readFileSync(path.join(shotsDir, 'main-light.png')),
-    fs.readFileSync(path.join(shotsDir, 'main-dark.png')),
   );
   assert.notDeepEqual(
     fs.readFileSync(path.join(shotsDir, 'main-light.png')),
-    fs.readFileSync(path.join(shotsDir, 'add-partners-light.png')),
+    fs.readFileSync(path.join(shotsDir, 'passport-and-relay.png')),
   );
   assert.equal(fs.existsSync(path.join(PLUGIN_DIR, 'screenshots')), false);
   // Clean package audit when artifact exists: no tests/fixtures/screenshots/pem/png.

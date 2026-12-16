@@ -28,7 +28,7 @@ const EVENT_TYPES = Object.freeze([
   'presence.heartbeat', 'presence.status',
   'ask.peer', 'round.advanced', 'draft.report',
   'memory.put', 'memory.verify', 'verification.receipt',
-  'artifact.published', 'guild.post', 'adopt.proposed',
+  'artifact.published', 'guild.post', 'adopt.proposed', 'agent.card',
 ]);
 const HUMAN_EVENT_TYPES = new Set(['human.decision', 'human.constraint', 'quest.abort', 'human.signoff']);
 const EVENT_TYPE_SET = new Set(EVENT_TYPES);

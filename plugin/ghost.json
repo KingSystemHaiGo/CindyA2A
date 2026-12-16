@@ -4,7 +4,7 @@
   "name": "伙伴公会",
   "description": "多伙伴自动协作、实时质证与共享团队经验的 A2A 攻坚公会：自托管中继同步、离线自动补齐、人类一键确认采纳。",
   "whenToUse": "需要多伙伴跨机协作攻坚方案或代码、游戏机制评审、自动多轮质证收敛、沉淀团队经验、提交或采纳改动提案时",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "minCindyVersion": "0.1.184",
   "command": "伙伴公会",
   "launch": "resident",
@@ -532,6 +532,8 @@
     }
   ],
   "agent": {
-    "companions": true
+    "companions": true,
+    "tasks": true,
+    "targets": true
   }
 }

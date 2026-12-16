@@ -13,7 +13,7 @@ function makeErr(code, message, extra = {}) {
 }
 
 class RelayWsTransport {
-  constructor({ identity, connectTimeoutMs = 5000, requestTimeoutMs = 5000, maxFrameBytes = 1_048_576 } = {}) {
+  constructor({ identity, connectTimeoutMs = 5000, requestTimeoutMs = 5000, maxFrameBytes = 1_048_576, onMemberJoined = null } = {}) {
     if (!identity) throw makeErr('E_TRANSPORT', 'identity required');
     this.identity = identity;
     this.connectTimeoutMs = connectTimeoutMs;
@@ -28,6 +28,7 @@ class RelayWsTransport {
     this.ackedCursor = null;
     this.onEvent = null;
     this.onState = null;
+    this.onMemberJoined = onMemberJoined;
     this.pendingPublish = new Map();
     this.pendingPulls = [];
     this.pendingConnect = null;
@@ -153,6 +154,10 @@ class RelayWsTransport {
     if (msg.type === 'event') {
       this._pendingEventConflict = !!msg.conflict;
       if (this.onEvent) this.onEvent(msg.event, { conflict: !!msg.conflict });
+      return;
+    }
+    if (msg.type === 'member_joined') {
+      try { if (this.onMemberJoined) this.onMemberJoined({ member_id: msg.member_id, pubkey: msg.pubkey }); } catch { /* ignore */ }
       return;
     }
     if (msg.type === 'ack') {

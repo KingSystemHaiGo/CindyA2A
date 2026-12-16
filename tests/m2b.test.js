@@ -213,7 +213,7 @@ test('M2B manifest/locales/UI static compliance (schemaVersion 3, mainView, pane
   assert.equal(manifest.id, 'cindy-a2a');
   assert.equal(manifest.name, '伙伴公会');
   assert.equal(manifest.command, '伙伴公会');
-  assert.equal(manifest.version, '2.2.0');
+  assert.equal(manifest.version, '2.3.0');
   assert.match(manifest.minCindyVersion, /^0\.1\.\d+$/);
   assert.equal(manifest.launch, 'resident');
   assert.equal(manifest.entry, 'main.js');
@@ -233,6 +233,7 @@ test('M2B manifest/locales/UI static compliance (schemaVersion 3, mainView, pane
   assert.equal(manifest.mainView.html, 'main.html');
   assert.equal(manifest.panel.title, '公会状态');
   assert.equal(manifest.panel.position, 'right');
+  assert.deepEqual(manifest.agent, { companions: true, tasks: true, targets: true }, 'agent capabilities: companions/tasks/targets');
   assert.equal(manifest.badge, true);
   assert.equal(manifest.settingsHtml, 'settings.html');
   assert.deepEqual(manifest.locales, { en: 'locales/en.json', 'zh-CN': 'locales/zh-CN.json' });
@@ -289,7 +290,10 @@ test('M2B manifest/locales/UI static compliance (schemaVersion 3, mainView, pane
   for (const id of [
     'guild-app', 'guild-rail-list', 'channel-sidebar', 'main-stage', 'member-sidebar',
     'active-guild-name', 'connection-dot', 'connection-label', 'squad-list', 'tab-memory', 'tab-gate',
-    'profile-display-name', 'profile-avatar', 'presence-toggle', 'members-toggle', 'members-avatar-cluster',
+    'members-toggle', 'members-avatar-cluster', 'topbar-connection-label', 'open-passport-btn',
+    'open-passport-topbar-btn', 'modal-passport', 'passport-list', 'relay-origin-input', 'relay-admin-input',
+    'relay-host-btn', 'passport-invite-link', 'empty-quest-title', 'empty-outbound', 'outbound-quick-list',
+    'topic-grid', 'topic-game', 'topic-bug', 'topic-memory',
     'welcome-empty', 'welcome-create-btn', 'welcome-join-btn', 'empty-quest', 'empty-start-btn',
     'conclusion-canvas', 'conclusion-status', 'conclusion-summary', 'conclusion-artifact',
     'conclusion-default-row', 'conclusion-alternatives-row', 'decision-bar', 'decision-question',
@@ -317,9 +321,12 @@ test('M2B manifest/locales/UI static compliance (schemaVersion 3, mainView, pane
   const spectatorBlock = mainHtml.slice(spectatorStart, mainHtml.indexOf('id="view-memory"'));
   assert.equal(/<textarea|contenteditable|<input/i.test(spectatorBlock), false, 'human spectator bar has no chat input');
   const panelHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'panel.html'), 'utf8');
-  for (const id of ['panel-guild-name', 'panel-connection', 'panel-partners', 'panel-quests', 'panel-changes', 'panel-routine', 'panel-open-main']) {
+  for (const id of ['panel-guild-select', 'panel-connection', 'panel-conn-dot', 'panel-who-list', 'panel-conclusion',
+    'panel-conclusion-summary', 'panel-conclusion-status', 'panel-decision', 'panel-actions', 'panel-proposal',
+    'panel-proposal-check', 'panel-proposal-confirm', 'panel-feed', 'panel-open-main']) {
     assert.ok(panelHtml.includes(`id="${id}"`), `panel.html missing #${id}`);
   }
+  assert.ok(panelHtml.includes('/ui/demo-data.js') && panelHtml.includes('/ui/panel-ui.js'));
   assert.equal(panelHtml.includes('data-tab'), false, 'panel is lightweight status card only');
   assert.equal(/<script(?![^>]*\bsrc=)[^>]*>/i.test(panelHtml), false);
   const settingsHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'settings.html'), 'utf8');
@@ -343,6 +350,7 @@ test('M2B manifest/locales/UI static compliance (schemaVersion 3, mainView, pane
   const mainUiJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'main-ui.js'), 'utf8');
   assert.ok(mainUiJs.includes("ui/markRead") && mainUiJs.includes("quest/start") && mainUiJs.includes('acceptConclusion') && mainUiJs.includes('rememberConclusion'));
   assert.ok(mainUiJs.includes('partners/addLocal') && mainUiJs.includes('partners/removeLocal') && mainUiJs.includes('partners/setLocalStatus'));
+  assert.ok(mainUiJs.includes('passport/set') && mainUiJs.includes('relay/host') && mainUiJs.includes('relay/mintInvite') && mainUiJs.includes('demo-wallpaper'));
   assert.equal(/blind_commit|blind_reveal|blind\.unlocked|confirmAnchor/.test(mainHtml + mainJs + mainUiJs), false, 'no blind-review residue in frontend or main.js');
   assert.equal(/method:\s*['"]human\//.test(mainJs.replace(/humanAction\('human\//g, '')), false, 'human methods only reachable via humanAction');
 });
@@ -413,11 +421,17 @@ test('worker tools: param validation, DLP before signing, artifacts, memory ops 
     assert.equal(post.state.stage, 'divergence');
     const passRes = await w.rpc('tool/guild_post', { quest_id: questId, text: 'nothing new', kind: 'pass' });
     assert.equal(passRes.state.rounds_used, post.state.rounds_used, 'pass does not consume budget');
-    // roster
+    // roster: peers are decentralized Agent partners (no fixed human founder slot).
+    const rosterEmpty = await w.rpc('tool/guild_roster', {});
+    assert.equal(rosterEmpty.guild_id, 'local-guild');
+    assert.equal(rosterEmpty.members.length, 0, 'no default human founder slot');
+    await w.rpc('guild/addLocalCompanion', { companion: { id: 'comp_roster', name: '小栗', description: '玩法策划', source: 'cindy', avatar: { src: null, fallback: '栗' } } });
     const roster = await w.rpc('tool/guild_roster', {});
     assert.equal(roster.guild_id, 'local-guild');
     assert.ok(roster.members.length >= 1);
-    assert.equal(roster.members[0].role, 'founder');
+    assert.equal(roster.members[0].role, 'member');
+    assert.equal(roster.members[0].local_companion, true);
+    assert.equal(roster.members[0].profile.display_name, '小栗');
     // memory put validation + ops
     await assert.rejects(() => w.rpc('tool/guild_memory', { op: 'put', subject_key: 'k', text: 'x', applies_when: '', not_for: 'b' }), (e) => e.code === 'E_INVALID_ARGS');
     await assert.rejects(() => w.rpc('tool/guild_memory', { op: 'put', subject_key: 'k', text: 'x'.repeat(401), applies_when: 'a', not_for: 'b' }), (e) => e.code === 'E_INVALID_ARGS');

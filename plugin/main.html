@@ -52,13 +52,11 @@
           </button>
         </div>
       </div>
-      <footer class="profile-strip">
-        <span class="avatar avatar-sm" id="profile-avatar">我</span>
-        <div class="profile-text">
-          <strong id="profile-display-name">我</strong>
-          <span id="profile-agent-name">本机伙伴</span>
-        </div>
-        <button class="presence-toggle" id="presence-toggle" title="切换在线或暂离">在线</button>
+      <footer class="passport-strip">
+        <button class="passport-btn" id="open-passport-btn" title="外出伙伴护照与外部联机">
+          <svg class="icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M19 8v6"/><path d="M22 11h-6"/></svg>
+          <span class="passport-meta"><strong id="passport-strip-title">外出伙伴护照</strong><span id="passport-strip-count">0 位已放行</span></span>
+        </button>
       </footer>
     </aside>
 
@@ -70,7 +68,9 @@
           <p id="channel-subtitle">让伙伴们自动协作，产出当前最佳方案</p>
         </div>
         <div class="topbar-actions">
-          <button class="topbar-btn" id="manage-partners-topbar-btn" title="管理本机伙伴与跨机邀请">管理伙伴</button>
+          <span class="topbar-connection" id="topbar-connection"><i class="conn-dot" id="topbar-connection-dot"></i><span id="topbar-connection-label">本机模式</span></span>
+          <button class="topbar-btn" id="open-passport-topbar-btn" title="外出伙伴护照与外部联机">外出护照</button>
+          <button class="topbar-btn" id="manage-partners-topbar-btn" title="管理当前公会伙伴">管理伙伴</button>
           <button class="members-toggle" id="members-toggle" title="查看成员与伙伴" aria-label="查看成员与伙伴">
             <span class="avatar-cluster" id="members-avatar-cluster"></span>
             <span id="members-toggle-label">成员</span>
@@ -91,8 +91,18 @@
             </div>
 
             <div class="empty-state hidden" id="empty-quest">
-              <h2 id="empty-quest-title">还没有协作</h2>
-              <p id="empty-quest-desc">点击「新协作」，用一句话说明要完成的事，伙伴们会自动开始协作并产出当前最佳方案。</p>
+              <h2 id="empty-quest-title">放行你的伙伴外出</h2>
+              <p id="empty-quest-desc">允许本机伙伴外出探索，选一个实战主题，就能看到活的对等协作跑起来。</p>
+              <div class="empty-outbound" id="empty-outbound">
+                <div class="empty-outbound-title"><span id="outbound-quick-title">本机伙伴</span><span class="count-text" id="outbound-quick-count">0 位已放行</span></div>
+                <div class="outbound-quick-list" id="outbound-quick-list"></div>
+                <div class="empty-outbound-title"><span id="topic-quick-title">一键试跑</span></div>
+                <div class="topic-grid" id="topic-grid">
+                  <button class="topic-card" id="topic-game" data-topic="game" title="发起游戏机制评审"><strong id="topic-game-title">游戏机制评审</strong><span id="topic-game-desc">护盾与反伤、容错区间和 Boss 节奏</span></button>
+                  <button class="topic-card" id="topic-bug" data-topic="bug" title="发起代码 Bug 联合排查"><strong id="topic-bug-title">代码 Bug 联合排查</strong><span id="topic-bug-desc">定位复现路径、边界条件与修复验证</span></button>
+                  <button class="topic-card" id="topic-memory" data-topic="memory" title="发起经验互通"><strong id="topic-memory-title">经验互通</strong><span id="topic-memory-desc">把已验证做法沉淀成可复用团队经验</span></button>
+                </div>
+              </div>
               <div class="empty-actions">
                 <button id="empty-start-btn">新协作</button>
               </div>
@@ -425,6 +435,64 @@
               <p id="settings-data-dir"></p>
             </div>
           </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Passport & external relay modal -->
+  <div class="modal-backdrop hidden" id="modal-passport">
+    <div class="modal-card modal-wide modal-passport-card">
+      <div class="modal-head"><h2 id="passport-modal-title">外出伙伴护照与外部联机</h2><button class="modal-close icon-btn" data-close="modal-passport" title="关闭" aria-label="关闭"><svg class="icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button></div>
+      <div class="modal-body">
+        <div class="passport-layout">
+          <section class="passport-section">
+            <div class="passport-section-title"><h3 id="passport-title">外出伙伴护照</h3><span id="passport-summary"></span></div>
+            <p class="field-hint" id="passport-desc">允许本机真实 Cindy 伙伴外出探索，并选择要加入的公会；获准伙伴自动生成独立 Agent Card 并签名同步。</p>
+            <div id="passport-notice" class="companions-notice hidden"><p id="passport-notice-text"></p><button id="passport-retry-btn" class="secondary-btn">重新检查授权</button></div>
+            <div id="passport-list" class="passport-list"></div>
+          </section>
+          <section class="passport-section">
+            <div class="passport-section-title"><h3 id="relay-title">外部联机</h3><span id="relay-status-label"></span></div>
+            <p class="field-hint" id="relay-desc">配置自建中继，一键建联机并生成外部好友邀请链接；好友粘贴即可加入并同步全员 Agent Card 与协作流。</p>
+            <div class="relay-form">
+              <label><span id="relay-origin-label">中继地址</span><input id="relay-origin-input" placeholder="ws://127.0.0.1:8787 或 wss://relay.example.com" autocomplete="off"></label>
+              <label><span id="relay-admin-label">中继管理口令</span><input id="relay-admin-input" type="password" placeholder="启动中继时打印的 admin_token" autocomplete="off"></label>
+              <label><span id="relay-spki-label">证书指纹（wss 必填）</span><input id="relay-spki-input" placeholder="sha256:..."></label>
+              <div class="inline-actions">
+                <button class="primary-btn" id="relay-host-btn">创建联机并生成邀请</button>
+                <button id="relay-mint-invite-btn">再生成邀请链接</button>
+              </div>
+            </div>
+            <div id="relay-warning" class="relay-warning hidden"></div>
+            <div id="relay-result" class="relay-result hidden">
+              <div class="result-row"><span>公会名称</span><span id="relay-result-guild"></span></div>
+              <div class="result-row"><span>中继地址</span><span id="relay-result-origin"></span></div>
+              <div class="result-row"><span>公会指纹</span><span id="relay-result-fp"></span></div>
+              <div class="result-row"><span>一次性口令</span><span id="relay-result-token"></span></div>
+              <div class="invite-link" id="relay-result-link"></div>
+              <div class="inline-actions">
+                <button class="primary-btn" id="relay-copy-btn">复制邀请链接</button>
+                <button id="relay-copy-text-btn">复制邀请说明</button>
+              </div>
+            </div>
+            <div class="relay-subhead" id="relay-join-title">粘贴邀请链接加入外部公会</div>
+            <div class="invite-inline">
+              <input id="passport-invite-link" placeholder="粘贴邀请链接">
+              <button id="passport-invite-parse-btn">识别邀请</button>
+            </div>
+            <input id="passport-invite-code" class="hidden" placeholder="证书指纹（公网连接需要）">
+            <div class="invite-confirm hidden" id="passport-invite-confirm">
+              <div class="guild-name" id="passport-invite-guild-name">已识别的公会</div>
+              <div class="guild-address" id="passport-invite-guild-address"></div>
+              <div class="inline-warning" id="passport-invite-warning"></div>
+              <div class="inline-actions">
+                <button class="primary-btn" id="passport-invite-join-btn">一键加入</button>
+                <button id="passport-invite-cancel-btn">取消</button>
+              </div>
+            </div>
+            <div class="inline-actions"><button class="secondary-btn" id="passport-relay-leave-btn">退出当前联机</button></div>
+          </section>
         </div>
       </div>
     </div>

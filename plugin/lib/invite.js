@@ -26,15 +26,30 @@ function parseInvite(link, opts = {}) {
   if (u.search) throw makeErr('E_INVITE_INVALID', 'invite must not contain a query string');
   const pathMatch = u.pathname.match(/^\/j\/([^/]+)\/?$/);
   if (!pathMatch) throw makeErr('E_INVITE_INVALID', 'invite path must be /j/<guild_fp>');
-  const joinToken = u.hash.startsWith('#') ? u.hash.slice(1) : '';
+  const rawFrag = u.hash.startsWith('#') ? u.hash.slice(1) : '';
+  const fragParts = rawFrag.split('&');
+  const joinToken = fragParts[0] || '';
   if (!joinToken) throw makeErr('E_INVITE_INVALID', 'invite fragment must carry a one-time join token');
+  let inviteGuildName = null;
+  let inviteFingerprint = null;
+  for (const part of fragParts.slice(1)) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx);
+    let v = '';
+    try { v = decodeURIComponent(part.slice(idx + 1)); } catch { v = ''; }
+    if (k === 'g') inviteGuildName = v.slice(0, 80) || null;
+    else if (k === 'fp') inviteFingerprint = v.slice(0, 160) || null;
+  }
   const origin = `${scheme}//${u.host}`;
   const check = validateRelayOrigin(origin, { spkiFingerprint: opts.spkiFingerprint || null });
   if (!check.ok) throw makeErr(check.code, check.reason);
+  const pathGuild = decodeURIComponent(pathMatch[1]);
   return {
     origin: check.origin,
-    guildFingerprint: decodeURIComponent(pathMatch[1]),
-    guildId: opts.guildId || decodeURIComponent(pathMatch[1]),
+    guildFingerprint: inviteFingerprint || pathGuild,
+    guildId: opts.guildId || pathGuild,
+    guildName: inviteGuildName,
     joinToken,
     spkiFingerprint: check.spki ? check.spki.canonical : null,
     warning: check.warning || null,

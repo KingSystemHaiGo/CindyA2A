@@ -272,6 +272,7 @@
         if (confirm) confirm.classList.add('hidden');
         linkInput.value = '';
         U.showToast(T.partnerInviteSuccess || T.saved || '');
+        if (typeof o.onJoined === 'function') { try { o.onJoined(); } catch (e) { /* ignore */ } }
       }).catch(function (e) { U.showToast((e && e.message) || T.actionFailed || ''); });
     });
     if (cancelBtn) cancelBtn.addEventListener('click', function () {

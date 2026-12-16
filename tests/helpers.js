@@ -18,7 +18,7 @@ async function startRelay(options = {}) {
     port: 0,
     ...options,
   });
-  const addr = await relay.listen(0, '127.0.0.1');
+  const addr = await relay.listen(options.port || 0, '127.0.0.1');
   return {
     relay,
     addr,

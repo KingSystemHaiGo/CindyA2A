@@ -278,7 +278,7 @@ function loadMainInVm(workerHolder, bridge, sent, hostState) {
             { id: 'comp_wang', name: '小王同学', description: '产品体验 · 协作推进', status: 'running', activity: { phase: 'running', workingPhase: 'thinking', summary: '整理协作计划' }, home: { isSelf: true, online: true }, interactions: [] }
           ] };
         },
-        async avatar({ companionId }) { return { src: TINY_PNG, fallback: companionId === 'comp_ha' ? '哈' : '王' }; },
+        async avatar({ companionId }) { return { src: companionId === 'comp_ha' ? TINY_PNG : null, fallback: companionId === 'comp_ha' ? '哈' : '王' }; },
         async watch() { return { subscriptionId: 'sub_e2e' }; }
       },
       node: {
@@ -398,7 +398,8 @@ test('M3.7 real-worker E2E + Chrome icon centering: create guild, batch add two 
     await waitHtml(async () => (await worker.rpc('state/snapshot', {})).guild.local_companions.length === 2, 5000, 'worker persists two local partners');
     const snapAfterAdd = await worker.rpc('state/snapshot', {});
     assert.deepEqual(snapAfterAdd.guild.local_companions.map((c) => c.name).sort(), ['哈基米老师', '小王同学'].sort());
-    assert.ok(snapAfterAdd.guild.local_companions.every((c) => c.avatar && c.avatar.src && c.avatar.src.startsWith('data:image/')));
+    assert.ok(snapAfterAdd.guild.local_companions.every((c) => c.avatar && (c.avatar.src === null || c.avatar.src.startsWith('data:image/'))));
+    assert.ok(snapAfterAdd.guild.local_companions.some((c) => c.avatar.src && c.avatar.src.startsWith('data:image/')));
 
     // 3. Close modal, open member sidebar and verify both local partners render as independent roles.
     await cdp.evaluate(`document.querySelector('[data-close="modal-partners"]').click()`);
@@ -488,7 +489,7 @@ test('M3.7 real-worker E2E + Chrome icon centering: create guild, batch add two 
       if (it.iconOnly) assert.ok(it.dx <= 1.5, `icon horizontal center off by ${it.dx}px: ${it.label}`);
     }
     const avatars = allAudits.flatMap((a) => a.avatars);
-    assert.ok(avatars.length >= 2, 'expected text avatars for centering audit');
+    assert.ok(avatars.length >= 1, 'expected text avatars for centering audit');
     for (const av of avatars) {
       assert.ok(av.display === 'inline-flex' || av.display === 'flex', `avatar display: ${av.label} (${av.display})`);
       assert.equal(av.padding, '0px', `avatar padding: ${av.label}`);

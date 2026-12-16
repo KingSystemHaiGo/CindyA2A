@@ -126,7 +126,7 @@ async function setupDualGuild(relayOpts = {}) {
   await waitFor(async () => {
     const snapA = await A.rpc('state/snapshot', {});
     const snapB = await B.rpc('state/snapshot', {});
-    return snapA.guild.members.length >= 2 && snapB.guild.members.length >= 2;
+    return Object.keys(snapA.profiles).length >= 2 && Object.keys(snapB.profiles).length >= 2;
   }, 5000, 'both workers sync membership');
   return {
     server, A, B, aInfo, bInfo, guildId, dirA, dirB,

@@ -33,7 +33,12 @@ class SyncEngine {
     if (!this._subscribed) {
       this.transport.subscribe(
         (ev, meta) => this._onRemoteEvent(ev, meta),
-        (state) => { this.connectionState = state; },
+        (state) => {
+          this.connectionState = state;
+          if (state === 'connected') this.connected = true;
+          else if (state === 'disconnected') this.connected = false;
+          this.onChange?.('connection-state', { state });
+        },
       );
       this._subscribed = true;
     }

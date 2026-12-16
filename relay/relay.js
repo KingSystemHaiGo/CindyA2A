@@ -30,7 +30,7 @@ const EVENT_TYPES = new Set([
   'human.constraint', 'quest.abort', 'human.signoff', 'presence.heartbeat',
   'presence.status', 'ask.peer', 'round.advanced', 'draft.report', 'memory.put',
   'memory.verify', 'verification.receipt', 'artifact.published', 'guild.post',
-  'adopt.proposed',
+  'adopt.proposed', 'agent.card',
 ]);
 const HUMAN_EVENT_TYPES = new Set(['human.decision', 'human.constraint', 'quest.abort', 'human.signoff']);
 
@@ -517,6 +517,12 @@ function createRelay(options = {}) {
       session_token: sessionToken, // null on session-token reconnect
       acked_cursor: acks.get(msg.member_id) || null,
     });
+    if (sessionToken) {
+      for (const c of clients) {
+        if (c === conn || !c.authed) continue;
+        try { c.ws.sendJson({ type: 'member_joined', member_id: msg.member_id, pubkey: msg.pubkey }); } catch { /* ignore */ }
+      }
+    }
   }
 
   function checkRate(conn) {
