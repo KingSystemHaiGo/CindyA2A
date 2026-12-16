@@ -37,6 +37,12 @@
     },
     "guild_memory": {
       "description": "Manage team experience: compact directory and cards, search, record or revise experience, attach verification receipts (objective rerun or repro promotes automatically; subjective norms saved via human confirmation after completion), and archive read-only entries. Never writes local files."
+    },
+    "guild_host_invite": {
+      "description": "Host partner opens cross-machine networking in one step: creates a dedicated guild, hosts the built-in relay in-process (auto-launches an encrypted wss:// cloudflared tunnel when available, otherwise falls back to plaintext LAN ws:// with a clear warning), releases selected or all local partners and returns a one-time invite link. Requires native user confirmation; cancel or unavailable popup changes nothing."
+    },
+    "guild_join_invite": {
+      "description": "Invited partner joins via invite link in one step: parses the invite, preflights relay connectivity and certificate, checks the host fingerprint, then shows one native combined confirmation dialog to release a local partner and join the target guild. Remote partners can never be released here; cancel or unavailable popup fails closed."
     }
   }
 }

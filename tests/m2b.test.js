@@ -233,7 +233,7 @@ test('M2B manifest/locales/UI static compliance (schemaVersion 3, mainView, pane
   assert.equal(manifest.id, 'cindy-a2a');
   assert.equal(manifest.name, '伙伴公会');
   assert.equal(manifest.command, '伙伴公会');
-  assert.equal(manifest.version, '2.6.1');
+  assert.equal(manifest.version, '2.7.0');
   assert.match(manifest.minCindyVersion, /^0\.1\.\d+$/);
   assert.equal(manifest.launch, 'resident');
   assert.equal(manifest.entry, 'main.js');
@@ -277,8 +277,8 @@ test('M2B manifest/locales/UI static compliance (schemaVersion 3, mainView, pane
   // Tools: exact 7 tools; no human_* tool or gesture/nonce parameter on the Agent surface.
   const toolNames = manifest.tools.map((t) => t.name).sort();
   assert.deepEqual(toolNames, [
-    'guild_ask_peer', 'guild_memory', 'guild_post', 'guild_propose_adopt',
-    'guild_publish_artifact', 'guild_read_artifact', 'guild_roster',
+    'guild_ask_peer', 'guild_host_invite', 'guild_join_invite', 'guild_memory',
+    'guild_post', 'guild_propose_adopt', 'guild_publish_artifact', 'guild_read_artifact', 'guild_roster',
   ]);
   for (const tool of manifest.tools) {
     assert.ok(tool.description.length > 10);
@@ -526,6 +526,7 @@ test('main.js wiring: 7 tools, human gesture isolation, human-only UI actions, r
     assert.deepEqual(h.sandbox.__cindyA2aInternals.toolMethods, [
       'guild_roster', 'guild_publish_artifact', 'guild_read_artifact', 'guild_post',
       'guild_ask_peer', 'guild_propose_adopt', 'guild_memory',
+      'guild_host_invite', 'guild_join_invite',
     ]);
     assert.equal(h.sandbox.__cindyA2aInternals.toolMethods.some((n) => n.startsWith('human_')), false);
 

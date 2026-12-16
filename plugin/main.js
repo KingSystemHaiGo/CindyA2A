@@ -7,7 +7,7 @@
 // - Publishes 7 routineEvents with reference-only flat fields.
 // - Never exposes human_* event types or gesture nonces on the tool surface.
 (function () {
-  var PLUGIN_VERSION = '2.6.1';
+  var PLUGIN_VERSION = '2.7.0';
   var CHANNEL_NAME = 'cindy-a2a-ui';
   var GESTURE_TTL_MS = 30000;
   var TOOL_METHODS = {
@@ -17,8 +17,12 @@
     guild_post: 'tool/guild_post',
     guild_ask_peer: 'tool/guild_ask_peer',
     guild_propose_adopt: 'tool/guild_propose_adopt',
-    guild_memory: 'tool/guild_memory'
+    guild_memory: 'tool/guild_memory',
+    guild_host_invite: 'tool/guild_host_invite',
+    guild_join_invite: 'tool/guild_join_invite'
   };
+  var MANAGED_CONFIRM_TOOLS = { guild_host_invite: true, guild_join_invite: true };
+  var confirmPendingQueue = [];
   var ROUTINE_TYPES = [
     'quest.created', 'round.advanced', 'ask.peer',
     'human.needed', 'human.decision', 'human.constraint'
@@ -181,6 +185,241 @@
     }
   }
 
+  // ---- Native confirm popups (cindy.confirm §4.18, strictly fail-closed) ----
+  function sanitizeConfirmLabel(value, maxLen) {
+    var s = String(value == null ? '' : value)
+      .replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!s) return '';
+    if (s.length > maxLen) s = s.slice(0, maxLen);
+    return s;
+  }
+  function publicPendingApprovals() {
+    var out = [];
+    for (var i = 0; i < confirmPendingQueue.length; i++) {
+      var r = confirmPendingQueue[i];
+      if (!r || r.status !== 'pending') continue;
+      out.push({ id: r.id, kind: r.kind, summary: r.summary, error_code: r.error_code || 'UNAVAILABLE', created_at: r.created_at });
+    }
+    return out;
+  }
+  function recordConfirmFallback(kind, summary, errorCode, extra) {
+    extra = extra || {};
+    // Deduplicate identical pending proposals so retrying a blocked action does not spam the queue.
+    if (extra.plan_fingerprint) {
+      for (var i = 0; i < confirmPendingQueue.length; i++) {
+        var old = confirmPendingQueue[i];
+        if (old && old.status === 'pending' && old.kind === kind && old.plan_fingerprint === extra.plan_fingerprint) {
+          old.error_code = errorCode || 'UNAVAILABLE';
+          old.updated_at = Date.now();
+          scheduleBroadcast();
+          return old;
+        }
+      }
+    }
+    var rec = {
+      id: 'pa_' + randomHex(4),
+      kind: String(kind || 'managed'),
+      summary: sanitizeConfirmLabel(summary, 200),
+      error_code: errorCode || 'UNAVAILABLE',
+      created_at: Date.now(),
+      status: 'pending'
+    };
+    if (extra.plan_args) rec.plan_args = extra.plan_args;
+    if (extra.raw_args) rec.raw_args = extra.raw_args;
+    if (extra.plan_fingerprint) rec.plan_fingerprint = extra.plan_fingerprint;
+    if (extra.host_ctx) rec.host_ctx = extra.host_ctx;
+    confirmPendingQueue.push(rec);
+    while (confirmPendingQueue.length > 20) confirmPendingQueue.shift();
+    try { broadcast({ type: 'confirm-fallback', id: rec.id, message: '本机确认弹窗不可用（' + rec.error_code + '），已暂停：' + rec.summary }); } catch (e) { /* ignore */ }
+    scheduleBroadcast();
+    return rec;
+  }
+  async function nativeConfirm(body, opts) {
+    opts = opts || {};
+    var payload = { body: sanitizeConfirmLabel(body, 300) };
+    var ct = sanitizeConfirmLabel(opts.confirmText || '', 12);
+    var xt = sanitizeConfirmLabel(opts.cancelText || '', 12);
+    if (ct) payload.confirmText = ct;
+    if (xt) payload.cancelText = xt;
+    if (!payload.body) return { ok: false, confirmed: false, errorCode: 'INVALID_REQUEST' };
+    if (typeof cindy === 'undefined' || !cindy || typeof cindy.confirm !== 'function') {
+      return { ok: false, confirmed: false, errorCode: 'UNAVAILABLE' };
+    }
+    try {
+      var r = await cindy.confirm(payload);
+      if (r && r.ok === true && r.confirmed === true) return { ok: true, confirmed: true };
+      if (r && r.ok === true && r.confirmed === false) return { ok: true, confirmed: false, declined: true };
+      var code = (r && (r.errorCode || r.code)) || 'UNAVAILABLE';
+      return { ok: false, confirmed: false, errorCode: String(code) };
+    } catch (e) {
+      var ec = (e && (e.code || e.errorCode)) || parseErrCode(e && e.message, 'UNAVAILABLE');
+      return { ok: false, confirmed: false, errorCode: String(ec || 'UNAVAILABLE') };
+    }
+  }
+  function pickHostArgs(rawArgs) {
+    var args = {};
+    if (rawArgs && rawArgs.guild_name !== undefined) args.guild_name = rawArgs.guild_name;
+    if (rawArgs && rawArgs.mode !== undefined) args.mode = rawArgs.mode;
+    if (rawArgs && rawArgs.ttl_ms !== undefined) args.ttl_ms = rawArgs.ttl_ms;
+    if (rawArgs && rawArgs.as_companion !== undefined) args.as_companion = rawArgs.as_companion;
+    if (rawArgs && Array.isArray(rawArgs.release_companions)) args.release_companions = rawArgs.release_companions.slice();
+    return args;
+  }
+  function pickJoinArgs(rawArgs) {
+    var args = {};
+    if (rawArgs && rawArgs.link !== undefined) args.link = rawArgs.link;
+    if (rawArgs && rawArgs.spkiFingerprint !== undefined) args.spkiFingerprint = rawArgs.spkiFingerprint;
+    if (rawArgs && rawArgs.as_companion !== undefined) args.as_companion = rawArgs.as_companion;
+    return args;
+  }
+  function planFingerprint(kind, plan) {
+    if (kind === 'host') {
+      return jcsHash({
+        kind: 'host',
+        guild_name: plan.guild_name || '',
+        mode: plan.mode || '',
+        ttl_ms: plan.ttl_ms || 0,
+        plaintext_lan: !!plan.plaintext_lan,
+        companions: (plan.companions || []).map(function (c) { return String(c.id || c.companion_id || ''); }).sort()
+      });
+    }
+    return jcsHash({
+      kind: 'join',
+      guild_id: plan.guild_id || '',
+      guild_name: plan.guild_name || '',
+      relay_origin: plan.relay_origin || '',
+      host_fingerprint: plan.host_fingerprint || '',
+      plaintext_lan: !!plan.plaintext_lan,
+      companion: plan.companion ? String(plan.companion.id || plan.companion.companion_id || plan.companion.name || '') : null,
+      requires_companion_release: plan.requires_companion_release !== false
+    });
+  }
+  function hostSummary(plan) {
+    var names = (plan.companions || []).map(function (c) { return sanitizeConfirmLabel(c.name, 24); }).filter(Boolean);
+    return sanitizeConfirmLabel('开启联机：' + plan.guild_name + '（' + (plan.mode === 'tunnel' ? 'wss 隧道' : 'ws 局域网明文') +
+      '；放行 ' + (names.length ? names.join('、') : '无') + '）', 200);
+  }
+  function joinSummary(plan) {
+    return sanitizeConfirmLabel('加入公会：' + plan.guild_name +
+      (plan.companion ? ('（放行伙伴 ' + plan.companion.name + '）') : ''), 200);
+  }
+  function hostConfirmBody(plan) {
+    var names = (plan.companions || []).map(function (c) { return sanitizeConfirmLabel(c.name, 24); }).filter(Boolean);
+    var modeText = plan.mode === 'tunnel' ? 'wss:// 公网隧道（cloudflared 自动）' : 'ws:// 局域网明文';
+    return '开启跨机联机并创建公会「' + sanitizeConfirmLabel(plan.guild_name, 40) + '」？托管方式：' + modeText +
+      '；将放行本机伙伴：' + (names.length ? names.join('、') : '无') + '。';
+  }
+  function joinConfirmBody(plan) {
+    var comp = plan.companion;
+    var hostPart = plan.host_fingerprint_short ? ('房主指纹 ' + sanitizeConfirmLabel(plan.host_fingerprint_short, 16)) : '房主指纹 未知';
+    var secPart = plan.encrypted ? 'wss 加密' : 'ws 明文（局域网）';
+    var needsRelease = plan.requires_companion_release !== false;
+    return comp
+      ? ((needsRelease ? '允许本机伙伴「' : '本机伙伴「') + sanitizeConfirmLabel(comp.name, 32) + '」' + (needsRelease ? '外出，并' : '已放行；') + '加入跨机公会「' + sanitizeConfirmLabel(plan.guild_name, 40) + '」？（' + hostPart + ' · 中继 ' + sanitizeConfirmLabel(plan.relay_host, 60) + ' · ' + secPart + '）')
+      : ('加入跨机公会「' + sanitizeConfirmLabel(plan.guild_name, 40) + '」？（' + hostPart + ' · 中继 ' + sanitizeConfirmLabel(plan.relay_host, 60) + ' · ' + secPart + '）');
+  }
+  function hostApplyArgs(plan, args) {
+    var apply = {};
+    for (var k in args) if (Object.prototype.hasOwnProperty.call(args, k)) apply[k] = args[k];
+    apply.plan_token = plan.plan_token;
+    return apply;
+  }
+  function joinApplyArgs(args, hostCtx) {
+    var apply = {};
+    for (var k in args) if (Object.prototype.hasOwnProperty.call(args, k)) apply[k] = args[k];
+    if (hostCtx) apply.__host_context = hostCtx;
+    return apply;
+  }
+  async function runManagedHost(rawArgs) {
+    var args = pickHostArgs(rawArgs);
+    var plan = await workerRequest('hosting/plan', args);
+    var c = await nativeConfirm(hostConfirmBody(plan), { confirmText: '开启联机', cancelText: '暂不' });
+    if (!c.confirmed) {
+      if (c.declined) return { ok: false, declined: true, errorCode: 'E_CONFIRM_DECLINED', message: '用户已取消，未开启联机。' };
+      recordConfirmFallback('host', hostSummary(plan), c.errorCode, { plan_args: args, plan_fingerprint: planFingerprint('host', plan) });
+      return { ok: false, errorCode: 'E_CONFIRM_' + String(c.errorCode || 'UNAVAILABLE').toUpperCase(), message: '未能完成本机确认（' + (c.errorCode || 'UNAVAILABLE') + '），已停止，未做任何更改；可在主界面「待审批」中一键批准或拒绝。' };
+    }
+    return workerRequest('tool/guild_host_invite', hostApplyArgs(plan, args));
+  }
+  async function runManagedJoin(rawArgs, hostCtx) {
+    var args = pickJoinArgs(rawArgs);
+    var planArgs = joinApplyArgs(args, hostCtx);
+    var plan = await workerRequest('join/plan', planArgs);
+    var c = await nativeConfirm(joinConfirmBody(plan), { confirmText: '允许并加入', cancelText: '暂不' });
+    if (!c.confirmed) {
+      if (c.declined) return { ok: false, declined: true, errorCode: 'E_CONFIRM_DECLINED', message: '用户已取消，未加入公会。' };
+      recordConfirmFallback('join', joinSummary(plan), c.errorCode, { raw_args: args, plan_fingerprint: planFingerprint('join', plan), host_ctx: hostCtx || null });
+      return { ok: false, errorCode: 'E_CONFIRM_' + String(c.errorCode || 'UNAVAILABLE').toUpperCase(), message: '未能完成本机确认（' + (c.errorCode || 'UNAVAILABLE') + '），已停止，未做任何更改；可在主界面「待审批」中一键批准或拒绝。' };
+    }
+    return workerRequest('tool/guild_join_invite', joinApplyArgs(args, hostCtx));
+  }
+  async function approvePendingApproval(id) {
+    var rec = null;
+    for (var i = 0; i < confirmPendingQueue.length; i++) {
+      if (confirmPendingQueue[i] && confirmPendingQueue[i].id === id) { rec = confirmPendingQueue[i]; break; }
+    }
+    if (!rec || rec.status !== 'pending') return { ok: false, errorCode: 'E_APPROVAL_NOT_FOUND', message: '待审批项不存在或已处理。' };
+    rec.status = 'processing';
+    rec.last_attempt_at = Date.now();
+    try {
+      var result;
+      if (rec.kind === 'host') {
+        var hplan = await workerRequest('hosting/plan', rec.plan_args || {});
+        var hfp = planFingerprint('host', hplan);
+        if (hfp !== rec.plan_fingerprint) {
+          rec.status = 'pending'; rec.error_code = 'E_PLAN_CHANGED';
+          rec.summary = hostSummary(hplan); rec.plan_fingerprint = hfp;
+          scheduleBroadcast();
+          return { ok: false, errorCode: 'E_PLAN_CHANGED', message: '联机方案已变化（如 cloudflared 检测结果或伙伴名单变化），请核对更新后的待审批项后再批准。' };
+        }
+        result = await workerRequest('tool/guild_host_invite', hostApplyArgs(hplan, rec.plan_args || {}));
+      } else if (rec.kind === 'join') {
+        var jargs = rec.raw_args || {};
+        var jplan = await workerRequest('join/plan', joinApplyArgs(jargs, rec.host_ctx || null));
+        var jfp = planFingerprint('join', jplan);
+        if (jfp !== rec.plan_fingerprint) {
+          rec.status = 'pending'; rec.error_code = 'E_PLAN_CHANGED';
+          rec.summary = joinSummary(jplan); rec.plan_fingerprint = jfp;
+          scheduleBroadcast();
+          return { ok: false, errorCode: 'E_PLAN_CHANGED', message: '入网方案已变化，请核对更新后的待审批项后再批准。' };
+        }
+        result = await workerRequest('tool/guild_join_invite', joinApplyArgs(jargs, rec.host_ctx || null));
+      } else {
+        rec.status = 'pending';
+        return { ok: false, errorCode: 'E_APPROVAL_UNKNOWN_KIND', message: '未知的待审批类型。' };
+      }
+      if (result && result.ok) {
+        rec.status = 'approved'; rec.resolved_at = Date.now(); rec.error_code = null;
+        scheduleBroadcast();
+        return Object.assign({ approved: true }, result);
+      }
+      rec.status = 'pending';
+      rec.error_code = (result && result.errorCode) || 'E_APPROVAL_FAILED';
+      rec.last_error = (result && result.message) || rec.error_code;
+      scheduleBroadcast();
+      return result || { ok: false, errorCode: 'E_APPROVAL_FAILED', message: rec.last_error };
+    } catch (e) {
+      rec.status = 'pending';
+      rec.error_code = (e && e.code) || 'E_APPROVAL_FAILED';
+      rec.last_error = (e && e.message) || String(e);
+      scheduleBroadcast();
+      throw e;
+    }
+  }
+  async function rejectPendingApproval(id) {
+    for (var i = 0; i < confirmPendingQueue.length; i++) {
+      var rec = confirmPendingQueue[i];
+      if (rec && rec.id === id && rec.status === 'pending') {
+        rec.status = 'rejected'; rec.resolved_at = Date.now();
+        scheduleBroadcast();
+        return { ok: true, rejected: true, id: id };
+      }
+    }
+    return { ok: false, errorCode: 'E_APPROVAL_NOT_FOUND', message: '待审批项不存在或已处理。' };
+  }
+
   // ---- BroadcastChannel bridge ----
   function broadcast(msg) {
     if (!channel) return;
@@ -221,7 +460,8 @@
       latestSnapshot = snapshot;
       detectTargets();
       reconcileActiveCompanions(snapshot);
-      broadcast({ type: 'state', snapshot: snapshot, routine: routineStatus, companions: companionState, targets: targetState });
+      snapshot.pending_approvals = publicPendingApprovals();
+      broadcast({ type: 'state', snapshot: snapshot, routine: routineStatus, companions: companionState, targets: targetState, pending_approvals: snapshot.pending_approvals });
       await syncBadge(snapshot);
     } catch (e) {
       broadcast({ type: 'worker-error', message: e.message });
@@ -315,6 +555,10 @@
       message_context: targetState.message_context,
       message_relay: targetState.message_relay,
       tasks_capabilities_ok: targetState.tasks_capabilities_ok,
+      targets_probe_ok: targetState.targets_probe_ok === true,
+      targets_authorized: targetState.targets_authorized === true,
+      targets_error_code: targetState.targets_error_code || null,
+      targets_error_message: targetState.targets_error || null,
       probe_error: targetState.probe_error,
       probe_error_code: targetState.probe_error_code,
       needs_permission_confirm: targetState.needs_permission_confirm,
@@ -1165,7 +1409,24 @@
         else if (typeof hostCname === 'string' && hostCname.trim()) hostCtx = { companion_name: hostCname.trim() };
       }
       if (hostCtx) cleanArgs.__host_context = hostCtx;
-      var result = await workerRequest(method, cleanArgs);
+      var result;
+      if (MANAGED_CONFIRM_TOOLS[msg.tool]) {
+        var managedArgs = {};
+        for (var ma in cleanArgs) if (Object.prototype.hasOwnProperty.call(cleanArgs, ma) && ma !== '__host_context') managedArgs[ma] = cleanArgs[ma];
+        result = msg.tool === 'guild_host_invite'
+          ? await runManagedHost(managedArgs)
+          : await runManagedJoin(managedArgs, hostCtx);
+        if (result && result.ok === false) {
+          var mcode = result.errorCode || 'E_MANAGED_FAILED';
+          diagLog('tool', 'managed_confirm_blocked', { tool: String(msg.tool || '').slice(0, 64), error_code: mcode });
+          diagLog('tool', 'tool_route', { tool: String(msg.tool || '').slice(0, 64), ok: false, error_code: mcode, duration_ms: Math.max(0, Date.now() - toolStarted) });
+          cindy.send({ type: 'tool-result', callId: msg.callId, ok: false, errorCode: mcode, message: result.message || mcode });
+          scheduleBroadcast();
+          return;
+        }
+      } else {
+        result = await workerRequest(method, cleanArgs);
+      }
       diagLog('tool', 'tool_route', { tool: String(msg.tool || '').slice(0, 64), ok: true, duration_ms: Math.max(0, Date.now() - toolStarted) });
       cindy.send({ type: 'tool-result', callId: msg.callId, ok: true, result: result });
       scheduleBroadcast();
@@ -1183,14 +1444,24 @@
   async function handleUiRequest(action, rawPayload) {
     var p = rawPayload && typeof rawPayload === 'object' ? rawPayload : {};
     switch (action) {
-      case 'state/snapshot':
-        return workerRequest('state/snapshot', {});
+      case 'state/snapshot': {
+        var ssnap = await workerRequest('state/snapshot', {});
+        ssnap.pending_approvals = publicPendingApprovals();
+        return ssnap;
+      }
       case 'state/full': {
         var snap = await workerRequest('state/snapshot', {});
         latestSnapshot = snap;
         detectTargets();
-        return { snapshot: snap, routine: routineStatus, companions: companionState, targets: targetState };
+        snap.pending_approvals = publicPendingApprovals();
+        return { snapshot: snap, routine: routineStatus, companions: companionState, targets: targetState, pending_approvals: snap.pending_approvals };
       }
+      case 'confirmApprovals/list':
+        return { ok: true, items: publicPendingApprovals() };
+      case 'confirmApprovals/approve':
+        return approvePendingApproval(p.id);
+      case 'confirmApprovals/reject':
+        return rejectPendingApproval(p.id);
       case 'wake/probe': {
         await probeHostCapabilities();
         return { ok: true, targets: targetState };
@@ -1230,11 +1501,14 @@
             message_context: targetState.message_context === true,
             message_relay: targetState.message_relay === true,
             needs_permission_confirm: targetState.needs_permission_confirm === true,
+            targets_probe_ok: targetState.targets_probe_ok === true,
+            targets_error_code: targetState.targets_error_code || null,
             last_channel: targetState.lastChannel || null,
             last_error_code: targetState.lastErrorCode || null
           }
         };
         out.main_recent = mainDiagRing.slice(-25);
+        out.pending_approvals = publicPendingApprovals();
         return out;
       }
       case 'quest/start': {
@@ -1365,6 +1639,14 @@
         if (p.guild_name !== undefined && p.guild_name !== '') hp.guild_name = p.guild_name;
         return workerRequest('relay/host', hp);
       }
+      case 'relayHostManaged':
+        return runManagedHost({ guild_name: p.guild_name, mode: p.mode, ttl_ms: p.ttl_ms, as_companion: p.as_companion, release_companions: p.release_companions });
+      case 'relayJoinManaged':
+        return runManagedJoin({ link: p.link, spkiFingerprint: p.spkiFingerprint, as_companion: p.as_companion }, null);
+      case 'relayHostStatus':
+        return workerRequest('relay/hostStatus', {});
+      case 'relayHostStop':
+        return workerRequest('relay/hostStop', {});
       case 'relay/mintInvite': {
         var mip = { adminToken: p.adminToken };
         if (p.origin !== undefined && p.origin !== '') mip.origin = p.origin;
@@ -1496,7 +1778,16 @@
     companionState: function () { return companionState; },
     companionsHomeSummary: function () { return companionsHomeSummary; },
     FIXED_WAKE_TEXT: FIXED_WAKE_TEXT,
-    wakeContextFor: wakeContextFor
+    wakeContextFor: wakeContextFor,
+    nativeConfirm: nativeConfirm,
+    sanitizeConfirmLabel: sanitizeConfirmLabel,
+    runManagedHost: runManagedHost,
+    runManagedJoin: runManagedJoin,
+    approvePendingApproval: approvePendingApproval,
+    rejectPendingApproval: rejectPendingApproval,
+    publicPendingApprovals: publicPendingApprovals,
+    planFingerprint: planFingerprint,
+    pendingApprovals: function () { return confirmPendingQueue.slice(); }
   };
 
   boot();

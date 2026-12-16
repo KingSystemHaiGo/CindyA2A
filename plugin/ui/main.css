@@ -864,3 +864,11 @@ body.main-view ::-webkit-scrollbar-corner, body.settings-view ::-webkit-scrollba
 .outbound-chip { display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px; background: var(--cg-surface-chip); font-size: 11px; color: var(--cg-text-secondary); }
 
 .diag-preview { margin: 6px 0 0; padding: 8px 10px; border: 1px solid var(--cg-border-default); border-radius: var(--cg-radius-sm); background: color-mix(in srgb, var(--cg-surface) 82%, transparent); color: var(--cg-text-secondary); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10px; line-height: 1.45; max-height: 180px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+
+
+/* v2.7.0 pending approval queue (no-popup closed loop) */
+.pending-approvals { margin: 8px 16px 0; padding: 10px 12px; border: 1px solid rgba(245, 158, 11, 0.45); border-radius: 10px; display: flex; flex-direction: column; gap: 8px; }
+.pending-approvals.hidden { display: none; }
+.pending-approvals-title { font-size: 13px; }
+.pending-approval-item { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.pending-approval-text { flex: 1 1 200px; font-size: 12px; word-break: break-word; }

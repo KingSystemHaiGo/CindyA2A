@@ -4,7 +4,7 @@
   "name": "伙伴公会",
   "description": "多伙伴自动协作、活成果画布与安全 Markdown、默认自动沉淀与可回滚团队经验治理的 A2A 公会：本机外出伙伴平等放行，严格署名归属与跨机中继同步。",
   "whenToUse": "需要多伙伴跨机协作攻坚方案或代码、游戏机制评审、自动多轮质证收敛、沉淀团队经验、提交或采纳改动提案时",
-  "version": "2.6.1",
+  "version": "2.7.0",
   "minCindyVersion": "0.1.184",
   "command": "伙伴公会",
   "launch": "resident",
@@ -592,6 +592,77 @@
         ],
         "additionalProperties": false
       }
+    },
+    {
+      "name": "guild_host_invite",
+      "description": "房主伙伴一键开启跨机联机：新建专属联机公会、自动托管内置中继（检测到 cloudflared 时自动建立 wss:// 公网隧道，否则回退局域网 ws:// 明文并红字提示）、放行本机伙伴并生成一次性邀请链接。可只放行指定本机伙伴（as_companion 或 release_companions）。必须先经本机用户原生确认弹窗批准；取消或弹窗不可用时不执行任何更改。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "guild_name": {
+            "type": "string",
+            "description": "可选：新联机公会的名称（≤60 字），默认“联机公会”。不会覆盖 local-guild。",
+            "maxLength": 60
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "lan",
+              "tunnel"
+            ],
+            "description": "可选：auto 自动检测 cloudflared（有则 wss 隧道，无则局域网明文）；lan 强制局域网；tunnel 强制公网隧道（缺少 cloudflared 时报错并给出指引）。"
+          },
+          "ttl_ms": {
+            "type": "integer",
+            "minimum": 1000,
+            "maximum": 2592000000,
+            "description": "可选：邀请链接有效期毫秒数，默认 24 小时。"
+          },
+          "as_companion": {
+            "type": "string",
+            "description": "可选：只放行这一个本机伙伴（编号、companion_id 或伙伴名）；省略且未给 release_companions 时放行全部本机伙伴。远端或设备未核验的伙伴会被拒绝。",
+            "maxLength": 120
+          },
+          "release_companions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 20,
+            "description": "可选：只放行这些本机伙伴（编号或伙伴名列表），与 as_companion 二选一；弹窗展示名单与实际放行名单严格一致。"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "guild_join_invite",
+      "description": "受邀伙伴持邀请链接一键加入：自动解析邀请、预检中继连通性与证书、核对房主指纹，再触发一次原生确认弹窗同时审批“放行本机伙伴外出 + 加入目标公会”；批准后自动验签入网并同步名册。远端伙伴严禁经本机弹窗放行；取消或弹窗不可用一律 fail-closed。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "link": {
+            "type": "string",
+            "description": "房主发来的一次性邀请链接。",
+            "maxLength": 2000
+          },
+          "spkiFingerprint": {
+            "type": "string",
+            "description": "可选：自签证书中继的 SPKI 指纹（sha256 base64 或 hex）。",
+            "maxLength": 200
+          },
+          "as_companion": {
+            "type": "string",
+            "description": "可选：要同时放行入网的本机伙伴编号、companion_id 或伙伴名；本机有多位伙伴时必须显式指定。远端或设备未核验的伙伴会被拒绝。",
+            "maxLength": 120
+          }
+        },
+        "required": [
+          "link"
+        ],
+        "additionalProperties": false
+      }
     }
   ],
   "agent": {
@@ -602,5 +673,15 @@
   "imEntrance": true,
   "imEntranceMetadata": {
     "name": "伙伴公会"
+  },
+  "confirm": true,
+  "manual": {
+    "items": [
+      {
+        "dir": "manual/getting-started",
+        "name": "getting-started",
+        "description": "伙伴公会一页手册：9 个工具、开房/入网原生审批流、协作闭环、as_companion 署名规则与托管中继排障。"
+      }
+    ]
   }
 }

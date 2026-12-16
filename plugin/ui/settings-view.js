@@ -336,9 +336,10 @@
     if (joinBtn) joinBtn.addEventListener('click', function () {
       if (!parsed) return;
       var code = codeInput ? codeInput.value.trim() : '';
-      U.request('relay/join', {
-        link: linkInput.value.trim(), confirmedOrigin: parsed.origin, spkiFingerprint: code
-      }).then(function () {
+      U.request('relayJoinManaged', {
+        link: linkInput.value.trim(), spkiFingerprint: code
+      }).then(function (res) {
+        if (!res || res.ok === false) { U.showToast((res && res.message) || (res && res.errorCode) || T.actionFailed || ''); return; }
         parsed = null;
         if (confirm) confirm.classList.add('hidden');
         linkInput.value = '';

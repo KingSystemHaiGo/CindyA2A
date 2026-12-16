@@ -83,6 +83,7 @@
         <span class="anomaly-text" id="anomaly-text"></span>
         <button class="text-btn" id="anomaly-action">处理</button>
       </div>
+      <div class="pending-approvals hidden" id="pending-approvals-bar" role="region" aria-label="待审批"></div>
       <div class="connection-popover hidden" id="connection-detail-panel" role="dialog" aria-label="连接详情">
         <div class="connection-popover-head"><strong id="connection-detail-title">连接与同步详情</strong><button class="icon-btn" id="connection-detail-close" title="关闭" aria-label="关闭"><svg class="icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button></div>
         <div id="connection-detail-body" class="connection-detail-body"></div>
@@ -556,6 +557,14 @@
           <section class="passport-section">
             <div class="passport-section-title"><h3 id="relay-title">外部联机</h3><span id="relay-status-label"></span></div>
             <p class="field-hint" id="relay-desc">配置自建中继，一键建联机并生成外部好友邀请链接；好友粘贴即可加入并同步全员 Agent Card 与协作流。</p>
+            <div class="managed-relay-box">
+              <p class="field-hint" id="relay-managed-desc">免命令行：自动托管内置中继，检测到 cloudflared 时自动走 wss:// 加密隧道，否则局域网明文；只需在弹窗点一次同意。</p>
+              <div class="invite-inline">
+                <input id="relay-managed-guild-input" placeholder="联机公会名称（可选）" autocomplete="off">
+                <button class="primary-btn" id="relay-managed-host-btn">一键开启联机（免命令行）</button>
+                <button id="relay-managed-stop-btn" title="停止本机托管中继并释放端口">停止托管中继</button>
+              </div>
+            </div>
             <div class="relay-form">
               <label><span id="relay-origin-label">中继地址</span><input id="relay-origin-input" placeholder="ws://127.0.0.1:8787 或 wss://relay.example.com" autocomplete="off"></label>
               <label><span id="relay-admin-label">中继管理口令</span><input id="relay-admin-input" type="password" placeholder="启动中继时打印的 admin_token" autocomplete="off"></label>

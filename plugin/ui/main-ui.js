@@ -426,6 +426,9 @@
       'relay-title': T.relayTitle, 'relay-desc': T.relayDesc,
       'relay-origin-label': T.relayOriginLabel, 'relay-admin-label': T.relayAdminLabel,
       'relay-spki-label': T.relaySpkiLabel, 'relay-host-btn': T.relayHostBtn,
+      'relay-managed-host-btn': T.relayManagedHostBtn || T.relayHostBtn,
+      'relay-managed-stop-btn': T.relayManagedStopBtn || '',
+      'relay-managed-desc': T.relayManagedDesc || '',
       'relay-mint-invite-btn': T.relayMintBtn, 'relay-join-title': T.relayJoinTitle,
       'relay-copy-btn': T.relayCopyLink, 'relay-copy-text-btn': T.relayCopyText,
       'passport-invite-parse-btn': T.identifyInvite,
@@ -478,6 +481,7 @@
     if ($('open-passport-topbar-btn')) $('open-passport-topbar-btn').textContent = T.passportStripTitle || '';
     if ($('passport-invite-link')) $('passport-invite-link').placeholder = T.invitePlaceholder || '';
     if ($('relay-admin-input')) $('relay-admin-input').placeholder = zh ? '启动中继时打印的 admin_token' : 'admin_token printed when relay starts';
+    if ($('relay-managed-guild-input')) $('relay-managed-guild-input').placeholder = T.relayManagedGuildPlaceholder || '';
   }
   function renderGuilds(snap) {
     var rail = $('guild-rail-list'); clear(rail);
@@ -983,6 +987,43 @@
     if (btn) btn.textContent = anomalyAction === 'probe' ? (zh ? '重新检测权限' : 'Re-check permission') : (anomalyAction === 'gate' ? (zh ? '去处理' : 'Review') : (zh ? '查看详情' : 'Details'));
   }
 
+  function renderPendingApprovals(snap) {
+    var bar = $('pending-approvals-bar');
+    if (!bar) return;
+    var list = (snap && Array.isArray(snap.pending_approvals)) ? snap.pending_approvals : [];
+    clear(bar);
+    if (!list.length) { bar.classList.add('hidden'); return; }
+    bar.classList.remove('hidden');
+    bar.appendChild(el('strong', { className: 'pending-approvals-title', text: (T.pendingApprovalsTitle || (zh ? '待审批' : 'Pending approval')) + ' (' + list.length + ')' }));
+    list.forEach(function (item) {
+      var row = el('div', { className: 'pending-approval-item', 'data-approval-id': item.id || '' });
+      row.appendChild(el('span', { className: 'pending-approval-text', text: (item.summary || item.kind || '') + (item.error_code ? ' · ' + item.error_code : '') }));
+      var approveBtn = el('button', {
+        type: 'button', className: 'primary-btn', text: T.pendingApprovalApprove || (zh ? '批准' : 'Approve'),
+        onClick: function () {
+          U.request('confirmApprovals/approve', { id: item.id }).then(function (res) {
+            if (!res || res.ok === false) { showError(new Error((res && res.message) || (res && res.errorCode) || T.actionFailed || '')); return; }
+            if (U.showToast) U.showToast(T.pendingApprovalApproved || T.saved || '');
+            refreshSnapshot();
+          }).catch(showError);
+        }
+      });
+      var rejectBtn = el('button', {
+        type: 'button', text: T.pendingApprovalReject || (zh ? '拒绝' : 'Reject'),
+        onClick: function () {
+          U.request('confirmApprovals/reject', { id: item.id }).then(function (res) {
+            if (!res || res.ok === false) { showError(new Error((res && res.message) || (res && res.errorCode) || T.actionFailed || '')); return; }
+            if (U.showToast) U.showToast(T.pendingApprovalRejected || T.saved || '');
+            refreshSnapshot();
+          }).catch(showError);
+        }
+      });
+      row.appendChild(approveBtn);
+      row.appendChild(rejectBtn);
+      bar.appendChild(row);
+    });
+  }
+
   function renderConnectionDetails(snap) {
     var body = $('connection-detail-body'); if (!body) return;
     clear(body);
@@ -1427,6 +1468,7 @@
     $('view-memory').classList.toggle('active', activeView === 'memory');
     $('view-gate').classList.toggle('active', activeView === 'gate');
     renderAnomalyBar(snap);
+    renderPendingApprovals(snap);
     var scroller = $('main-scroll');
     var prevScrollTop = scroller ? scroller.scrollTop : 0;
     if (activeView === 'main') renderMain(snap);
@@ -1742,8 +1784,8 @@
     setText('relay-result-token', result.join_token_masked || '');
     setText('relay-result-link', result.link || '');
     var w = $('relay-warning');
-    if (result.plaintext_lan || result.warning === 'PLAINTEXT_LAN_ONLY') {
-      w.textContent = T.relayLanWarning || '';
+    if (result.plaintext_lan || result.warning === 'PLAINTEXT_LAN_ONLY' || result.warning === 'TUNNEL_FAILED_FALLBACK_LAN') {
+      w.textContent = (T.relayLanWarning || '') + (result.guidance ? (' ' + result.guidance) : '');
       w.classList.remove('hidden');
     } else if (w) { w.textContent = ''; w.classList.add('hidden'); }
   }
@@ -1937,6 +1979,27 @@
       }).catch(showError);
     });
     $('relay-host-btn').addEventListener('click', function () { runRelayHostOrMint('host'); });
+    if ($('relay-managed-stop-btn')) $('relay-managed-stop-btn').addEventListener('click', function () {
+      U.request('relayHostStop', {}).then(function () {
+        relayInviteResult = null;
+        if (U.showToast) U.showToast(T.relayManagedStopped || T.saved || '');
+        refreshSnapshot();
+      }).catch(showError);
+    });
+    if ($('relay-managed-host-btn')) $('relay-managed-host-btn').addEventListener('click', function () {
+      var guildName = $('relay-managed-guild-input') ? $('relay-managed-guild-input').value.trim() : '';
+      var payload = { mode: 'auto' };
+      if (guildName) payload.guild_name = guildName;
+      U.request('relayHostManaged', payload).then(function (res) {
+        if (!res || res.ok === false) { showError(new Error((res && res.message) || (res && res.errorCode) || T.actionFailed || '')); return; }
+        relayInviteResult = res;
+        renderRelayResult(res);
+        updateRelayWarning();
+        if (res.snapshot) onStateMsg({ type: 'state', snapshot: res.snapshot, routine: state.routine, companions: state.companions, targets: state.targets });
+        else refreshSnapshot();
+        if (U.showToast) U.showToast(T.saved || '');
+      }).catch(showError);
+    });
     function openConnectionDetails() {
       var panel = $('connection-detail-panel');
       if (!panel) return;

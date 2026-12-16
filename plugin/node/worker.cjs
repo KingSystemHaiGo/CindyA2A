@@ -30,6 +30,7 @@ const { validateAssertion } = require('../lib/assertions');
 const { validateVerificationReceipt } = require('../lib/receipts');
 const { AtomicMemoryStore, normalizeText, normalizeKey, hasInjectionPatterns } = require('../lib/memory');
 const { loadOrCreateIdentity } = require('./identity-store');
+const { HostedRelayManager } = require('../lib/hosted-relay');
 
 // ---------- M4-Prep: redacted diagnostics trace ring (never secrets/body/personal paths) ----------
 const DIAG_MAX_FILE_BYTES = 2 * 1024 * 1024;
@@ -382,6 +383,8 @@ class WorkerCore {
     this._companionIdentityCache = new Map();
     this.localPresence = this.state.localPresence || 'active';
     this._relayLeaving = false;
+    this.hostedRelay = null;
+    this.hostPlans = new Map();
     this._reconnectTimer = null;
     this._reconnectAttempts = 0;
     this._reconnectNextAt = null;
@@ -510,7 +513,8 @@ class WorkerCore {
         targets_local_ids: Array.isArray(this.wakeStatus?.targets_local_ids) ? this.wakeStatus.targets_local_ids.slice() : [],
         targets_probe_retries: typeof this.wakeStatus?.targets_probe_retries === 'number' ? this.wakeStatus.targets_probe_retries : 0,
         wake: {
-          ready: !!(this.wakeStatus && this.wakeStatus.ready),
+          ready: this._computeWakeReady(this.wakeStatus),
+          ready_basis: this._wakeReadyBasis(this.wakeStatus),
           needs_permission_confirm: !!(this.wakeStatus && this.wakeStatus.needs_permission_confirm),
           last_channel: this.wakeStatus?.last_channel || null,
           last_error_code: this.wakeStatus?.last_error_code || null,
@@ -719,6 +723,7 @@ class WorkerCore {
     let companionHourMax = 0;
     for (const arr of Object.values(this.wakeBudget.perCompanion || {})) if (Array.isArray(arr)) companionHourMax = Math.max(companionHourMax, arr.filter((t) => now - t < 3600000).length);
     const deviceHour = (this.wakeBudget.deviceHour || []).filter((t) => now - t < 3600000).length;
+    const ready = this._computeWakeReady(this.wakeStatus);
     return {
       ...this.wakeStatus,
       pending_count: pending.length,
@@ -728,9 +733,27 @@ class WorkerCore {
       circuit_open_until: this.wakeBudget.circuitOpenUntil || 0,
       in_flight_count: Object.keys(this.wakeBudget.inFlight || {}).length,
       budget: { companion_hour_max: companionHourMax, device_hour: deviceHour, topic_counts: topicCounts },
-      ready: !!(!this.wakeStatus.needs_permission_confirm && !this.wakeStatus.probe_error_code && (this.wakeStatus.targets_available || this.wakeStatus.ensure_lane_available || this.wakeStatus.tasks_available)),
+      ready: ready,
+      ready_basis: this._wakeReadyBasis(this.wakeStatus),
       permission_entry: this.wakeStatus.needs_permission_confirm ? '插件详情 → 重新确认伙伴/任务权限' : null,
     };
+  }
+
+  _wakeReadyBasis(status = this.wakeStatus) {
+    const s = status && typeof status === 'object' ? status : {};
+    const why = [];
+    if (s.needs_permission_confirm === true) why.push('needs_permission_confirm');
+    if (s.probe_error_code) why.push('probe_error:' + String(s.probe_error_code));
+    const targetsUsable = s.targets_available === true && s.targets_probe_ok !== false && !s.targets_error_code;
+    const otherUsable = s.ensure_lane_available === true || s.tasks_available === true;
+    const anyChannel = s.targets_available === true || s.ensure_lane_available === true || s.tasks_available === true;
+    if (!anyChannel) why.push('no_channel');
+    if (s.targets_available === true && !targetsUsable && !otherUsable) why.push('targets_probe_unavailable');
+    return why;
+  }
+
+  _computeWakeReady(status = this.wakeStatus) {
+    return this._wakeReadyBasis(status).length === 0;
   }
 
   _cardPayloadFor(lc, stateOverride = null) {
@@ -2667,6 +2690,7 @@ class WorkerCore {
     const targetsLocalIds = Array.isArray(this.wakeStatus && this.wakeStatus.targets_local_ids) ? this.wakeStatus.targets_local_ids.slice() : [];
     return {
       device_env: { ...hostEnv },
+      hosted_relay: this.hostedRelay ? this.hostedRelay.snapshot() : { running: false, state: 'stopped' },
       companions_home_summary: companionsHomeSummary,
       targets_local_ids: targetsLocalIds,
       identity: this._identityStatus(),
@@ -2756,7 +2780,7 @@ class WorkerCore {
 
   async _handleInner(method, params = {}, request = {}) {
     let p = params && typeof params === 'object' ? params : {};
-    if (typeof method === 'string' && method.startsWith('tool/')) {
+    if (typeof method === 'string' && (method.startsWith('tool/') || method === 'join/plan' || method === 'hosting/plan')) {
       const hc = p && Object.prototype.hasOwnProperty.call(p, '__host_context') ? p.__host_context : null;
       if (p && Object.prototype.hasOwnProperty.call(p, '__host_context')) { p = { ...p }; delete p.__host_context; }
       this._hostCallContext = hc && typeof hc === 'object' ? hc : null;
@@ -3545,6 +3569,7 @@ class WorkerCore {
         return this._relayRestore();
       case 'relay/leave': {
         await this._disconnectCurrentEngine();
+        if (this.hostedRelay && this.hostedRelay.running) await this.hostedRelay.stop().catch(() => {});
         this._lastReconnectError = null;
         this.config.relay = null;
         this._saveState();
@@ -4017,7 +4042,7 @@ class WorkerCore {
           'tasks_capabilities_ok', 'probe_error', 'probe_error_code', 'probe_error_message', 'needs_permission_confirm',
           'permission_hint', 'last_error', 'last_error_code', 'last_channel', 'last_event_id', 'last_at', 'probe',
           'detected_at', 'permission_reconfirm_hint', 'targets_probe_count', 'targets_probe_retries',
-          'targets_local_ids', 'companions_home_summary', 'targets_probe_ok'];
+          'targets_local_ids', 'companions_home_summary', 'targets_probe_ok', 'targets_authorized', 'targets_error_code', 'targets_error_message'];
         for (const k of Object.keys(p)) {
           if (!allowed.includes(k)) continue;
           this.wakeStatus[k] = p[k] === undefined ? null : p[k];
@@ -4026,6 +4051,21 @@ class WorkerCore {
         this._emitStateChanged();
         return { ok: true, auto_wake: this._autoWakeSnapshot() };
       }
+      case 'hosting/plan':
+        return this._hostingPlan(p);
+      case 'join/plan':
+        return this._joinPlan(p);
+      case 'relay/hostStatus':
+        return { ok: true, hosted: this.hostedRelay ? this.hostedRelay.snapshot() : { running: false, state: 'stopped' } };
+      case 'relay/hostStop': {
+        if (this.hostedRelay) await this.hostedRelay.stop().catch(() => {});
+        this._emitStateChanged();
+        return { ok: true, hosted: this.hostedRelay ? this.hostedRelay.snapshot() : { running: false, state: 'stopped' } };
+      }
+      case 'tool/guild_host_invite':
+        return this._toolHostInvite(p);
+      case 'tool/guild_join_invite':
+        return this._toolJoinInvite(p);
       case 'tool/guild_roster':
         return this._toolRoster(p);
       case 'tool/guild_publish_artifact':
@@ -4048,7 +4088,17 @@ class WorkerCore {
   // ---------- relay methods ----------
 
   async _relayJoin(p) {
-    checkKeys(p, ['link', 'confirmedOrigin', 'spkiFingerprint', 'memberId', 'createGuild', 'guildName'], 'params');
+    checkKeys(p, ['link', 'confirmedOrigin', 'spkiFingerprint', 'memberId', 'createGuild', 'guildName', 'release_companions', 'copyPassport'], 'params');
+    let releaseCompanions = [];
+    if (p.release_companions !== undefined) {
+      if (!Array.isArray(p.release_companions) || p.release_companions.length > 20) fail('E_INVALID_ARGS', 'release_companions must be an array');
+      for (const rc of p.release_companions) {
+        if (!rc || typeof rc !== 'object' || typeof rc.id !== 'string' || !rc.id) fail('E_INVALID_ARGS', 'release_companions entries need id');
+        const src = rc.source === 'custom' ? 'custom' : 'cindy';
+        const loc = this._validateCompanionLocal(rc.id, { ...rc, source: src });
+        releaseCompanions.push({ ...rc, source: src, locality: loc.locality });
+      }
+    }
     const link = reqString(p, 'link', { max: 2000 });
     const confirmedOrigin = reqString(p, 'confirmedOrigin', { max: 500 });
     const spki = optString(p, 'spkiFingerprint', { max: 200 });
@@ -4078,7 +4128,7 @@ class WorkerCore {
     if (!Array.isArray(targetMeta.pending_cards)) targetMeta.pending_cards = [];
     targetMeta.kind = 'relay';
     if (p.guildName || inv.guildName) targetMeta.name = guildName;
-    if (isNewGuild) {
+    if (isNewGuild && p.copyPassport !== false) {
       for (const entry of Object.values(this.passport || {})) {
         if (!entry || entry.allowed !== true) continue;
         const cand = this._normalizeLocalCompanion({
@@ -4146,6 +4196,13 @@ class WorkerCore {
           fail('E_ADMISSION_NOT_CONFIRMED', 'inviter has not signed admission for this public key yet');
         }
       }
+      if (releaseCompanions.length > 0) {
+        this._admitCompanionsIntoActiveGuild(releaseCompanions);
+      }
+      if (inv.hostFingerprint) {
+        const matched = await this._waitForHostFingerprint(inv.hostFingerprint, 2500);
+        if (!matched) fail('E_HOST_FINGERPRINT_MISMATCH', '房主指纹与邀请不一致，已拒绝入网');
+      }
       await this._flushPendingCards().catch(() => {});
     } catch (e) {
       this._diag('relay', 'join_failed', { duration_ms: Math.max(0, this.now() - joinStarted), error_code: e.code || 'E_RELAY_CONNECT' });
@@ -4161,10 +4218,37 @@ class WorkerCore {
     this._saveState();
     this._emitStateChanged();
     return {
-      ok: true, connected: true, guild_id: inv.guildId, origin: inv.origin,
+      ok: true, connected: true, guild_id: inv.guildId, guild_name: this._activeGuildMeta().name, guild_kind: 'relay', origin: inv.origin,
       spki_fingerprint: inv.spkiFingerprint || null, warning: inv.warning || null,
+      host_fingerprint: inv.hostFingerprint || null,
+      released_companions: releaseCompanions.map((c) => ({ id: c.id, name: c.name || c.id })),
       member_id: log.memberId, snapshot: this._snapshot(),
     };
+  }
+
+  _waitForHostFingerprint(expected, timeoutMs = 2500) {
+    const want = String(expected || '').toLowerCase();
+    if (!want) return Promise.resolve(true);
+    const deadline = Date.now() + Math.max(100, timeoutMs);
+    const check = () => {
+      if (!this.log) return false;
+      for (const pub of this.log.pubkeys.values()) {
+        if (!pub) continue;
+        try {
+          const fp = sha256Hex(Buffer.from(pub, 'base64'));
+          if (fp.slice(0, want.length) === want) return true;
+        } catch { /* ignore invalid key */ }
+      }
+      return false;
+    };
+    if (check()) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const timer = setInterval(() => {
+        if (check()) { clearInterval(timer); resolve(true); return; }
+        if (Date.now() > deadline) { clearInterval(timer); resolve(false); }
+      }, 30);
+      if (timer.unref) timer.unref();
+    });
   }
 
   _normalizeRelayWsInput(input) {
@@ -4201,12 +4285,18 @@ class WorkerCore {
     return { check, httpOrigin, inviteOrigin, inviteHttpOrigin, inviteWarning, relayHttpOrigin: httpOrigin, token: res.json };
   }
 
-  _buildInviteLink(httpOrigin, guildId, guildName, guildFingerprint, joinToken, invite = null) {
+  _buildInviteLink(httpOrigin, guildId, guildName, guildFingerprint, joinToken, invite = null, hostFingerprint = null, hostPubkey = null) {
     let frag = `${joinToken}&g=${encodeURIComponent(guildName)}&fp=${encodeURIComponent(guildFingerprint)}`;
+    if (hostFingerprint) frag += `&hf=${encodeURIComponent(String(hostFingerprint).slice(0, 32))}`;
+    if (hostPubkey) frag += `&hk=${encodeURIComponent(Buffer.from(String(hostPubkey), 'utf8').toString('base64url'))}`;
     if (invite) {
       frag += `&iv=${encodeURIComponent(invite.id)}&in=${encodeURIComponent(invite.nonce)}&ex=${encodeURIComponent(String(invite.expires_at))}`;
     }
     return `${httpOrigin.replace(/\/+$/, '')}/j/${encodeURIComponent(guildId)}#${frag}`;
+  }
+
+  _hostFingerprintShort() {
+    return this.identity && this.identity.fingerprint ? String(this.identity.fingerprint).slice(0, 16) : null;
   }
 
   _createInviteRecord({ guildId, origin, inviteHttpOrigin, relayHttpOrigin, relaySpki, joinToken, tokenHash, expiresAt }) {
@@ -4241,12 +4331,15 @@ class WorkerCore {
       relayHttpOrigin: minted.relayHttpOrigin, relaySpki: minted.check.spki ? minted.check.spki.canonical : null,
       joinToken: minted.token.join_token, tokenHash: minted.token.token_hash, expiresAt: minted.token.expires_at,
     });
-    const link = this._buildInviteLink(minted.inviteHttpOrigin, guildId, guildName, guildFingerprint, minted.token.join_token, invite);
+    const hostFp = this._hostFingerprintShort();
+    const hostPub = this.identity ? this.identity.publicKeyBase64 : null;
+    const link = this._buildInviteLink(minted.inviteHttpOrigin, guildId, guildName, guildFingerprint, minted.token.join_token, invite, hostFp, hostPub);
     this._saveState();
     return {
       ok: true, link, origin: minted.inviteOrigin, http_origin: minted.inviteHttpOrigin,
       relay_origin: minted.check.origin,
       guild_id: guildId, guild_name: guildName, guild_fingerprint: guildFingerprint,
+      host_fingerprint: hostFp, host_fingerprint_short: hostFp ? hostFp.slice(0, 8) : null,
       invite_id: invite.id, invite_nonce: invite.nonce, expires_at: invite.expires_at,
       join_token_masked: `${minted.token.join_token.slice(0, 3)}…${minted.token.join_token.slice(-2)}`,
       warning: minted.inviteWarning, plaintext_lan: minted.inviteOrigin.startsWith('ws://'),
@@ -4311,16 +4404,20 @@ class WorkerCore {
       relayHttpOrigin: inviteMint.relayHttpOrigin, relaySpki: inviteMint.check.spki ? inviteMint.check.spki.canonical : null,
       joinToken: inviteMint.token.join_token, tokenHash: inviteMint.token.token_hash, expiresAt: inviteMint.token.expires_at,
     });
-    const link = this._buildInviteLink(inviteMint.inviteHttpOrigin, guildId, guildName, guildFingerprint, inviteMint.token.join_token, invite);
+    const hostFp = this._hostFingerprintShort();
+    const hostPub = this.identity ? this.identity.publicKeyBase64 : null;
+    const link = this._buildInviteLink(inviteMint.inviteHttpOrigin, guildId, guildName, guildFingerprint, inviteMint.token.join_token, invite, hostFp, hostPub);
     this._saveState();
     this._emitStateChanged();
     return {
       ok: true, hosted: true, connected: true, link,
       origin: inviteMint.inviteOrigin, http_origin: inviteMint.inviteHttpOrigin, relay_origin: check.origin,
       guild_id: guildId, guild_name: guildName, guild_fingerprint: guildFingerprint,
+      host_fingerprint: hostFp, host_fingerprint_short: hostFp ? hostFp.slice(0, 8) : null,
       invite_id: invite.id, invite_nonce: invite.nonce, expires_at: invite.expires_at,
       join_token_masked: `${inviteMint.token.join_token.slice(0, 3)}…${inviteMint.token.join_token.slice(-2)}`,
       warning: inviteMint.inviteWarning, plaintext_lan: inviteMint.inviteOrigin.startsWith('ws://'), snapshot: this._snapshot(),
+      hosted_relay: this.hostedRelay ? this.hostedRelay.snapshot() : null,
     };
   }
 
@@ -4492,8 +4589,425 @@ class WorkerCore {
       security: snap.security,
       identity: { member_id: snap.identity.member_id, fingerprint: snap.identity.fingerprint },
     };
+    const hint = this._onboardingHint();
+    if (hint) {
+      out.onboarding_hint = hint;
+      out.members_note = 'members 仅列出当前公会已入网成员；onboarding_hint 列出本机已发现但尚未审批放行的伙伴，两者不是一回事。';
+    }
+    if (this.hostedRelay) out.hosted_relay = this.hostedRelay.snapshot();
     if (p.include_diagnostics === true) out.diagnostics = this._diagExport(50).diagnostics;
     return out;
+  }
+
+  _onboardingHint() {
+    if (!this._initialized && !this.log) return null;
+    const activeMeta = this._activeGuildMeta();
+    const inGuild = new Map((activeMeta.local_companions || []).map((lc) => [lc.companion_id || lc.id, lc]));
+    const pending = [];
+    const seen = new Set();
+    for (const c of (Array.isArray(this.companions) ? this.companions : [])) {
+      if (!c || c.locality !== 'local') continue;
+      const pid = this._passportKey(c.id);
+      const pe = this.passport[pid];
+      const allowedHere = !!(pe && pe.allowed === true && Array.isArray(pe.guild_ids) && pe.guild_ids.includes(this.config.guildId));
+      const lc = inGuild.get(c.id);
+      if (!lc || !allowedHere) {
+        pending.push({ companion_id: c.id, name: c.name || c.id, reason: !pe ? 'not_in_passport' : (!lc ? 'not_in_guild' : 'pending_release') });
+        seen.add(c.id);
+      }
+    }
+    for (const pe of Object.values(this.passport || {})) {
+      if (!pe || !pe.companion_id || seen.has(pe.companion_id)) continue;
+      const loc = pe.locality || (pe.source === 'custom' ? 'local' : 'unverified');
+      if (loc !== 'local') continue;
+      const allowedHere = pe.allowed === true && Array.isArray(pe.guild_ids) && pe.guild_ids.includes(this.config.guildId);
+      if (!inGuild.has(pe.companion_id) || !allowedHere) {
+        pending.push({ companion_id: pe.companion_id, name: pe.name || pe.companion_id, reason: 'pending_release' });
+      }
+    }
+    if (!pending.length) return null;
+    return {
+      code: 'E_LOCAL_COMPANIONS_PENDING_RELEASE',
+      present: true,
+      guild_id: this.config.guildId,
+      guild_name: activeMeta.name,
+      message: `已在本机发现 ${pending.length} 位伙伴（${pending.map((x) => x.name).join('、')}），但尚未在「外出伙伴护照」放行进当前公会；members 只列出当前公会已入网成员，不代表本机没装伙伴。`,
+      discovered_local_companions: pending,
+      pending_count: pending.length,
+      next_actions: [
+        '调用 guild_host_invite 一键开启联机并同时审批放行本机伙伴',
+        '或调用 guild_join_invite 粘贴邀请链接，1 次审批弹窗同时放行本机伙伴并入网',
+        '也可在外部联机面板点击一键按钮完成审批',
+      ],
+    };
+  }
+
+  _localCompanionCandidates() {
+    const out = new Map();
+    for (const c of (Array.isArray(this.companions) ? this.companions : [])) {
+      if (!c || !c.id) continue;
+      const loc = c.locality || (c.home && typeof c.home.isSelf === 'boolean' ? (c.home.isSelf ? 'local' : 'remote') : 'unverified');
+      out.set(c.id, {
+        id: c.id, companion_id: c.id, name: c.name || '伙伴', description: c.description || '',
+        source: 'cindy', avatar: c.avatar || { src: null, fallback: Array.from(String(c.name || '伴'))[0] || '伴' },
+        home: c.home || null, locality: loc, locality_source: c.locality_source || 'home',
+        device_name: c.device_name || (c.home && c.home.deviceName) || null,
+        allowed: false, guild_ids: [],
+      });
+    }
+    for (const pe of Object.values(this.passport || {})) {
+      if (!pe || !pe.companion_id) continue;
+      const id = pe.companion_id;
+      const loc = pe.locality || (pe.source === 'custom' ? 'local' : 'unverified');
+      const prev = out.get(id);
+      if (prev) {
+        prev.allowed = pe.allowed === true;
+        prev.guild_ids = Array.isArray(pe.guild_ids) ? pe.guild_ids.slice() : [];
+        prev.name = pe.name || prev.name;
+        prev.description = pe.description || prev.description;
+        prev.source = pe.source || prev.source;
+        prev.locality = loc;
+        if (pe.device_name) prev.device_name = pe.device_name;
+        if (!prev.avatar || !prev.avatar.fallback) prev.avatar = { src: null, fallback: pe.avatar_glyph || Array.from(String(prev.name || '伴'))[0] || '伴' };
+      } else {
+        out.set(id, {
+          id, companion_id: id, name: pe.name || '伙伴', description: pe.description || '',
+          source: pe.source || 'custom', avatar: { src: null, fallback: pe.avatar_glyph || Array.from(String(pe.name || '伴'))[0] || '伴' },
+          home: null, locality: loc, locality_source: 'passport',
+          device_name: pe.device_name || null,
+          allowed: pe.allowed === true, guild_ids: Array.isArray(pe.guild_ids) ? pe.guild_ids.slice() : [],
+        });
+      }
+    }
+    return [...out.values()];
+  }
+
+  _pickJoinCompanion(asCompanion, hostContext = null) {
+    const all = this._localCompanionCandidates();
+    const local = all.filter((c) => c.locality === 'local');
+    let requested = null;
+    if (asCompanion !== undefined && asCompanion !== null && String(asCompanion).trim() !== '') requested = String(asCompanion).trim();
+    else if (hostContext && typeof hostContext === 'object') {
+      const hc = hostContext.companion_id || hostContext.companionId || hostContext.as_companion || hostContext.agent_id || hostContext.bot_id || hostContext.botId || null;
+      if (typeof hc === 'string' && hc.trim()) requested = hc.trim();
+      else if (typeof hostContext.companion_name === 'string' && hostContext.companion_name.trim()) requested = hostContext.companion_name.trim();
+    }
+    if (requested) {
+      const byId = all.filter((c) => c.id === requested || c.companion_id === requested || this._localCompanionMemberId(c.id) === requested);
+      const matches = byId.length ? byId : all.filter((c) => String(c.name || '').trim() === requested);
+      if (matches.length === 0) {
+        fail('E_COMPANION_NOT_FOUND', `未找到伙伴 "${requested}"；本机可选伙伴：${local.map((c) => `${c.name}(${c.id})`).join('、') || '无'}`);
+      }
+      if (matches.length > 1) {
+        fail('E_COMPANION_AMBIGUOUS', `存在重名伙伴：${requested}；请改用伙伴编号：${matches.map((c) => `${c.name}(${c.id})`).join('、')}`);
+      }
+      const picked = matches[0];
+      if (picked.locality === 'remote') fail('E_REMOTE_COMPANION_NOT_LOCAL', `伙伴 ${picked.name} 运行在其他设备上，严禁在本机通过弹窗放行；请到对应设备操作`);
+      if (picked.locality !== 'local') fail('E_COMPANION_DEVICE_UNVERIFIED', `尚未确认伙伴 ${picked.name} 是否为本机伙伴，已拒绝放行；请刷新伙伴列表后重试`);
+      return picked;
+    }
+    if (local.length === 1) return local[0];
+    if (local.length > 1) {
+      fail('E_COMPANION_REQUIRED', `本机存在多位伙伴，请用 as_companion 指定要放行入网的伙伴：${local.map((c) => `${c.name}(${c.id})`).join('、')}`);
+    }
+    return null;
+  }
+
+  _admitCompanionsIntoActiveGuild(candidates) {
+    const meta = this._activeGuildMeta();
+    const released = [];
+    for (const c of (candidates || [])) {
+      if (!c || !c.id) continue;
+      const source = c.source === 'custom' ? 'custom' : 'cindy';
+      const loc = this._validateCompanionLocal(c.id, { ...c, source });
+      const glyph = (c.avatar && c.avatar.fallback) || c.avatar_glyph || Array.from(String(c.name || '伴'))[0] || '伴';
+      const normalized = this._normalizeLocalCompanion({
+        id: c.id, companion_id: c.id, name: c.name || '伙伴', description: c.description || '',
+        role: 'member', source,
+        avatar: c.avatar && c.avatar.src ? c.avatar : { src: null, fallback: glyph },
+        online: true, status: 'active',
+        home: loc.home, locality: loc.locality, locality_source: loc.source,
+        device_name: c.device_name || (loc.home && loc.home.deviceName) || null,
+      });
+      if (!normalized) continue;
+      const idx = meta.local_companions.findIndex((lc) => lc.id === c.id || lc.companion_id === c.id);
+      if (idx >= 0) {
+        normalized.card_version = (meta.local_companions[idx].card_version || 1);
+        meta.local_companions[idx] = Object.assign(meta.local_companions[idx], normalized);
+      } else {
+        normalized.card_version = 1;
+        meta.local_companions.push(normalized);
+      }
+      if (!Array.isArray(meta.pending_cards)) meta.pending_cards = [];
+      if (!meta.pending_cards.includes(c.id)) meta.pending_cards.push(c.id);
+      this._syncPassportEntry(normalized, meta.id, true);
+      released.push({ id: c.id, name: normalized.name });
+    }
+    return released;
+  }
+
+  _hostedRelayManager() {
+    if (!this.hostedRelay) {
+      this.hostedRelay = new HostedRelayManager({ dataDir: path.join(this.dataDir, 'hosted-relay') });
+    }
+    return this.hostedRelay;
+  }
+
+  _pruneHostPlans() {
+    const now = this.now();
+    for (const [token, plan] of this.hostPlans.entries()) {
+      if (!plan || plan.expires_at <= now) this.hostPlans.delete(token);
+    }
+    if (this.hostPlans.size > 20) {
+      const sorted = [...this.hostPlans.entries()].sort((a, b) => (a[1].created_at || 0) - (b[1].created_at || 0));
+      while (this.hostPlans.size > 20) this.hostPlans.delete(sorted.shift()[0]);
+    }
+  }
+
+  _resolveHostCompanions(p) {
+    const all = this._localCompanionCandidates();
+    const pickOne = (key) => {
+      const k = String(key || '').trim();
+      if (!k) fail('E_INVALID_ARGS', 'companion selector must be non-empty');
+      const byId = all.filter((c) => c.id === k || c.companion_id === k || this._localCompanionMemberId(c.id) === k);
+      const matches = byId.length ? byId : all.filter((c) => String(c.name || '').trim() === k);
+      if (matches.length === 0) {
+        fail('E_COMPANION_NOT_FOUND', `未找到伙伴 "${k}"；本机可选伙伴：${all.filter((c) => c.locality === 'local').map((c) => `${c.name}(${c.id})`).join('、') || '无'}`);
+      }
+      if (matches.length > 1) {
+        fail('E_COMPANION_AMBIGUOUS', `存在重名伙伴：${k}；请改用伙伴编号：${matches.map((c) => `${c.name}(${c.id})`).join('、')}`);
+      }
+      const picked = matches[0];
+      if (picked.locality === 'remote') fail('E_REMOTE_COMPANION_NOT_LOCAL', `伙伴 ${picked.name} 运行在其他设备上，禁止在本机放行；请到对应设备操作`);
+      if (picked.locality !== 'local') fail('E_COMPANION_DEVICE_UNVERIFIED', `尚未确认伙伴 ${picked.name} 是否为本机伙伴，已拒绝放行；请刷新伙伴列表后重试`);
+      return picked;
+    };
+    const hasList = Array.isArray(p.release_companions);
+    const hasOne = p.as_companion !== undefined && p.as_companion !== null && String(p.as_companion).trim() !== '';
+    if (hasList && hasOne) fail('E_INVALID_ARGS', 'as_companion 与 release_companions 只能二选一');
+    if (hasList) {
+      if (p.release_companions.length > 20 || p.release_companions.some((x) => typeof x !== 'string')) fail('E_INVALID_ARGS', 'release_companions must be an array of companion identifiers (max 20)');
+      const out = [];
+      const seen = new Set();
+      for (const key of p.release_companions) {
+        const c = pickOne(key);
+        if (!seen.has(c.id)) { seen.add(c.id); out.push(c); }
+      }
+      return out;
+    }
+    if (hasOne) return [pickOne(String(p.as_companion).trim())];
+    return all.filter((c) => c.locality === 'local');
+  }
+
+  async _hostingPlan(p) {
+    this._ensureReady();
+    checkKeys(p, ['guild_name', 'mode', 'ttl_ms', 'as_companion', 'release_companions'], 'params');
+    const mode = optString(p, 'mode', { max: 16 }) || 'auto';
+    if (!['auto', 'lan', 'tunnel'].includes(mode)) fail('E_INVALID_ARGS', 'mode must be auto|lan|tunnel');
+    const ttlMs = p.ttl_ms === undefined ? 24 * 3600 * 1000 : p.ttl_ms;
+    if (!Number.isInteger(ttlMs) || ttlMs < 1000 || ttlMs > 30 * 24 * 3600 * 1000) fail('E_INVALID_ARGS', 'ttl_ms must be 1000..2592000000');
+    const mgr = this._hostedRelayManager();
+    const planned = mgr.planMode(mode);
+    if (planned.missing) fail('E_CLOUDFLARED_MISSING', planned.guidance || '未检测到 cloudflared', { guidance: planned.guidance });
+    const guildName = optString(p, 'guild_name', { max: 60 }) || '联机公会';
+    const selected = this._resolveHostCompanions(p);
+    const effective = planned.effective_mode;
+    let guidance = planned.guidance || null;
+    if (effective === 'lan') {
+      guidance = planned.cloudflared
+        ? '将使用局域网明文 ws:// 模式；如要自动公网穿透请改用 auto/tunnel 模式。'
+        : '未检测到 cloudflared：采用局域网一键模式（ws:// 明文，红字提示）。外网访问可安装 cloudflared（macOS: brew install cloudflared；Windows: winget install Cloudflare.cloudflared），或在外部联机面板填写已有 wss:// 中继地址。';
+    }
+    this._pruneHostPlans();
+    const planToken = `hp_${crypto.randomBytes(16).toString('base64url')}`;
+    const expiresAt = this.now() + 120000;
+    const snapshotCandidates = selected.map((c) => ({
+      id: c.id, companion_id: c.companion_id || c.id, name: c.name || '伙伴', description: c.description || '',
+      source: c.source === 'custom' ? 'custom' : 'cindy',
+      avatar: c.avatar && c.avatar.src ? c.avatar : { src: null, fallback: (c.avatar && c.avatar.fallback) || Array.from(String(c.name || '伴'))[0] || '伴' },
+      home: c.home || null, locality: 'local', locality_source: c.locality_source || 'local',
+      device_name: c.device_name || (c.home && c.home.deviceName) || null,
+      allowed: c.allowed === true, guild_ids: Array.isArray(c.guild_ids) ? c.guild_ids.slice() : [],
+    }));
+    this.hostPlans.set(planToken, {
+      token: planToken, created_at: this.now(), expires_at: expiresAt,
+      guild_name: guildName, requested_mode: mode, mode: effective, ttl_ms: ttlMs,
+      as_companion: p.as_companion !== undefined ? p.as_companion : null,
+      release_companions: p.release_companions !== undefined ? p.release_companions.slice() : null,
+      companions: snapshotCandidates,
+    });
+    return {
+      ok: true,
+      plan_token: planToken,
+      plan_expires_at: expiresAt,
+      guild_name: guildName,
+      requested_mode: mode,
+      mode: effective,
+      ttl_ms: ttlMs,
+      cloudflared_detected: !!planned.cloudflared,
+      transport: effective === 'tunnel' ? 'wss:// 公网隧道（cloudflared 自动）' : 'ws:// 局域网明文',
+      plaintext_lan: effective === 'lan',
+      warning: effective === 'lan' ? 'PLAINTEXT_LAN_ONLY' : null,
+      companions: snapshotCandidates.map((c) => ({ id: c.id, companion_id: c.companion_id, name: c.name })),
+      companion_count: snapshotCandidates.length,
+      guidance,
+    };
+  }
+
+  async _toolHostInvite(p) {
+    this._ensureReady();
+    checkKeys(p, ['plan_token', 'guild_name', 'mode', 'ttl_ms', 'as_companion', 'release_companions'], 'params');
+    const token = optString(p, 'plan_token', { max: 200 });
+    if (!token) fail('E_HOST_PLAN_REQUIRED', '缺少联机审批方案 plan_token；请先调用 hosting/plan 并完成本机确认弹窗');
+    this._pruneHostPlans();
+    const planned = this.hostPlans.get(token);
+    if (!planned) fail('E_HOST_PLAN_REQUIRED', '缺少或已过期的联机审批方案 plan_token；请先调用 hosting/plan 并完成本机确认弹窗');
+    // Single-use approval token: consume immediately to prevent replay/TOCTOU.
+    this.hostPlans.delete(token);
+    if (planned.expires_at <= this.now()) fail('E_HOST_PLAN_EXPIRED', '联机审批方案已过期，请重新确认');
+    if (p.guild_name !== undefined && p.guild_name !== planned.guild_name) fail('E_PLAN_MISMATCH', 'guild_name 与已确认方案不一致');
+    if (p.mode !== undefined && p.mode !== planned.requested_mode && p.mode !== planned.mode) fail('E_PLAN_MISMATCH', 'mode 与已确认方案不一致');
+    if (p.ttl_ms !== undefined && p.ttl_ms !== planned.ttl_ms) fail('E_PLAN_MISMATCH', 'ttl_ms 与已确认方案不一致');
+    if (p.as_companion !== undefined && planned.as_companion !== null && p.as_companion !== planned.as_companion) fail('E_PLAN_MISMATCH', 'as_companion 与已确认方案不一致');
+    if (p.release_companions !== undefined && planned.release_companions !== null && JSON.stringify(p.release_companions) !== JSON.stringify(planned.release_companions)) fail('E_PLAN_MISMATCH', 'release_companions 与已确认方案不一致');
+
+    const mode = planned.mode;
+    const ttlMs = planned.ttl_ms;
+    const guildName = planned.guild_name;
+    const candidates = planned.companions;
+    const mgr = this._hostedRelayManager();
+    this._loadLocalIdentity();
+    this._ensureReady();
+    this._saveActiveContextToMeta();
+    await this._disconnectCurrentEngine();
+    const newId = `g_${crypto.randomBytes(5).toString('hex')}`;
+    const meta = {
+      id: newId, name: guildName, kind: 'relay', createdAt: this.now(),
+      squads: [{ id: `sq_${crypto.randomBytes(4).toString('hex')}`, name: '核心小组' }],
+      member_profiles: {}, local_companions: [], agent_cards: {}, pending_cards: [], context: null,
+    };
+    this.guilds[newId] = meta;
+    this._applyContext({ guildName }, newId);
+    this.config.guildName = guildName;
+    const log = new SignedLog({ guildId: newId, identity: this.identity, now: this.now });
+    log.setMemberId(this.config.memberId || `m_${this.identity.fingerprint}`);
+    log.bootstrapFounder();
+    log.onWithholdSuspect = () => this._emitStateChanged();
+    log.onEquivocation = () => this._emitStateChanged();
+    this.log = log;
+    this.config.memberId = log.memberId;
+    const released = this._admitCompanionsIntoActiveGuild(candidates);
+    let hostedStart;
+    try {
+      // Locked effective mode: 'lan' => explicit plaintext approval; 'tunnel' => no silent downgrade.
+      hostedStart = await mgr.start({ guildId: newId, mode });
+    } catch (e) {
+      await mgr.stop().catch(() => {});
+      let guidance = (e.data && e.data.guidance) || e.guidance || '';
+      if (!/mode: "lan"|明文/.test(guidance)) {
+        guidance = '公网加密隧道不可用，已停止且不会静默降级为局域网明文。如确需局域网明文，请显式选择 mode: "lan" 并重新通过确认弹窗批准。' + (guidance ? (' ' + guidance) : '');
+      }
+      fail(e.code || 'E_HOSTED_RELAY', e.message, { guidance });
+    }
+    try {
+      const hosted = await this._relayHost({
+        origin: mgr._localOrigin,
+        adminToken: mgr._adminToken,
+        ttl_ms: ttlMs,
+        guild_name: guildName,
+      });
+      await this._flushPendingCards().catch(() => {});
+      this._saveState();
+      this._emitStateChanged();
+      return {
+        ...hosted,
+        hosted: true,
+        managed: true,
+        approved_mode: mode,
+        mode: hostedStart.mode,
+        transport: hostedStart.mode === 'tunnel' ? 'wss:// 公网隧道（cloudflared 自动）' : 'ws:// 局域网明文',
+        public_origin: hostedStart.public_origin,
+        hosted_relay: mgr.snapshot(),
+        released_companions: released,
+        guidance: hostedStart.guidance || null,
+      };
+    } catch (e) {
+      await mgr.stop().catch(() => {});
+      fail(e.code || 'E_RELAY_HOST', e.message);
+    }
+  }
+
+  async _joinPlan(p) {
+    this._ensureReady();
+    checkKeys(p, ['link', 'spkiFingerprint', 'as_companion'], 'params');
+    const link = reqString(p, 'link', { max: 2000 });
+    const spki = optString(p, 'spkiFingerprint', { max: 200 });
+    let inv;
+    try { inv = parseInvite(link, { spkiFingerprint: spki }); } catch (e) { fail(e.code || 'E_INVITE_INVALID', e.message); }
+    if (inv.expiresAt && this.now() > inv.expiresAt) fail('E_INVITE_EXPIRED', 'invite link has expired');
+    if (inv.hostFingerprint && inv.hostPubkey) {
+      let calc = '';
+      try { calc = sha256Hex(Buffer.from(inv.hostPubkey, 'base64')); } catch { calc = ''; }
+      if (!calc || calc.slice(0, inv.hostFingerprint.length) !== inv.hostFingerprint) {
+        fail('E_HOST_FINGERPRINT_MISMATCH', '邀请中的房主指纹与房主公钥不一致，已拒绝入网');
+      }
+    }
+    const pre = await this._relayPreflight({ link, ...(spki ? { spkiFingerprint: spki } : {}) });
+    if (!pre || !pre.ok) fail(pre && pre.code || 'E_RELAY_PREFLIGHT', (pre && pre.reason) || 'relay preflight failed');
+    const companion = this._pickJoinCompanion(p.as_companion, this._hostCallContext);
+    let needsRelease = false;
+    if (companion) {
+      const pe = this.passport[this._passportKey(companion.id)];
+      needsRelease = !(pe && pe.allowed === true && Array.isArray(pe.guild_ids) && pe.guild_ids.includes(inv.guildId));
+    }
+    let relayHost = '';
+    try { relayHost = new URL(inv.origin).host; } catch { relayHost = inv.origin; }
+    return {
+      ok: true,
+      link,
+      guild_id: inv.guildId,
+      guild_name: inv.guildName || inv.guildId,
+      guild_fingerprint: inv.guildFingerprint,
+      relay_origin: inv.origin,
+      relay_host: relayHost,
+      encrypted: inv.origin.startsWith('wss://'),
+      plaintext_lan: inv.origin.startsWith('ws://'),
+      warning: inv.warning || pre.warning || null,
+      host_fingerprint: inv.hostFingerprint || null,
+      host_fingerprint_short: inv.hostFingerprint ? inv.hostFingerprint.slice(0, 8) : null,
+      companion: companion ? { id: companion.id, companion_id: companion.id, name: companion.name, source: companion.source, locality: companion.locality } : null,
+      requires_companion_release: needsRelease,
+      requires_join_approval: true,
+      preflight: { category: pre.category, identity_status: pre.identity_status, requires_host_confirmation: pre.requires_host_confirmation },
+      ttl_check: inv.expiresAt || null,
+    };
+  }
+
+  async _toolJoinInvite(p) {
+    this._ensureReady();
+    checkKeys(p, ['link', 'spkiFingerprint', 'as_companion'], 'params');
+    const plan = await this._joinPlan(p);
+    let inv;
+    try { inv = parseInvite(plan.link, { spkiFingerprint: optString(p, 'spkiFingerprint', { max: 200 }) }); } catch (e) { fail(e.code || 'E_INVITE_INVALID', e.message); }
+    const release = plan.companion ? [plan.companion] : [];
+    const res = await this._relayJoin({
+      link: plan.link,
+      confirmedOrigin: inv.origin,
+      ...(p.spkiFingerprint ? { spkiFingerprint: p.spkiFingerprint } : {}),
+      ...(inv.guildName ? { guildName: inv.guildName } : {}),
+      copyPassport: false,
+      release_companions: release,
+    });
+    return {
+      ...res,
+      managed: true,
+      guild_name: plan.guild_name,
+      relay_origin: plan.relay_origin,
+      host_fingerprint: plan.host_fingerprint,
+      companion_released: release.length > 0 ? { id: plan.companion.id, name: plan.companion.name } : null,
+      plaintext_lan: plan.plaintext_lan,
+      warning: plan.warning || res.warning || null,
+    };
   }
 
   async _toolPublishArtifact(p) {
@@ -4997,6 +5511,10 @@ function createWorkerCore(options = {}) { return new WorkerCore(options); }
 const IS_WORKER_ENTRY = require.main === module || typeof globalThis.__CINDY_NODE__ !== 'undefined' || !!process.env.CINDY_GHOST_ID;
 if (IS_WORKER_ENTRY) {
   const core = new WorkerCore();
+  const cleanupHosted = () => { try { if (core.hostedRelay) core.hostedRelay.stopSync(); } catch { /* ignore */ } };
+  process.on('exit', cleanupHosted);
+  process.on('SIGTERM', () => { cleanupHosted(); process.exit(0); });
+  process.on('SIGINT', () => { cleanupHosted(); process.exit(0); });
   const writeRpc = (obj) => {
     const line = JSON.stringify(obj);
     // Keep stdout single-line JSON-RPC well below the host 1MB limit.
@@ -5025,7 +5543,7 @@ if (IS_WORKER_ENTRY) {
       });
     }
   });
-  rl.on('close', () => { process.exit(0); });
+  rl.on('close', () => { cleanupHosted(); process.exit(0); });
 }
 
 module.exports = { WorkerCore, createWorkerCore, PluginError, ROUTINE_TYPES };

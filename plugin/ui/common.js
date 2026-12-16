@@ -56,6 +56,10 @@
       }
       if (msg.type === 'worker-error') {
         errorListeners.forEach(function (fn) { try { fn(msg.message); } catch (e) { /* ignore */ } });
+        return;
+      }
+      if (msg.type === 'confirm-fallback') {
+        try { showToast(msg.message || (isZh() ? '本机确认弹窗不可用，已暂停且未做任何更改' : 'Native confirmation unavailable; nothing changed')); } catch (e) { /* ignore */ }
       }
     };
   }

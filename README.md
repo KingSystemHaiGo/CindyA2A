@@ -6,9 +6,18 @@ CindyA2A（伙伴公会）是一个面向 Cindy 宿主的去中心化多 Agent �
 
 ## 安装方法
 
-1. 从 [Releases](https://github.com/KingSystemHaiGo/CindyA2A/releases) 下载 `cindy-a2a-2.6.1.cindy`。
+1. 从 [Releases](https://github.com/KingSystemHaiGo/CindyA2A/releases) 下载 `cindy-a2a-2.7.0.cindy`。
 2. 在 Cindy 桌面端插件页导入/安装该 `.cindy` 包（本地开发也可用 Forge `ghost_forge_install` 从 `plugin/` 目录原位更新本地实例 `_ns__local__cindy-a2a`）。
 3. 首次打开插件主界面，按空状态三步引导「放行伙伴 → 选公会 → 一键试跑主题」；设置页可改名对外所属署名并进入「管理外出伙伴护照 →」。
+
+## v2.7.0 零服务器一键联机
+
+- 伙伴代办 `guild_host_invite` / `guild_join_invite`，人类只需在原生确认弹窗点一次同意。
+- 插件 Worker 内置托管中继（`127.0.0.1` 随机端口），检测到 `cloudflared` 自动建立 `wss://*.trycloudflare.com` 隧道；未检测到时回退局域网 `ws://` 并红字明文提示与安装指引；也保留手工 `wss://` 中继配置。
+- 随包 `manual/getting-started/MANUAL.md` 一页手册覆盖全部工具、审批流、协作闭环与 `as_companion` 规则。
+- 批准后的托管方式与放行伙伴名单由一次性 `plan_token` 锁定：隧道启动失败直接失败并引导显式改选 `mode: "lan"` 重新确认，绝不静默降级为明文；托管中继数据落在 Worker 私有数据目录。
+- 原生弹窗不可用（`UNAVAILABLE`/`BUSY`/超时等）时进入主界面顶部可见的「待审批」列表，可一键批准或拒绝，并在批准前复核方案摘要。
+- `guild_roster` 在发现本机伙伴但尚未放行时返回 `onboarding_hint`，区分「本机已发现待放行」与「当前公会成员」；`auto_wake.ready` 与 `diagnostics.wake.ready` 统一为单一真源计算。
 
 ## 运行与测试
 
@@ -57,7 +66,7 @@ node relay/relay.js --host 127.0.0.1 --port 8787 --public-origin wss://relay.exa
 ## 隐私与发布
 
 - `.gitignore` 忽略 `*.cindy`、`.relay-data/` 等本地构建/运行数据；发布仓库不包含旧版 `.cindy`、真实 token、本机用户名绝对路径或运行数据目录。
-- 测试夹具只包含随仓库的测试证书 fixture，不包含生产私钥；插件打包产物为 `plugin/cindy-a2a-2.6.1.cindy`，GitHub Release 附件同文件。
+- 测试夹具只包含随仓库的测试证书 fixture，不包含生产私钥；插件打包产物为 `plugin/cindy-a2a-2.7.0.cindy`，GitHub Release 附件同文件。
 
 ## License
 

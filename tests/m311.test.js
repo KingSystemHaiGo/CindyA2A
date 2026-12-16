@@ -153,7 +153,7 @@ test('v2.6 diagnostics: worker redacted ring log with rotation, roster include_d
     const vmh = createMainVm(worker);
     await wait(350);
     const pack = await vmh.uiRequest('diag/export', {});
-    assert.equal(pack.app_version, '2.6.1');
+    assert.equal(pack.app_version, '2.7.0');
     assert.ok(pack.host && typeof pack.host.capabilities === 'object');
     assert.ok(Array.isArray(pack.recent_traces) && pack.recent_traces.length <= 50);
     assert.ok(Array.isArray(pack.main_recent));
@@ -286,15 +286,15 @@ test('v2.6 publication privacy & diagnostics static gate: no local absolute path
   assert.equal(hits.some((h) => h.includes('local-path') || h.includes('real-looking')), false, `privacy scan hits:\n${hits.join('\n')}`);
   const gitignore = fs.readFileSync(path.join(ROOT, '.gitignore'), 'utf8');
   assert.ok(gitignore.includes('*.cindy'), '.cindy build artifacts ignored by git');
-  const oldBuilds = fs.readdirSync(PLUGIN_DIR).filter((n) => /^cindy-a2a-.*\.cindy$/.test(n) && n !== 'cindy-a2a-2.6.1.cindy');
-  assert.deepEqual(oldBuilds, [], 'old .cindy builds cleaned; only 2.6.1 artifact may remain');
+  const oldBuilds = fs.readdirSync(PLUGIN_DIR).filter((n) => /^cindy-a2a-.*\.cindy$/.test(n) && n !== 'cindy-a2a-2.7.0.cindy');
+  assert.deepEqual(oldBuilds, [], 'old .cindy builds cleaned; only 2.7.0 artifact may remain');
   const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
   assert.ok(readme.includes('https://github.com/KingSystemHaiGo/CindyA2A'));
   assert.ok(/安装/.test(readme) && /relay\/relay\.js/.test(readme) && /诊断/.test(readme) && /debug\.log\.jsonl/.test(readme) && /admin\/diag/.test(readme));
   const guide = fs.readFileSync(path.join(ROOT, 'docs', 'multi-peer-guide.md'), 'utf8');
   assert.ok(/诊断/.test(guide) && /admin\/diag|debug\.log\.jsonl/.test(guide));
   const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, 'ghost.json'), 'utf8'));
-  assert.equal(manifest.version, '2.6.1');
+  assert.equal(manifest.version, '2.7.0');
   const rosterTool = manifest.tools.find((t) => t.name === 'guild_roster');
   assert.ok(rosterTool.parameters.properties.include_diagnostics);
   const mainHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'main.html'), 'utf8');

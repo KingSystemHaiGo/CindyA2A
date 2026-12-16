@@ -34,6 +34,8 @@ function parseInvite(link, opts = {}) {
   let inviteFingerprint = null;
   let inviteId = null;
   let inviteNonce = null;
+  let hostFingerprint = null;
+  let hostPubkey = null;
   let expiresAt = null;
   for (const part of fragParts.slice(1)) {
     const idx = part.indexOf('=');
@@ -45,6 +47,13 @@ function parseInvite(link, opts = {}) {
     else if (k === 'fp') inviteFingerprint = v.slice(0, 160) || null;
     else if (k === 'iv') inviteId = v.slice(0, 120) || null;
     else if (k === 'in') inviteNonce = v.slice(0, 200) || null;
+    else if (k === 'hf') hostFingerprint = /^[a-f0-9]{8,64}$/i.test(v) ? v.toLowerCase() : null;
+    else if (k === 'hk') {
+      try {
+        const decoded = Buffer.from(v, 'base64url').toString('utf8');
+        if (/^[A-Za-z0-9+/=]{20,}$/.test(decoded)) hostPubkey = decoded;
+      } catch { hostPubkey = null; }
+    }
     else if (k === 'ex') { const n = Number(v); if (Number.isFinite(n) && n > 0) expiresAt = n; }
   }
   const origin = `${scheme}//${u.host}`;
@@ -58,6 +67,8 @@ function parseInvite(link, opts = {}) {
     guildName: inviteGuildName,
     inviteId,
     inviteNonce,
+    hostFingerprint,
+    hostPubkey,
     expiresAt,
     joinToken,
     spkiFingerprint: check.spki ? check.spki.canonical : null,
