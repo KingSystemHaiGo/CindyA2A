@@ -450,9 +450,16 @@ function createRelay(options = {}) {
     }
   }
 
+  function safeTokenEqual(a, b) {
+    if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
+    const ha = crypto.createHash('sha256').update(a, 'utf8').digest();
+    const hb = crypto.createHash('sha256').update(b, 'utf8').digest();
+    return crypto.timingSafeEqual(ha, hb);
+  }
+
   function handleAdmin(req, res, body) {
     const auth = req.headers['x-admin-token'];
-    if (!auth || auth !== opts.adminToken) {
+    if (!safeTokenEqual(auth, opts.adminToken)) {
       res.writeHead(403, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ ok: false, error: 'E_ADMIN_FORBIDDEN' }));
       return;
@@ -501,7 +508,6 @@ function createRelay(options = {}) {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({
         ok: true, guild_id: opts.guildId, uptime_ms: opts.now() - startedAt,
-        streams: streams.size, clients: [...clients].filter((c) => c.authed).length,
         public_origin: opts.publicOrigin || null,
       }));
       return;

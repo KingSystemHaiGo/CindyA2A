@@ -76,7 +76,8 @@ test('real relay: /healthz works, token is hash-only, two nodes exchange signed 
     const health = await (await fetch(`http://127.0.0.1:${g.server.addr.port}/healthz`)).json();
     assert.equal(health.ok, true);
     assert.equal(health.guild_id, g.guildId);
-    assert.equal(health.clients, 2);
+    assert.equal(Object.prototype.hasOwnProperty.call(health, 'clients'), false, 'public /healthz must not expose internal client count');
+    assert.equal(Object.prototype.hasOwnProperty.call(health, 'streams'), false, 'public /healthz must not expose internal stream count');
     // Join token stored only as hash in WAL (raw token never persisted).
     const rawToken = g.invites[0].joinToken;
     const wal = require('node:fs').readFileSync(g.server.relay.walPath, 'utf8');

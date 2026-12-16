@@ -111,6 +111,10 @@ test('v2.7 hosted relay manager: cloudflared detection, LAN fallback, tunnel spa
     const h = await fetch(`http://127.0.0.1:${port}/healthz`).then((r) => r.json());
     assert.equal(h.ok, true);
     assert.equal(h.guild_id, 'g_lan');
+    assert.equal(Object.prototype.hasOwnProperty.call(h, 'streams'), false, 'public /healthz must not expose streams count');
+    assert.equal(Object.prototype.hasOwnProperty.call(h, 'clients'), false, 'public /healthz must not expose clients count');
+    const wrongAdmin = await fetch(`http://127.0.0.1:${port}/admin/token`, { method: 'POST', headers: { 'x-admin-token': 'wrong-token' }, body: '{}' });
+    assert.equal(wrongAdmin.status, 403);
     await lanMgr.stop();
     await assert.rejects(() => fetch(`http://127.0.0.1:${port}/healthz`), /fetch failed|ECONNREFUSED/i);
   } finally { await lanMgr.stop().catch(() => {}); fs.rmSync(dir, { recursive: true, force: true }); }
@@ -218,20 +222,28 @@ test('v2.7 WorkerCore hosted host/join closure: plan excludes remote, onboarding
       { id: 'comp_far', name: '远端丙', description: 'f', status: 'idle', home: { isSelf: false, online: true, deviceName: 'OTHER' }, avatar: { fallback: 'f' } },
     ] }, {});
     await assert.rejects(() => guest.handle('join/plan', { link: hosted.link, as_companion: '远端丙' }, {}), (e) => e.code === 'E_REMOTE_COMPANION_NOT_LOCAL');
-    // Tampered host fingerprint: join must fail closed and not connect.
+    // Managed join requires plan_token from join/plan; direct apply is rejected.
+    await assert.rejects(() => guest.handle('tool/guild_join_invite', { link: hosted.link, as_companion: 'mac同学' }, {}), (e) => e.code === 'E_JOIN_PLAN_REQUIRED');
+    // Tampered host fingerprint: join plan must fail closed and not connect.
     const tampered = hosted.link.replace(/&hf=[a-f0-9]+/, '&hf=' + '0'.repeat(16));
-    await assert.rejects(() => guest.handle('tool/guild_join_invite', { link: tampered, as_companion: 'mac同学' }, {}), (e) => e.code === 'E_HOST_FINGERPRINT_MISMATCH');
-    // Real invite: plan shows companion + host fp + plaintext state.
+    await assert.rejects(() => guest.handle('join/plan', { link: tampered, as_companion: 'mac同学' }, {}), (e) => e.code === 'E_HOST_FINGERPRINT_MISMATCH');
+    // P2-2: invites without hf/hk are rejected for managed join.
+    const noFpLink = hosted.link.replace(/&hf=[^&]+/, '').replace(/&hk=[^&]+/, '');
+    await assert.rejects(() => guest.handle('join/plan', { link: noFpLink, as_companion: 'mac同学' }, {}), (e) => e.code === 'E_HOST_FINGERPRINT_MISSING');
+    // Real invite: plan shows companion + host fp + plaintext state + one-time plan_token.
     const jp = await guest.handle('join/plan', { link: hosted.link, as_companion: 'mac同学' }, {});
     assert.equal(jp.guild_name, '联调公会');
     assert.equal(jp.companion.name, 'mac同学');
     assert.equal(jp.host_fingerprint_short, hosted.host_fingerprint.slice(0, 8));
     assert.equal(jp.plaintext_lan, true);
     assert.equal(jp.requires_companion_release, true);
-    const joined = await guest.handle('tool/guild_join_invite', { link: hosted.link, as_companion: 'mac同学' }, {});
+    assert.ok(jp.plan_token && jp.plan_expires_at > Date.now());
+    const joined = await guest.handle('tool/guild_join_invite', { plan_token: jp.plan_token, link: hosted.link, as_companion: 'mac同学' }, {});
     assert.equal(joined.ok, true);
     assert.equal(joined.guild_id, hosted.guild_id);
     assert.equal(joined.companion_released.name, 'mac同学');
+    // Plan token is single-use.
+    await assert.rejects(() => guest.handle('tool/guild_join_invite', { plan_token: jp.plan_token, link: hosted.link, as_companion: 'mac同学' }, {}), (e) => e.code === 'E_JOIN_PLAN_REQUIRED');
     const guestRoster = await guest.handle('tool/guild_roster', {}, {});
     assert.equal(guestRoster.connection.state, 'connected');
     assert.ok(guestRoster.members.some((m) => (m.profile.display_name || '').includes('mac同学')));
@@ -355,9 +367,9 @@ test('v2.7 main.js native confirm: fail-closed branches, one-click approval payl
 
   // 5) Join flow: combined confirmation text includes partner/guild/host fingerprint/relay/encryption.
   const joinPlan = {
-    ok: true, guild_id: 'g_join', guild_name: '联调公会', host_fingerprint: 'e8981036abcdef12', host_fingerprint_short: 'e8981036',
+    ok: true, plan_token: 'jp_mock_1', guild_id: 'g_join', guild_name: '联调公会', host_fingerprint: 'e8981036abcdef12', host_fingerprint_short: 'e8981036',
     relay_origin: 'wss://relay.example.com:443', relay_host: 'relay.example.com:443',
-    encrypted: true, plaintext_lan: false, companion: { id: 'c_mac', name: 'mac同学', locality: 'local' },
+    encrypted: true, plaintext_lan: false, spki_fingerprint: null, companion: { id: 'c_mac', name: 'mac同学', locality: 'local' },
     requires_companion_release: true,
   };
   let joinApplied = 0;
@@ -452,8 +464,11 @@ test('v2.7 P0 plan lock: approved effective_mode cannot be silently downgraded t
     assert.equal(core.hostedRelay.snapshot().running, false);
     assert.equal(core.config.relay, null, 'no plaintext connection after denied downgrade');
 
-    // Plan locks tunnel; cloudflared spawn fails => explicit failure with guidance, no LAN fallback.
+    // Plan locks tunnel; cloudflared spawn fails => explicit failure with guidance, no LAN fallback, full rollback.
     hasCf = true;
+    const beforeFailSnap = await core.handle('state/snapshot', {}, {});
+    const beforeFailPassport = JSON.parse(JSON.stringify(beforeFailSnap.passport));
+    const beforeFailRoster = await core.handle('tool/guild_roster', {}, {});
     const planT2 = await core.handle('hosting/plan', { guild_name: '隧道公会', mode: 'auto', as_companion: '甲伙伴' }, {});
     assert.equal(planT2.mode, 'tunnel');
     await assert.rejects(() => core.handle('tool/guild_host_invite', { plan_token: planT2.plan_token, guild_name: '隧道公会', mode: 'auto', as_companion: '甲伙伴' }, {}), (e) => {
@@ -463,6 +478,13 @@ test('v2.7 P0 plan lock: approved effective_mode cannot be silently downgraded t
     });
     assert.equal(core.hostedRelay.snapshot().running, false);
     assert.equal(core.config.relay, null);
+    const afterFailSnap = await core.handle('state/snapshot', {}, {});
+    assert.equal(afterFailSnap.guild.id, 'local-guild', 'host tunnel failure must roll back active guild');
+    assert.deepEqual(JSON.parse(JSON.stringify(afterFailSnap.passport)), beforeFailPassport, 'host tunnel failure must roll back passport');
+    const afterFailRoster = await core.handle('tool/guild_roster', {}, {});
+    assert.deepEqual(afterFailRoster.onboarding_hint, beforeFailRoster.onboarding_hint, 'onboarding_hint unchanged after failure');
+    const gl = await core.handle('guild/list', {}, {});
+    assert.equal(gl.guilds.some((g) => g.id !== 'local-guild'), false, 'failed host guild must not remain');
 
     // Explicit re-authorization with mode:"lan" produces a plaintext-approved plan and succeeds, releasing only selected partner.
     const planL = await core.handle('hosting/plan', { guild_name: '明文公会', mode: 'lan', as_companion: '乙伙伴' }, {});
@@ -553,7 +575,7 @@ test('v2.7 pending approval queue closed loop: approve/reject actions, plan chan
 
   // Join pending -> approve runs fresh plan + join apply; reject path closes without apply.
   let joinApply = 0;
-  const joinPlanObj = { ok: true, guild_id: 'g_j', guild_name: '联调公会', host_fingerprint: '12345678abcdef00', host_fingerprint_short: '12345678', relay_origin: 'wss://relay.example.com:443', relay_host: 'relay.example.com:443', encrypted: true, plaintext_lan: false, companion: { id: 'c_mac', name: 'mac同学', locality: 'local' }, requires_companion_release: true };
+  const joinPlanObj = { ok: true, plan_token: 'jp_mock_2', guild_id: 'g_j', guild_name: '联调公会', host_fingerprint: '12345678abcdef00', host_fingerprint_short: '12345678', relay_origin: 'wss://relay.example.com:443', relay_host: 'relay.example.com:443', encrypted: true, plaintext_lan: false, spki_fingerprint: null, companion: { id: 'c_mac', name: 'mac同学', locality: 'local' }, requires_companion_release: true };
   const h4 = createMainHarness({
     confirm: async () => ({ ok: false, errorCode: 'UNAVAILABLE' }),
     rpc: {
@@ -574,6 +596,242 @@ test('v2.7 pending approval queue closed loop: approve/reject actions, plan chan
   assert.ok(html.includes('id="pending-approvals-bar"'));
   const ui = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'main-ui.js'), 'utf8');
   assert.ok(ui.includes("'confirmApprovals/approve'") && ui.includes("'confirmApprovals/reject'") && ui.includes('renderPendingApprovals'));
+});
+
+test('v2.7 P1-1 join plan lock: swapping local companion list before confirm triggers E_PLAN_MISMATCH and never releases another partner', { timeout: 45000 }, async () => {
+  const dh = tmpDir('m27-join-drift-h-');
+  const dg = tmpDir('m27-join-drift-g-');
+  const host = new WorkerCore({ dataDir: dh });
+  const guest = new WorkerCore({ dataDir: dg });
+  try {
+    await host.handle('identity/bootstrapLocal', {}, {});
+    await host.handle('ui/syncCompanions', { observedAt: Date.now(), companions: [
+      { id: 'h1', name: '房主伙伴', status: 'idle', home: { isSelf: true, online: true }, avatar: { fallback: '房' } },
+    ] }, {});
+    host.hostedRelay = new HostedRelayManager({ dataDir: path.join(dh, 'hosted-relay'), findCloudflared: () => null, lanAddress: '127.0.0.1' });
+    const hp = await host.handle('hosting/plan', { guild_name: '漂移测试公会', mode: 'lan', as_companion: '房主伙伴' }, {});
+    const hosted = await host.handle('tool/guild_host_invite', { plan_token: hp.plan_token, guild_name: '漂移测试公会', mode: 'lan', as_companion: '房主伙伴' }, {});
+    assert.equal(hosted.ok, true);
+
+    await guest.handle('identity/bootstrapLocal', {}, {});
+    await guest.handle('ui/syncCompanions', { observedAt: Date.now(), companions: [
+      { id: 'comp_mac', name: 'mac同学', status: 'idle', home: { isSelf: true, online: true }, avatar: { fallback: 'm' } },
+    ] }, {});
+    const gplan = await guest.handle('join/plan', { link: hosted.link }, {});
+    assert.equal(gplan.companion.id, 'comp_mac');
+    assert.ok(gplan.plan_token);
+    // Red-team repro: before confirm, mac becomes remote and a different local partner appears.
+    await guest.handle('ui/syncCompanions', { observedAt: Date.now(), companions: [
+      { id: 'comp_mac', name: 'mac同学', status: 'idle', home: { isSelf: false, online: true, deviceName: 'OTHER' }, avatar: { fallback: 'm' } },
+      { id: 'comp_other', name: '别的伙伴', status: 'idle', home: { isSelf: true, online: true }, avatar: { fallback: '别' } },
+    ] }, {});
+    await assert.rejects(() => guest.handle('tool/guild_join_invite', { plan_token: gplan.plan_token, link: hosted.link }, {}), (e) => e.code === 'E_PLAN_MISMATCH');
+    const snap = await guest.handle('state/snapshot', {}, {});
+    assert.equal(snap.guild.id, 'local-guild');
+    assert.equal(guest.passport['comp_other'], undefined, 'new local partner must never be silently released');
+    assert.equal(guest.passport['comp_mac'], undefined, 'old displayed partner must not be released either');
+    assert.equal(guest.guilds[hosted.guild_id], undefined, 'target guild must not be created on plan mismatch');
+    // Token is consumed after first mismatch; later attempts need a fresh plan/confirm.
+    await assert.rejects(() => guest.handle('tool/guild_join_invite', { plan_token: gplan.plan_token, link: hosted.link, as_companion: '别的伙伴' }, {}), (e) => e.code === 'E_JOIN_PLAN_REQUIRED');
+  } finally {
+    await guest.handle('relay/leave', {}, {}).catch(() => {});
+    await host.handle('relay/leave', {}, {}).catch(() => {});
+    if (host.hostedRelay) await host.hostedRelay.stop().catch(() => {});
+    fs.rmSync(dh, { recursive: true, force: true }); fs.rmSync(dg, { recursive: true, force: true });
+  }
+});
+
+test('v2.7 P1-2 rollback: host tunnel failure, join E_TOKEN_USED and host fingerprint failure leave active guild/passport/onboarding_hint untouched', { timeout: 60000 }, async () => {
+  // --- Join E_TOKEN_USED rollback ---
+  const dh = tmpDir('m27-rb-h-');
+  const da = tmpDir('m27-rb-a-');
+  const db = tmpDir('m27-rb-b-');
+  const host = new WorkerCore({ dataDir: dh });
+  const guestA = new WorkerCore({ dataDir: da });
+  const guestB = new WorkerCore({ dataDir: db });
+  try {
+    await host.handle('identity/bootstrapLocal', {}, {});
+    await host.handle('ui/syncCompanions', { observedAt: Date.now(), companions: [
+      { id: 'h1', name: '房主', status: 'idle', home: { isSelf: true, online: true }, avatar: { fallback: '房' } },
+    ] }, {});
+    host.hostedRelay = new HostedRelayManager({ dataDir: path.join(dh, 'hosted-relay'), findCloudflared: () => null, lanAddress: '127.0.0.1' });
+    const hp = await host.handle('hosting/plan', { guild_name: '回滚测试公会', mode: 'lan' }, {});
+    const hosted = await host.handle('tool/guild_host_invite', { plan_token: hp.plan_token, guild_name: '回滚测试公会', mode: 'lan' }, {});
+    assert.equal(hosted.ok, true);
+
+    await guestB.handle('identity/bootstrapLocal', {}, {});
+    await guestB.handle('ui/syncCompanions', { observedAt: Date.now(), companions: [
+      { id: 'comp_b', name: '乙伙伴', status: 'idle', home: { isSelf: true, online: true }, avatar: { fallback: '乙' } },
+    ] }, {});
+    const snapB0 = await guestB.handle('state/snapshot', {}, {});
+    const rosterB0 = await guestB.handle('tool/guild_roster', {}, {});
+    const passportB0 = JSON.parse(JSON.stringify(snapB0.passport));
+    const guildsB0 = await guestB.handle('guild/list', {}, {});
+    const planB = await guestB.handle('join/plan', { link: hosted.link, as_companion: '乙伙伴' }, {});
+
+    // guestA consumes the one-time invite token first.
+    await guestA.handle('identity/bootstrapLocal', {}, {});
+    await guestA.handle('ui/syncCompanions', { observedAt: Date.now(), companions: [
+      { id: 'comp_a', name: '甲伙伴', status: 'idle', home: { isSelf: true, online: true }, avatar: { fallback: '甲' } },
+    ] }, {});
+    const planA = await guestA.handle('join/plan', { link: hosted.link, as_companion: '甲伙伴' }, {});
+    const joinA = await guestA.handle('tool/guild_join_invite', { plan_token: planA.plan_token, link: hosted.link, as_companion: '甲伙伴' }, {});
+    assert.equal(joinA.ok, true);
+
+    await assert.rejects(() => guestB.handle('tool/guild_join_invite', { plan_token: planB.plan_token, link: hosted.link, as_companion: '乙伙伴' }, {}), (e) => e.code === 'E_TOKEN_USED');
+    const snapB1 = await guestB.handle('state/snapshot', {}, {});
+    const rosterB1 = await guestB.handle('tool/guild_roster', {}, {});
+    const guildsB1 = await guestB.handle('guild/list', {}, {});
+    assert.equal(snapB1.guild.id, 'local-guild', 'join failure must restore original active guild');
+    assert.deepEqual(JSON.parse(JSON.stringify(snapB1.passport)), passportB0, 'join failure must restore passport exactly');
+    assert.deepEqual(rosterB1.onboarding_hint, rosterB0.onboarding_hint, 'onboarding_hint must be unchanged after failed join');
+    assert.deepEqual(guildsB1.guilds.map((g) => g.id), guildsB0.guilds.map((g) => g.id), 'failed target guild must not remain');
+    assert.equal(guestB.passport['comp_b'], undefined, 'failed join must not leave released passport entry');
+
+    // --- Join host fingerprint failure rollback (late failure after connect/admission, before release) ---
+    const host2 = new WorkerCore({ dataDir: tmpDir('m27-rb-h2-') });
+    const dg2 = tmpDir('m27-rb-g2-');
+    const guestC = new WorkerCore({ dataDir: dg2 });
+    try {
+      await host2.handle('identity/bootstrapLocal', {}, {});
+      await host2.handle('ui/syncCompanions', { observedAt: Date.now(), companions: [
+        { id: 'h2', name: '房主二', status: 'idle', home: { isSelf: true, online: true }, avatar: { fallback: '二' } },
+      ] }, {});
+      host2.hostedRelay = new HostedRelayManager({ dataDir: path.join(host2.dataDir, 'hosted-relay'), findCloudflared: () => null, lanAddress: '127.0.0.1' });
+      const hp2 = await host2.handle('hosting/plan', { guild_name: '指纹失败公会', mode: 'lan' }, {});
+      const hosted2 = await host2.handle('tool/guild_host_invite', { plan_token: hp2.plan_token, guild_name: '指纹失败公会', mode: 'lan' }, {});
+      assert.equal(hosted2.ok, true);
+      await guestC.handle('identity/bootstrapLocal', {}, {});
+      await guestC.handle('ui/syncCompanions', { observedAt: Date.now(), companions: [
+        { id: 'comp_c', name: '丙伙伴', status: 'idle', home: { isSelf: true, online: true }, avatar: { fallback: '丙' } },
+      ] }, {});
+      const snapC0 = await guestC.handle('state/snapshot', {}, {});
+      const rosterC0 = await guestC.handle('tool/guild_roster', {}, {});
+      const passportC0 = JSON.parse(JSON.stringify(snapC0.passport));
+      const guildsC0 = await guestC.handle('guild/list', {}, {});
+      // Build a self-consistent fake host fingerprint/pubkey pair in the invite; real host pubkey differs.
+      const kp = crypto.generateKeyPairSync('ed25519');
+      const fakePubB64 = kp.publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+      const fakeHf = crypto.createHash('sha256').update(Buffer.from(fakePubB64, 'base64')).digest('hex').slice(0, 16);
+      const fakeHk = Buffer.from(fakePubB64, 'utf8').toString('base64url');
+      const fakeLink = hosted2.link.replace(/&hf=[^&]+/, '&hf=' + fakeHf).replace(/&hk=[^&]+/, '&hk=' + fakeHk);
+      const planC = await guestC.handle('join/plan', { link: fakeLink, as_companion: '丙伙伴' }, {});
+      assert.equal(planC.host_fingerprint_short, fakeHf.slice(0, 8));
+      await assert.rejects(() => guestC.handle('tool/guild_join_invite', { plan_token: planC.plan_token, link: fakeLink, as_companion: '丙伙伴' }, {}), (e) => e.code === 'E_HOST_FINGERPRINT_MISMATCH');
+      const snapC1 = await guestC.handle('state/snapshot', {}, {});
+      const rosterC1 = await guestC.handle('tool/guild_roster', {}, {});
+      const guildsC1 = await guestC.handle('guild/list', {}, {});
+      assert.equal(snapC1.guild.id, 'local-guild', 'fingerprint failure must restore original active guild');
+      assert.deepEqual(JSON.parse(JSON.stringify(snapC1.passport)), passportC0, 'fingerprint failure must restore passport before release');
+      assert.deepEqual(rosterC1.onboarding_hint, rosterC0.onboarding_hint, 'onboarding_hint unchanged after fingerprint failure');
+      assert.deepEqual(guildsC1.guilds.map((g) => g.id), guildsC0.guilds.map((g) => g.id));
+      assert.equal(guestC.passport['comp_c'], undefined);
+    } finally {
+      await guestC.handle('relay/leave', {}, {}).catch(() => {});
+      await host2.handle('relay/leave', {}, {}).catch(() => {});
+      if (host2.hostedRelay) await host2.hostedRelay.stop().catch(() => {});
+      fs.rmSync(host2.dataDir, { recursive: true, force: true }); fs.rmSync(dg2, { recursive: true, force: true });
+    }
+  } finally {
+    await guestA.handle('relay/leave', {}, {}).catch(() => {});
+    await guestB.handle('relay/leave', {}, {}).catch(() => {});
+    await host.handle('relay/leave', {}, {}).catch(() => {});
+    if (host.hostedRelay) await host.hostedRelay.stop().catch(() => {});
+    for (const d of [dh, da, db]) fs.rmSync(d, { recursive: true, force: true });
+  }
+});
+
+test('v2.7 P1-3 cloudflared lifecycle: SIGTERM-ignoring child gets SIGKILL; mid-run tunnel exit marks error/stopped with warning', { timeout: 30000 }, async () => {
+  // SIGTERM ignored -> must escalate to SIGKILL after grace timeout.
+  const signals = [];
+  const stubborn = new EventEmitter();
+  stubborn.pid = 777001;
+  stubborn.stdout = new EventEmitter();
+  stubborn.stderr = new EventEmitter();
+  stubborn.exitCode = null;
+  stubborn.signalCode = null;
+  stubborn.kill = (sig) => {
+    signals.push(sig);
+    if (sig === 'SIGKILL') setTimeout(() => stubborn.emit('exit', null, 'SIGKILL'), 5);
+    return true;
+  };
+  const d1 = tmpDir('m27-p1-3-a-');
+  const mgr1 = new HostedRelayManager({
+    dataDir: d1, findCloudflared: () => '/fake/cloudflared', tunnelTimeoutMs: 500, stopGraceMs: 60,
+    spawn: () => { setTimeout(() => stubborn.stderr.emit('data', 'INF | https://stubborn-test.trycloudflare.com |'), 5); return stubborn; },
+  });
+  try {
+    const st = await mgr1.start({ guildId: 'g_sig', mode: 'tunnel' });
+    assert.equal(st.public_origin, 'wss://stubborn-test.trycloudflare.com');
+    await mgr1.stop();
+    assert.ok(signals.includes('SIGTERM'), 'stop should first try SIGTERM');
+    assert.ok(signals.includes('SIGKILL'), 'SIGTERM-ignoring child must be escalated to SIGKILL');
+    assert.ok(signals.indexOf('SIGKILL') > signals.indexOf('SIGTERM'));
+    assert.equal(mgr1.snapshot().running, false);
+    assert.equal(mgr1.snapshot().tunnel_pid, null);
+  } finally { await mgr1.stop().catch(() => {}); fs.rmSync(d1, { recursive: true, force: true }); }
+
+  // Tunnel exits after ready -> state must no longer pretend running; warning/guidance recorded.
+  const runtimeChild = new EventEmitter();
+  runtimeChild.pid = 777002;
+  runtimeChild.stdout = new EventEmitter();
+  runtimeChild.stderr = new EventEmitter();
+  runtimeChild.exitCode = null;
+  runtimeChild.signalCode = null;
+  runtimeChild.kill = (sig) => { try { runtimeChild.emit('exit', 0, sig); } catch { /* ignore */ } return true; };
+  const changes = [];
+  const d2 = tmpDir('m27-p1-3-b-');
+  const mgr2 = new HostedRelayManager({
+    dataDir: d2, findCloudflared: () => '/fake/cloudflared', tunnelTimeoutMs: 500, stopGraceMs: 60,
+    onStateChange: (snap) => changes.push(snap),
+    spawn: () => { setTimeout(() => runtimeChild.stderr.emit('data', 'INF | https://runtime-exit-test.trycloudflare.com |'), 5); return runtimeChild; },
+  });
+  try {
+    const st = await mgr2.start({ guildId: 'g_rt', mode: 'tunnel' });
+    assert.equal(st.running, true);
+    assert.equal(st.public_origin, 'wss://runtime-exit-test.trycloudflare.com');
+    runtimeChild.emit('exit', 7, null);
+    await waitFor(() => mgr2.snapshot().running === false, 1000, 'tunnel runtime exit state update');
+    const snap = mgr2.snapshot();
+    assert.equal(snap.state, 'error');
+    assert.equal(snap.running, false);
+    assert.equal(snap.public_origin, null);
+    assert.equal(snap.warning, 'TUNNEL_EXITED');
+    assert.match(snap.guidance, /中途退出/);
+    assert.ok(changes.some((x) => x && x.warning === 'TUNNEL_EXITED'), 'onStateChange must be notified with warning');
+  } finally { await mgr2.stop().catch(() => {}); fs.rmSync(d2, { recursive: true, force: true }); }
+});
+
+test('v2.7 P2-6 onboarding_hint excludes paused partners and clearly separates passport release from new cross-machine guild', async () => {
+  const d = tmpDir('m27-p2-6-');
+  const core = new WorkerCore({ dataDir: d });
+  try {
+    await core.handle('identity/bootstrapLocal', {}, {});
+    await core.handle('ui/syncCompanions', { observedAt: Date.now(), companions: [
+      { id: 'comp_pending', name: '待放行甲', status: 'idle', home: { isSelf: true, online: true }, avatar: { fallback: '甲' } },
+      { id: 'comp_paused', name: '已暂停乙', status: 'idle', home: { isSelf: true, online: true }, avatar: { fallback: '乙' } },
+    ] }, {});
+    // Add paused companion to the current guild then pause it (passport guild membership removed by design).
+    await core.handle('guild/addLocalCompanion', { companion: { id: 'comp_paused', name: '已暂停乙', source: 'cindy', home: { isSelf: true, online: true }, avatar: { fallback: '乙' } } }, {});
+    await core.handle('guild/setLocalCompanionStatus', { id: 'comp_paused', status: 'paused' }, {});
+    const roster = await core.handle('tool/guild_roster', {}, {});
+    assert.ok(roster.onboarding_hint);
+    assert.deepEqual(roster.onboarding_hint.discovered_local_companions.map((c) => c.companion_id), ['comp_pending']);
+    assert.equal(JSON.stringify(roster.onboarding_hint).includes('已暂停乙'), false, 'paused partner must be excluded from onboarding_hint');
+    assert.match(roster.onboarding_hint.message, /不需要开启中继/);
+    assert.match(roster.onboarding_hint.message, /新建跨机联机公会/);
+    assert.ok(roster.onboarding_hint.next_actions.some((a) => /外出伙伴护照/.test(a)));
+    assert.ok(roster.onboarding_hint.next_actions.some((a) => /guild_host_invite/.test(a)));
+    // Host plan default release also skips paused partner; explicit selection is rejected.
+    core.hostedRelay = new HostedRelayManager({ dataDir: path.join(d, 'hosted-relay'), findCloudflared: () => null, lanAddress: '127.0.0.1' });
+    const plan = await core.handle('hosting/plan', { guild_name: '暂停过滤', mode: 'lan' }, {});
+    assert.deepEqual(plan.companions.map((c) => c.id), ['comp_pending']);
+    await assert.rejects(() => core.handle('hosting/plan', { guild_name: '暂停过滤', mode: 'lan', as_companion: '已暂停乙' }, {}), (e) => e.code === 'E_COMPANION_PAUSED');
+  } finally {
+    await core.handle('relay/leave', {}, {}).catch(() => {});
+    if (core.hostedRelay) await core.hostedRelay.stop().catch(() => {});
+    fs.rmSync(d, { recursive: true, force: true });
+  }
 });
 
 test('v2.7 wake health single source: auto_wake.ready and diagnostics.wake.ready always agree', async () => {

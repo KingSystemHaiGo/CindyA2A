@@ -291,7 +291,9 @@
       guild_name: plan.guild_name || '',
       relay_origin: plan.relay_origin || '',
       host_fingerprint: plan.host_fingerprint || '',
+      encrypted: !!plan.encrypted,
       plaintext_lan: !!plan.plaintext_lan,
+      spki_fingerprint: plan.spki_fingerprint || null,
       companion: plan.companion ? String(plan.companion.id || plan.companion.companion_id || plan.companion.name || '') : null,
       requires_companion_release: plan.requires_companion_release !== false
     });
@@ -313,7 +315,10 @@
   }
   function joinConfirmBody(plan) {
     var comp = plan.companion;
-    var hostPart = plan.host_fingerprint_short ? ('房主指纹 ' + sanitizeConfirmLabel(plan.host_fingerprint_short, 16)) : '房主指纹 未知';
+    if (!plan.host_fingerprint_short || !plan.host_fingerprint) {
+      throw Object.assign(new Error('E_HOST_FINGERPRINT_MISSING: 邀请缺少有效房主指纹'), { code: 'E_HOST_FINGERPRINT_MISSING' });
+    }
+    var hostPart = '房主指纹 ' + sanitizeConfirmLabel(plan.host_fingerprint_short, 16);
     var secPart = plan.encrypted ? 'wss 加密' : 'ws 明文（局域网）';
     var needsRelease = plan.requires_companion_release !== false;
     return comp
@@ -353,7 +358,7 @@
       recordConfirmFallback('join', joinSummary(plan), c.errorCode, { raw_args: args, plan_fingerprint: planFingerprint('join', plan), host_ctx: hostCtx || null });
       return { ok: false, errorCode: 'E_CONFIRM_' + String(c.errorCode || 'UNAVAILABLE').toUpperCase(), message: '未能完成本机确认（' + (c.errorCode || 'UNAVAILABLE') + '），已停止，未做任何更改；可在主界面「待审批」中一键批准或拒绝。' };
     }
-    return workerRequest('tool/guild_join_invite', joinApplyArgs(args, hostCtx));
+    return workerRequest('tool/guild_join_invite', Object.assign(joinApplyArgs(args, hostCtx), { plan_token: plan.plan_token }));
   }
   async function approvePendingApproval(id) {
     var rec = null;
@@ -385,7 +390,7 @@
           scheduleBroadcast();
           return { ok: false, errorCode: 'E_PLAN_CHANGED', message: '入网方案已变化，请核对更新后的待审批项后再批准。' };
         }
-        result = await workerRequest('tool/guild_join_invite', joinApplyArgs(jargs, rec.host_ctx || null));
+        result = await workerRequest('tool/guild_join_invite', Object.assign(joinApplyArgs(jargs, rec.host_ctx || null), { plan_token: jplan.plan_token }));
       } else {
         rec.status = 'pending';
         return { ok: false, errorCode: 'E_APPROVAL_UNKNOWN_KIND', message: '未知的待审批类型。' };

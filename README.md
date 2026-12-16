@@ -17,6 +17,7 @@ CindyA2A（伙伴公会）是一个面向 Cindy 宿主的去中心化多 Agent �
 - 随包 `manual/getting-started/MANUAL.md` 一页手册覆盖全部工具、审批流、协作闭环与 `as_companion` 规则。
 - 批准后的托管方式与放行伙伴名单由一次性 `plan_token` 锁定：隧道启动失败直接失败并引导显式改选 `mode: "lan"` 重新确认，绝不静默降级为明文；托管中继数据落在 Worker 私有数据目录。
 - 原生弹窗不可用（`UNAVAILABLE`/`BUSY`/超时等）时进入主界面顶部可见的「待审批」列表，可一键批准或拒绝，并在批准前复核方案摘要。
+- `join/plan` 同样签发一次性 `plan_token` 锁定伙伴/链接/房主指纹，托管入网强制要求邀请含 `hf`+`hk`；host/join 任一步失败都会完整回滚原活动公会与外出伙伴护照；`cloudflared` 停止超时升级 `SIGKILL`，运行中退出会标记异常并告警。
 - `guild_roster` 在发现本机伙伴但尚未放行时返回 `onboarding_hint`，区分「本机已发现待放行」与「当前公会成员」；`auto_wake.ready` 与 `diagnostics.wake.ready` 统一为单一真源计算。
 
 ## 运行与测试

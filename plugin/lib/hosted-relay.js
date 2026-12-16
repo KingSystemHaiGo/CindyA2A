@@ -76,11 +76,20 @@ function detectLanAddress(interfaces = os.networkInterfaces()) {
 
 function waitChildExit(child, timeoutMs) {
   return new Promise((resolve) => {
-    if (!child || typeof child.once !== 'function') return resolve();
+    if (!child || typeof child.once !== 'function') return resolve(true);
+    if (child.exitCode !== undefined && child.exitCode !== null) return resolve(true);
+    if (child.signalCode !== undefined && child.signalCode !== null) return resolve(true);
     let done = false;
-    const finish = () => { if (!done) { done = true; resolve(); } };
-    try { child.once('exit', finish); child.once('close', finish); } catch { /* ignore */ }
-    const timer = setTimeout(finish, timeoutMs);
+    const finish = (exited) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { if (child.removeListener) { child.removeListener('exit', onExit); child.removeListener('close', onExit); } } catch { /* ignore */ }
+      resolve(exited === true);
+    };
+    const onExit = () => finish(true);
+    try { child.once('exit', onExit); child.once('close', onExit); } catch { return finish(true); }
+    const timer = setTimeout(() => finish(false), timeoutMs);
     if (timer.unref) timer.unref();
   });
 }
@@ -96,6 +105,9 @@ class HostedRelayManager {
     this.networkInterfaces = options.networkInterfaces || (() => os.networkInterfaces());
     this.lanAddressOverride = options.lanAddress || null;
     this.tunnelTimeoutMs = Number(options.tunnelTimeoutMs) > 0 ? Number(options.tunnelTimeoutMs) : 20000;
+    this.stopGraceMs = Number(options.stopGraceMs) > 0 ? Number(options.stopGraceMs) : 1500;
+    this.onStateChange = typeof options.onStateChange === 'function' ? options.onStateChange : null;
+    this._stopRequested = false;
     this.baseDataDir = options.dataDir || (process.env.CINDY_A2A_DATA_DIR
       ? path.join(process.env.CINDY_A2A_DATA_DIR, 'hosted-relay')
       : path.join(os.homedir(), '.cindy-a2a', 'hosted-relay'));
@@ -235,6 +247,23 @@ class HostedRelayManager {
     return this.snapshot();
   }
 
+  _markTunnelFailed(message, code) {
+    if (this._stopRequested || this._state !== 'running') return;
+    const relay = this._relay;
+    this._relay = null;
+    this._child = null;
+    this._tunnelPid = null;
+    this._state = 'error';
+    this._publicOrigin = null;
+    this._localOrigin = null;
+    this._warning = code || 'TUNNEL_EXITED';
+    this._guidance = `cloudflared 隧道已中途退出（${message}），托管中继已停止对外服务；请重新一键开启联机，或改用自定义 wss:// 中继。`;
+    if (relay) {
+      try { Promise.resolve(relay.close()).catch(() => {}); } catch { /* ignore */ }
+    }
+    try { if (this.onStateChange) this.onStateChange(this.snapshot()); } catch { /* ignore */ }
+  }
+
   _startTunnel(bin, port) {
     if (!bin) return Promise.reject(Object.assign(new Error('cloudflared binary missing'), { code: 'E_CLOUDFLARED_MISSING' }));
     return new Promise((resolve, reject) => {
@@ -251,12 +280,21 @@ class HostedRelayManager {
       this._tunnelPid = child.pid || null;
       let settled = false;
       let buffer = '';
+      const runtimeFailure = (message, code) => {
+        if (!settled) return;
+        if (this._child !== child) return;
+        this._markTunnelFailed(message, code);
+      };
       const finish = (err, url) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        try { if (child.removeListener) { child.removeListener('exit', onExit); child.removeListener('error', onError); } } catch { /* ignore */ }
-        if (err) reject(err); else resolve(url);
+        if (err) {
+          try { if (child.removeListener) { child.removeListener('exit', onExit); child.removeListener('error', onError); } } catch { /* ignore */ }
+          reject(err);
+        } else {
+          resolve(url);
+        }
       };
       const scan = (chunk) => {
         buffer += String(chunk || '');
@@ -264,8 +302,20 @@ class HostedRelayManager {
         const m = buffer.match(/https:\/\/([a-z0-9][a-z0-9-]*\.trycloudflare\.com)/i);
         if (m) finish(null, `https://${m[1].toLowerCase()}`);
       };
-      const onExit = (code) => finish(Object.assign(new Error(`cloudflared exited before tunnel was ready (code ${code})`), { code: 'E_TUNNEL_EXITED' }));
-      const onError = (e) => finish(Object.assign(new Error(e && e.message || 'cloudflared spawn error'), { code: 'E_TUNNEL_SPAWN' }));
+      const onExit = (code, signal) => {
+        if (!settled) {
+          finish(Object.assign(new Error(`cloudflared exited before tunnel was ready (code ${code})`), { code: 'E_TUNNEL_EXITED' }));
+          return;
+        }
+        runtimeFailure(`code ${code == null ? 'null' : code}, signal ${signal || 'null'}`, 'TUNNEL_EXITED');
+      };
+      const onError = (e) => {
+        if (!settled) {
+          finish(Object.assign(new Error(e && e.message || 'cloudflared spawn error'), { code: 'E_TUNNEL_SPAWN' }));
+          return;
+        }
+        runtimeFailure(e && e.message || 'cloudflared error', 'TUNNEL_ERROR');
+      };
       try {
         if (child.stdout && child.stdout.on) child.stdout.on('data', scan);
         if (child.stderr && child.stderr.on) child.stderr.on('data', scan);
@@ -284,14 +334,19 @@ class HostedRelayManager {
 
   stop() {
     if (this._stopping) return this._stopping;
+    this._stopRequested = true;
     const run = (async () => {
       const child = this._child;
       this._child = null;
       this._tunnelPid = null;
       if (child) {
+        const exitedPromise = waitChildExit(child, this.stopGraceMs);
         try { if (typeof child.kill === 'function') child.kill('SIGTERM'); } catch { /* ignore */ }
-        await waitChildExit(child, 1500);
-        try { if (typeof child.kill === 'function' && child.exitCode == null && !child.killed) child.kill('SIGKILL'); } catch { /* ignore */ }
+        const exited = await exitedPromise;
+        if (!exited) {
+          try { if (typeof child.kill === 'function') child.kill('SIGKILL'); } catch { /* ignore */ }
+          await waitChildExit(child, Math.min(800, this.stopGraceMs));
+        }
       }
       const relay = this._relay;
       this._relay = null;
@@ -303,8 +358,10 @@ class HostedRelayManager {
       this._localOrigin = null;
       this._publicOrigin = null;
       this._tunnelPid = null;
+      this._warning = null;
+      this._guidance = null;
     })();
-    this._stopping = run.finally(() => { this._stopping = null; });
+    this._stopping = run.finally(() => { this._stopping = null; this._stopRequested = false; });
     return this._stopping;
   }
 

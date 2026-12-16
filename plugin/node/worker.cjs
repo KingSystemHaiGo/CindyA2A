@@ -385,6 +385,7 @@ class WorkerCore {
     this._relayLeaving = false;
     this.hostedRelay = null;
     this.hostPlans = new Map();
+    this.joinPlans = new Map();
     this._reconnectTimer = null;
     this._reconnectAttempts = 0;
     this._reconnectNextAt = null;
@@ -4112,64 +4113,67 @@ class WorkerCore {
     if (!check.ok) fail(check.code, check.reason);
     this._loadLocalIdentity();
     this._ensureReady();
-    this._saveActiveContextToMeta();
-    await this._disconnectCurrentEngine();
-    const oldMeta = this._activeGuildMeta();
-    const existingMeta = this.guilds[inv.guildId];
-    const guildName = optString(p, 'guildName', { max: 60 }) || inv.guildName || (existingMeta && existingMeta.name) || inv.guildId;
-    const isNewGuild = !existingMeta;
-    const targetMeta = existingMeta || {
-      id: inv.guildId, name: guildName, kind: 'relay', createdAt: this.now(),
-      squads: [{ id: `sq_${sha256Hex(inv.guildId).slice(0, 8)}`, name: '核心小组' }],
-      member_profiles: {}, local_companions: [], agent_cards: {}, pending_cards: [], context: null,
-    };
-    if (!Array.isArray(targetMeta.local_companions)) targetMeta.local_companions = [];
-    if (!targetMeta.agent_cards || typeof targetMeta.agent_cards !== 'object') targetMeta.agent_cards = {};
-    if (!Array.isArray(targetMeta.pending_cards)) targetMeta.pending_cards = [];
-    targetMeta.kind = 'relay';
-    if (p.guildName || inv.guildName) targetMeta.name = guildName;
-    if (isNewGuild && p.copyPassport !== false) {
-      for (const entry of Object.values(this.passport || {})) {
-        if (!entry || entry.allowed !== true) continue;
-        const cand = this._normalizeLocalCompanion({
-          id: entry.companion_id, companion_id: entry.companion_id, name: entry.name || '伙伴',
-          description: entry.description || '', role: 'member', source: entry.source || 'cindy',
-          avatar: { src: null, fallback: entry.avatar_glyph || '伴' }, online: true, status: 'active',
-        });
-        if (cand) { targetMeta.local_companions.push(cand); targetMeta.pending_cards.push(cand.id); }
-      }
-    }
-    this.guilds[inv.guildId] = targetMeta;
-    this.config.guildName = targetMeta.name;
-    this.config.guildId = inv.guildId;
-    this.config.relay = null;
-    this.log = null;
-    this.memory = new AtomicMemoryStore({ now: this.now });
-    this.quests = new Map();
-    this.artifacts = new Map();
-    this.proposals = new Map();
-    this.inbox = [];
-    this.notifiedEvents = new Map();
-    this.readState = { last_read_at: 0 };
-    this.validationErrors = [];
-    const memberId = p.memberId || `m_${this.identity.fingerprint}`;
-    this.config.memberId = memberId;
-    const log = new SignedLog({ guildId: inv.guildId, identity: this.identity, now: this.now });
-    log.setMemberId(memberId);
-    log.onWithholdSuspect = () => this._emitStateChanged();
-    log.onEquivocation = () => this._emitStateChanged();
-    this.log = log;
-    let bootEv = null;
-    if (p.createGuild === true) {
-      bootEv = log.bootstrapFounder();
-    }
+    const snap = this._snapshotForRollback([inv.guildId]);
     const joinStarted = this.now();
-    const { transport, engine } = this._makeEngine(inv);
-    const inviteObj = {
-      origin: inv.origin, guildId: inv.guildId, guildFingerprint: inv.guildFingerprint,
-      joinToken: inv.joinToken, spkiFingerprint: inv.spkiFingerprint,
-    };
+    let transport = null;
+    let engine = null;
     try {
+      await this._disconnectCurrentEngine();
+      const existingMeta = this.guilds[inv.guildId];
+      const guildName = optString(p, 'guildName', { max: 60 }) || inv.guildName || (existingMeta && existingMeta.name) || inv.guildId;
+      const isNewGuild = !existingMeta;
+      const targetMeta = existingMeta || {
+        id: inv.guildId, name: guildName, kind: 'relay', createdAt: this.now(),
+        squads: [{ id: `sq_${sha256Hex(inv.guildId).slice(0, 8)}`, name: '核心小组' }],
+        member_profiles: {}, local_companions: [], agent_cards: {}, pending_cards: [], context: null,
+      };
+      if (!Array.isArray(targetMeta.local_companions)) targetMeta.local_companions = [];
+      if (!targetMeta.agent_cards || typeof targetMeta.agent_cards !== 'object') targetMeta.agent_cards = {};
+      if (!Array.isArray(targetMeta.pending_cards)) targetMeta.pending_cards = [];
+      targetMeta.kind = 'relay';
+      if (p.guildName || inv.guildName) targetMeta.name = guildName;
+      if (isNewGuild && p.copyPassport !== false) {
+        for (const entry of Object.values(this.passport || {})) {
+          if (!entry || entry.allowed !== true) continue;
+          const cand = this._normalizeLocalCompanion({
+            id: entry.companion_id, companion_id: entry.companion_id, name: entry.name || '伙伴',
+            description: entry.description || '', role: 'member', source: entry.source || 'cindy',
+            avatar: { src: null, fallback: entry.avatar_glyph || '伴' }, online: true, status: 'active',
+          });
+          if (cand) { targetMeta.local_companions.push(cand); targetMeta.pending_cards.push(cand.id); }
+        }
+      }
+      this.guilds[inv.guildId] = targetMeta;
+      this.config.guildName = targetMeta.name;
+      this.config.guildId = inv.guildId;
+      this.config.relay = null;
+      this.log = null;
+      this.memory = new AtomicMemoryStore({ now: this.now });
+      this.quests = new Map();
+      this.artifacts = new Map();
+      this.proposals = new Map();
+      this.inbox = [];
+      this.notifiedEvents = new Map();
+      this.readState = { last_read_at: 0 };
+      this.validationErrors = [];
+      const memberId = p.memberId || `m_${this.identity.fingerprint}`;
+      this.config.memberId = memberId;
+      const log = new SignedLog({ guildId: inv.guildId, identity: this.identity, now: this.now });
+      log.setMemberId(memberId);
+      log.onWithholdSuspect = () => this._emitStateChanged();
+      log.onEquivocation = () => this._emitStateChanged();
+      this.log = log;
+      let bootEv = null;
+      if (p.createGuild === true) {
+        bootEv = log.bootstrapFounder();
+      }
+      const made = this._makeEngine(inv);
+      transport = made.transport;
+      engine = made.engine;
+      const inviteObj = {
+        origin: inv.origin, guildId: inv.guildId, guildFingerprint: inv.guildFingerprint,
+        joinToken: inv.joinToken, spkiFingerprint: inv.spkiFingerprint,
+      };
       await engine.connect(inviteObj);
       if (bootEv) await transport.publish(bootEv);
       if (inv.inviteId && inv.inviteNonce && inv.expiresAt) {
@@ -4196,34 +4200,36 @@ class WorkerCore {
           fail('E_ADMISSION_NOT_CONFIRMED', 'inviter has not signed admission for this public key yet');
         }
       }
-      if (releaseCompanions.length > 0) {
-        this._admitCompanionsIntoActiveGuild(releaseCompanions);
-      }
       if (inv.hostFingerprint) {
         const matched = await this._waitForHostFingerprint(inv.hostFingerprint, 2500);
         if (!matched) fail('E_HOST_FINGERPRINT_MISMATCH', '房主指纹与邀请不一致，已拒绝入网');
       }
+      // P1-2: only release companions AFTER join authentication and host fingerprint verification succeeded.
+      if (releaseCompanions.length > 0) {
+        this._admitCompanionsIntoActiveGuild(releaseCompanions);
+      }
       await this._flushPendingCards().catch(() => {});
+      this.config.relay = {
+        origin: inv.origin, guildId: inv.guildId, spkiFingerprint: inv.spkiFingerprint || null,
+        warning: inv.warning || null, sessionToken: transport.sessionToken || null, memberId: log.memberId,
+      };
+      this._diag('relay', 'join_ok', { duration_ms: Math.max(0, this.now() - joinStarted) });
+      this._saveState();
+      this._emitStateChanged();
+      return {
+        ok: true, connected: true, guild_id: inv.guildId, guild_name: this._activeGuildMeta().name, guild_kind: 'relay', origin: inv.origin,
+        spki_fingerprint: inv.spkiFingerprint || null, warning: inv.warning || null,
+        host_fingerprint: inv.hostFingerprint || null,
+        released_companions: releaseCompanions.map((c) => ({ id: c.id, name: c.name || c.id })),
+        member_id: log.memberId, snapshot: this._snapshot(),
+      };
     } catch (e) {
       this._diag('relay', 'join_failed', { duration_ms: Math.max(0, this.now() - joinStarted), error_code: e.code || 'E_RELAY_CONNECT' });
-      try { await engine.disconnect(); } catch { /* ignore */ }
+      try { if (engine) await engine.disconnect(); } catch { /* ignore */ }
       this.engine = null; this.transport = null;
+      await this._rollbackToSnapshot(snap).catch(() => {});
       fail(e.code || 'E_RELAY_CONNECT', e.message);
     }
-    this._diag('relay', 'join_ok', { duration_ms: Math.max(0, this.now() - joinStarted) });
-    this.config.relay = {
-      origin: inv.origin, guildId: inv.guildId, spkiFingerprint: inv.spkiFingerprint || null,
-      warning: inv.warning || null, sessionToken: transport.sessionToken || null, memberId: log.memberId,
-    };
-    this._saveState();
-    this._emitStateChanged();
-    return {
-      ok: true, connected: true, guild_id: inv.guildId, guild_name: this._activeGuildMeta().name, guild_kind: 'relay', origin: inv.origin,
-      spki_fingerprint: inv.spkiFingerprint || null, warning: inv.warning || null,
-      host_fingerprint: inv.hostFingerprint || null,
-      released_companions: releaseCompanions.map((c) => ({ id: c.id, name: c.name || c.id })),
-      member_id: log.memberId, snapshot: this._snapshot(),
-    };
   }
 
   _waitForHostFingerprint(expected, timeoutMs = 2500) {
@@ -4603,10 +4609,15 @@ class WorkerCore {
     if (!this._initialized && !this.log) return null;
     const activeMeta = this._activeGuildMeta();
     const inGuild = new Map((activeMeta.local_companions || []).map((lc) => [lc.companion_id || lc.id, lc]));
+    const pausedIds = new Set();
+    for (const lc of (activeMeta.local_companions || [])) {
+      if (lc && lc.status === 'paused') pausedIds.add(lc.companion_id || lc.id);
+    }
     const pending = [];
     const seen = new Set();
     for (const c of (Array.isArray(this.companions) ? this.companions : [])) {
       if (!c || c.locality !== 'local') continue;
+      if (pausedIds.has(c.id) || c.paused === true || c.status === 'paused') continue;
       const pid = this._passportKey(c.id);
       const pe = this.passport[pid];
       const allowedHere = !!(pe && pe.allowed === true && Array.isArray(pe.guild_ids) && pe.guild_ids.includes(this.config.guildId));
@@ -4618,6 +4629,7 @@ class WorkerCore {
     }
     for (const pe of Object.values(this.passport || {})) {
       if (!pe || !pe.companion_id || seen.has(pe.companion_id)) continue;
+      if (pausedIds.has(pe.companion_id)) continue;
       const loc = pe.locality || (pe.source === 'custom' ? 'local' : 'unverified');
       if (loc !== 'local') continue;
       const allowedHere = pe.allowed === true && Array.isArray(pe.guild_ids) && pe.guild_ids.includes(this.config.guildId);
@@ -4631,19 +4643,23 @@ class WorkerCore {
       present: true,
       guild_id: this.config.guildId,
       guild_name: activeMeta.name,
-      message: `已在本机发现 ${pending.length} 位伙伴（${pending.map((x) => x.name).join('、')}），但尚未在「外出伙伴护照」放行进当前公会；members 只列出当前公会已入网成员，不代表本机没装伙伴。`,
+      message: `已在本机发现 ${pending.length} 位伙伴（${pending.map((x) => x.name).join('、')}），但尚未在「外出伙伴护照」放行进当前公会；members 只列出当前公会已入网成员，不代表本机没装伙伴。注意：「放行本机伙伴」是让本机伙伴在当前公会外出协作，不需要开启中继；只有要和另一台电脑上的伙伴联机时，才需要新建跨机联机公会（guild_host_invite）或持邀请链接加入（guild_join_invite）。`,
       discovered_local_companions: pending,
       pending_count: pending.length,
       next_actions: [
-        '调用 guild_host_invite 一键开启联机并同时审批放行本机伙伴',
-        '或调用 guild_join_invite 粘贴邀请链接，1 次审批弹窗同时放行本机伙伴并入网',
-        '也可在外部联机面板点击一键按钮完成审批',
+        '只在本机伙伴间协作：在「外出伙伴护照」中直接放行对应伙伴（无需开启中继）',
+        '与另一台电脑的伙伴联机（房主）：调用 guild_host_invite 新建跨机联机公会，并按指定伙伴名单放行',
+        '与另一台电脑的伙伴联机（受邀）：调用 guild_join_invite 粘贴邀请链接，1 次审批弹窗同时放行指定伙伴并入网',
       ],
     };
   }
 
   _localCompanionCandidates() {
     const out = new Map();
+    const pausedIds = new Set();
+    for (const lc of (this._activeGuildMeta().local_companions || [])) {
+      if (lc && lc.status === 'paused') pausedIds.add(lc.companion_id || lc.id);
+    }
     for (const c of (Array.isArray(this.companions) ? this.companions : [])) {
       if (!c || !c.id) continue;
       const loc = c.locality || (c.home && typeof c.home.isSelf === 'boolean' ? (c.home.isSelf ? 'local' : 'remote') : 'unverified');
@@ -4653,6 +4669,7 @@ class WorkerCore {
         home: c.home || null, locality: loc, locality_source: c.locality_source || 'home',
         device_name: c.device_name || (c.home && c.home.deviceName) || null,
         allowed: false, guild_ids: [],
+        paused: pausedIds.has(c.id) || c.paused === true || c.status === 'paused',
       });
     }
     for (const pe of Object.values(this.passport || {})) {
@@ -4669,6 +4686,7 @@ class WorkerCore {
         prev.locality = loc;
         if (pe.device_name) prev.device_name = pe.device_name;
         if (!prev.avatar || !prev.avatar.fallback) prev.avatar = { src: null, fallback: pe.avatar_glyph || Array.from(String(prev.name || '伴'))[0] || '伴' };
+        prev.paused = prev.paused || pausedIds.has(id) || pe.paused === true;
       } else {
         out.set(id, {
           id, companion_id: id, name: pe.name || '伙伴', description: pe.description || '',
@@ -4676,6 +4694,7 @@ class WorkerCore {
           home: null, locality: loc, locality_source: 'passport',
           device_name: pe.device_name || null,
           allowed: pe.allowed === true, guild_ids: Array.isArray(pe.guild_ids) ? pe.guild_ids.slice() : [],
+          paused: pausedIds.has(id) || pe.paused === true,
         });
       }
     }
@@ -4684,7 +4703,7 @@ class WorkerCore {
 
   _pickJoinCompanion(asCompanion, hostContext = null) {
     const all = this._localCompanionCandidates();
-    const local = all.filter((c) => c.locality === 'local');
+    const local = all.filter((c) => c.locality === 'local' && !c.paused);
     let requested = null;
     if (asCompanion !== undefined && asCompanion !== null && String(asCompanion).trim() !== '') requested = String(asCompanion).trim();
     else if (hostContext && typeof hostContext === 'object') {
@@ -4704,6 +4723,7 @@ class WorkerCore {
       const picked = matches[0];
       if (picked.locality === 'remote') fail('E_REMOTE_COMPANION_NOT_LOCAL', `伙伴 ${picked.name} 运行在其他设备上，严禁在本机通过弹窗放行；请到对应设备操作`);
       if (picked.locality !== 'local') fail('E_COMPANION_DEVICE_UNVERIFIED', `尚未确认伙伴 ${picked.name} 是否为本机伙伴，已拒绝放行；请刷新伙伴列表后重试`);
+      if (picked.paused) fail('E_COMPANION_PAUSED', `伙伴 ${picked.name} 已暂停，不能放行入网`);
       return picked;
     }
     if (local.length === 1) return local[0];
@@ -4748,9 +4768,72 @@ class WorkerCore {
 
   _hostedRelayManager() {
     if (!this.hostedRelay) {
-      this.hostedRelay = new HostedRelayManager({ dataDir: path.join(this.dataDir, 'hosted-relay') });
+      this.hostedRelay = new HostedRelayManager({
+        dataDir: path.join(this.dataDir, 'hosted-relay'),
+        onStateChange: (snap) => {
+          try {
+            if (snap && (snap.warning === 'TUNNEL_EXITED' || snap.warning === 'TUNNEL_ERROR')) {
+              this._diag('relay', 'tunnel_exited', { error_code: snap.warning });
+            }
+            this._emitStateChanged();
+          } catch { /* diagnostics/UI notify best effort */ }
+        },
+      });
     }
     return this.hostedRelay;
+  }
+
+  _cloneJson(v) { return v === undefined ? undefined : JSON.parse(JSON.stringify(v)); }
+
+  _snapshotForRollback(extraGuildIds = []) {
+    this._saveActiveContextToMeta();
+    const activeId = this.config.guildId;
+    const ids = new Set([activeId, ...extraGuildIds.filter(Boolean)]);
+    const metas = {};
+    for (const id of ids) metas[id] = this.guilds[id] ? this._cloneJson(this.guilds[id]) : null;
+    return { activeId, config: this._cloneJson(this.config), passport: this._cloneJson(this.passport), metas };
+  }
+
+  async _rollbackToSnapshot(snap) {
+    if (!snap) return;
+    const curId = this.config.guildId;
+    try { await this._disconnectCurrentEngine(); } catch { /* ignore */ }
+    this.config = this._cloneJson(snap.config);
+    this.passport = this._cloneJson(snap.passport);
+    for (const [id, meta] of Object.entries(snap.metas || {})) {
+      if (meta) this.guilds[id] = meta;
+      else if (id !== snap.activeId) delete this.guilds[id];
+    }
+    if (curId && curId !== snap.activeId && !(snap.metas && Object.prototype.hasOwnProperty.call(snap.metas, curId))) {
+      delete this.guilds[curId];
+    }
+    const oldMeta = this.guilds[snap.activeId];
+    const ctx = (oldMeta && oldMeta.context) ? oldMeta.context : {};
+    this._applyContext(ctx, snap.activeId);
+    this._saveState();
+    this._emitStateChanged();
+    if (this.config.relay && this.config.relay.sessionToken) {
+      try { await this._relayRestore(); } catch { /* keep offline if reconnect fails */ }
+    }
+  }
+
+  _normalizeSpkiValue(v) {
+    if (!v) return null;
+    try {
+      const f = normalizeFingerprint(v);
+      return f ? f.canonical : String(v);
+    } catch { return String(v); }
+  }
+
+  _pruneJoinPlans() {
+    const now = this.now();
+    for (const [token, plan] of this.joinPlans.entries()) {
+      if (!plan || plan.expires_at <= now) this.joinPlans.delete(token);
+    }
+    if (this.joinPlans.size > 20) {
+      const sorted = [...this.joinPlans.entries()].sort((a, b) => (a[1].created_at || 0) - (b[1].created_at || 0));
+      while (this.joinPlans.size > 20) this.joinPlans.delete(sorted.shift()[0]);
+    }
   }
 
   _pruneHostPlans() {
@@ -4780,6 +4863,7 @@ class WorkerCore {
       const picked = matches[0];
       if (picked.locality === 'remote') fail('E_REMOTE_COMPANION_NOT_LOCAL', `伙伴 ${picked.name} 运行在其他设备上，禁止在本机放行；请到对应设备操作`);
       if (picked.locality !== 'local') fail('E_COMPANION_DEVICE_UNVERIFIED', `尚未确认伙伴 ${picked.name} 是否为本机伙伴，已拒绝放行；请刷新伙伴列表后重试`);
+      if (picked.paused) fail('E_COMPANION_PAUSED', `伙伴 ${picked.name} 已暂停，不能放行`);
       return picked;
     };
     const hasList = Array.isArray(p.release_companions);
@@ -4796,7 +4880,7 @@ class WorkerCore {
       return out;
     }
     if (hasOne) return [pickOne(String(p.as_companion).trim())];
-    return all.filter((c) => c.locality === 'local');
+    return all.filter((c) => c.locality === 'local' && !c.paused);
   }
 
   async _hostingPlan(p) {
@@ -4878,44 +4962,35 @@ class WorkerCore {
     const mgr = this._hostedRelayManager();
     this._loadLocalIdentity();
     this._ensureReady();
-    this._saveActiveContextToMeta();
-    await this._disconnectCurrentEngine();
     const newId = `g_${crypto.randomBytes(5).toString('hex')}`;
-    const meta = {
-      id: newId, name: guildName, kind: 'relay', createdAt: this.now(),
-      squads: [{ id: `sq_${crypto.randomBytes(4).toString('hex')}`, name: '核心小组' }],
-      member_profiles: {}, local_companions: [], agent_cards: {}, pending_cards: [], context: null,
-    };
-    this.guilds[newId] = meta;
-    this._applyContext({ guildName }, newId);
-    this.config.guildName = guildName;
-    const log = new SignedLog({ guildId: newId, identity: this.identity, now: this.now });
-    log.setMemberId(this.config.memberId || `m_${this.identity.fingerprint}`);
-    log.bootstrapFounder();
-    log.onWithholdSuspect = () => this._emitStateChanged();
-    log.onEquivocation = () => this._emitStateChanged();
-    this.log = log;
-    this.config.memberId = log.memberId;
-    const released = this._admitCompanionsIntoActiveGuild(candidates);
-    let hostedStart;
+    const snap = this._snapshotForRollback([newId]);
     try {
+      await this._disconnectCurrentEngine();
+      const meta = {
+        id: newId, name: guildName, kind: 'relay', createdAt: this.now(),
+        squads: [{ id: `sq_${crypto.randomBytes(4).toString('hex')}`, name: '核心小组' }],
+        member_profiles: {}, local_companions: [], agent_cards: {}, pending_cards: [], context: null,
+      };
+      this.guilds[newId] = meta;
+      this._applyContext({ guildName }, newId);
+      this.config.guildName = guildName;
+      const log = new SignedLog({ guildId: newId, identity: this.identity, now: this.now });
+      log.setMemberId(this.config.memberId || `m_${this.identity.fingerprint}`);
+      log.bootstrapFounder();
+      log.onWithholdSuspect = () => this._emitStateChanged();
+      log.onEquivocation = () => this._emitStateChanged();
+      this.log = log;
+      this.config.memberId = log.memberId;
       // Locked effective mode: 'lan' => explicit plaintext approval; 'tunnel' => no silent downgrade.
-      hostedStart = await mgr.start({ guildId: newId, mode });
-    } catch (e) {
-      await mgr.stop().catch(() => {});
-      let guidance = (e.data && e.data.guidance) || e.guidance || '';
-      if (!/mode: "lan"|明文/.test(guidance)) {
-        guidance = '公网加密隧道不可用，已停止且不会静默降级为局域网明文。如确需局域网明文，请显式选择 mode: "lan" 并重新通过确认弹窗批准。' + (guidance ? (' ' + guidance) : '');
-      }
-      fail(e.code || 'E_HOSTED_RELAY', e.message, { guidance });
-    }
-    try {
+      const hostedStart = await mgr.start({ guildId: newId, mode });
       const hosted = await this._relayHost({
         origin: mgr._localOrigin,
         adminToken: mgr._adminToken,
         ttl_ms: ttlMs,
         guild_name: guildName,
       });
+      // Only release approved companions AFTER relay/tunnel ready and host authentication succeeded.
+      const released = this._admitCompanionsIntoActiveGuild(candidates);
       await this._flushPendingCards().catch(() => {});
       this._saveState();
       this._emitStateChanged();
@@ -4933,7 +5008,12 @@ class WorkerCore {
       };
     } catch (e) {
       await mgr.stop().catch(() => {});
-      fail(e.code || 'E_RELAY_HOST', e.message);
+      await this._rollbackToSnapshot(snap).catch(() => {});
+      let guidance = (e.data && e.data.guidance) || e.guidance || '';
+      if (/CLOUDFLARED|TUNNEL/.test(String(e.code || '')) && !/mode: "lan"|明文/.test(guidance)) {
+        guidance = '公网加密隧道不可用，已停止且不会静默降级为局域网明文。如确需局域网明文，请显式选择 mode: "lan" 并重新通过确认弹窗批准。' + (guidance ? (' ' + guidance) : '');
+      }
+      fail(e.code || 'E_HOSTED_RELAY', e.message, { guidance });
     }
   }
 
@@ -4945,12 +5025,14 @@ class WorkerCore {
     let inv;
     try { inv = parseInvite(link, { spkiFingerprint: spki }); } catch (e) { fail(e.code || 'E_INVITE_INVALID', e.message); }
     if (inv.expiresAt && this.now() > inv.expiresAt) fail('E_INVITE_EXPIRED', 'invite link has expired');
-    if (inv.hostFingerprint && inv.hostPubkey) {
-      let calc = '';
-      try { calc = sha256Hex(Buffer.from(inv.hostPubkey, 'base64')); } catch { calc = ''; }
-      if (!calc || calc.slice(0, inv.hostFingerprint.length) !== inv.hostFingerprint) {
-        fail('E_HOST_FINGERPRINT_MISMATCH', '邀请中的房主指纹与房主公钥不一致，已拒绝入网');
-      }
+    // P2-2: managed join requires a valid host fingerprint + host pubkey pair pinned in invite.
+    if (!inv.hostFingerprint || !inv.hostPubkey) {
+      fail('E_HOST_FINGERPRINT_MISSING', '邀请缺少房主指纹或房主公钥，托管入网已拒绝；请让房主用 v2.7.0 重新生成邀请链接');
+    }
+    let calc = '';
+    try { calc = sha256Hex(Buffer.from(inv.hostPubkey, 'base64')); } catch { calc = ''; }
+    if (!calc || calc.slice(0, inv.hostFingerprint.length) !== inv.hostFingerprint) {
+      fail('E_HOST_FINGERPRINT_MISMATCH', '邀请中的房主指纹与房主公钥不一致，已拒绝入网');
     }
     const pre = await this._relayPreflight({ link, ...(spki ? { spkiFingerprint: spki } : {}) });
     if (!pre || !pre.ok) fail(pre && pre.code || 'E_RELAY_PREFLIGHT', (pre && pre.reason) || 'relay preflight failed');
@@ -4962,8 +5044,39 @@ class WorkerCore {
     }
     let relayHost = '';
     try { relayHost = new URL(inv.origin).host; } catch { relayHost = inv.origin; }
+    this._pruneJoinPlans();
+    const planToken = `jp_${crypto.randomBytes(16).toString('base64url')}`;
+    const expiresAt = this.now() + 120000;
+    const spkiNorm = this._normalizeSpkiValue(spki || inv.spkiFingerprint || null);
+    const companionSnapshot = companion ? {
+      id: companion.id, companion_id: companion.companion_id || companion.id, name: companion.name || '伙伴',
+      description: companion.description || '', source: companion.source === 'custom' ? 'custom' : 'cindy',
+      avatar: companion.avatar && companion.avatar.src ? companion.avatar : { src: null, fallback: (companion.avatar && companion.avatar.fallback) || Array.from(String(companion.name || '伴'))[0] || '伴' },
+      home: companion.home || null, locality: 'local', locality_source: companion.locality_source || 'local',
+      device_name: companion.device_name || (companion.home && companion.home.deviceName) || null,
+    } : null;
+    this.joinPlans.set(planToken, {
+      token: planToken, created_at: this.now(), expires_at: expiresAt,
+      link_digest: sha256Hex(link),
+      guild_id: inv.guildId,
+      guild_name: inv.guildName || inv.guildId,
+      relay_origin: inv.origin,
+      encrypted: inv.origin.startsWith('wss://'),
+      plaintext_lan: inv.origin.startsWith('ws://'),
+      warning: inv.warning || pre.warning || null,
+      host_fingerprint: inv.hostFingerprint,
+      host_pubkey: inv.hostPubkey,
+      spki_fingerprint: spkiNorm,
+      companion_id: companion ? companion.id : null,
+      companion_name: companion ? (companion.name || '伙伴') : null,
+      companion: companionSnapshot,
+      requires_companion_release: needsRelease,
+      as_companion: p.as_companion !== undefined ? p.as_companion : null,
+    });
     return {
       ok: true,
+      plan_token: planToken,
+      plan_expires_at: expiresAt,
       link,
       guild_id: inv.guildId,
       guild_name: inv.guildName || inv.guildId,
@@ -4973,9 +5086,10 @@ class WorkerCore {
       encrypted: inv.origin.startsWith('wss://'),
       plaintext_lan: inv.origin.startsWith('ws://'),
       warning: inv.warning || pre.warning || null,
-      host_fingerprint: inv.hostFingerprint || null,
+      host_fingerprint: inv.hostFingerprint,
       host_fingerprint_short: inv.hostFingerprint ? inv.hostFingerprint.slice(0, 8) : null,
-      companion: companion ? { id: companion.id, companion_id: companion.id, name: companion.name, source: companion.source, locality: companion.locality } : null,
+      spki_fingerprint: spkiNorm,
+      companion: companionSnapshot ? { id: companionSnapshot.id, companion_id: companionSnapshot.id, name: companionSnapshot.name, source: companionSnapshot.source, locality: 'local' } : null,
       requires_companion_release: needsRelease,
       requires_join_approval: true,
       preflight: { category: pre.category, identity_status: pre.identity_status, requires_host_confirmation: pre.requires_host_confirmation },
@@ -4985,15 +5099,48 @@ class WorkerCore {
 
   async _toolJoinInvite(p) {
     this._ensureReady();
-    checkKeys(p, ['link', 'spkiFingerprint', 'as_companion'], 'params');
-    const plan = await this._joinPlan(p);
+    checkKeys(p, ['plan_token', 'link', 'spkiFingerprint', 'as_companion'], 'params');
+    const token = optString(p, 'plan_token', { max: 200 });
+    if (!token) fail('E_JOIN_PLAN_REQUIRED', '缺少入网审批方案 plan_token；请先调用 join/plan 并完成本机确认弹窗');
+    this._pruneJoinPlans();
+    const planned = this.joinPlans.get(token);
+    if (!planned) fail('E_JOIN_PLAN_REQUIRED', '缺少或已过期的入网审批方案 plan_token；请先调用 join/plan 并完成本机确认弹窗');
+    this.joinPlans.delete(token);
+    if (planned.expires_at <= this.now()) fail('E_JOIN_PLAN_EXPIRED', '入网审批方案已过期，请重新确认');
+    const link = optString(p, 'link', { max: 2000 });
+    if (!link) fail('E_PLAN_MISMATCH', 'link 与已确认方案不一致');
+    if (sha256Hex(link) !== planned.link_digest) fail('E_PLAN_MISMATCH', 'link 与已确认方案不一致');
+    const spkiGiven = optString(p, 'spkiFingerprint', { max: 200 });
     let inv;
-    try { inv = parseInvite(plan.link, { spkiFingerprint: optString(p, 'spkiFingerprint', { max: 200 }) }); } catch (e) { fail(e.code || 'E_INVITE_INVALID', e.message); }
-    const release = plan.companion ? [plan.companion] : [];
+    try { inv = parseInvite(link, { spkiFingerprint: spkiGiven }); } catch (e) { fail(e.code || 'E_INVITE_INVALID', e.message); }
+    if (inv.expiresAt && this.now() > inv.expiresAt) fail('E_INVITE_EXPIRED', 'invite link has expired');
+    if (inv.guildId !== planned.guild_id) fail('E_PLAN_MISMATCH', 'guild_id 与已确认方案不一致');
+    if (!inv.hostFingerprint || inv.hostFingerprint !== planned.host_fingerprint) fail('E_PLAN_MISMATCH', '房主指纹与已确认方案不一致');
+    if (!inv.hostPubkey || inv.hostPubkey !== planned.host_pubkey) fail('E_PLAN_MISMATCH', '房主公钥与已确认方案不一致');
+    if (inv.origin.startsWith('wss://') !== planned.encrypted) fail('E_PLAN_MISMATCH', '传输加密状态与已确认方案不一致');
+    if (this._normalizeSpkiValue(spkiGiven || inv.spkiFingerprint || null) !== planned.spki_fingerprint) fail('E_PLAN_MISMATCH', 'spkiFingerprint 与已确认方案不一致');
+    if (p.as_companion !== undefined && p.as_companion !== null && String(p.as_companion).trim() !== '') {
+      const k = String(p.as_companion).trim();
+      const same = planned.companion_id && (k === planned.companion_id || k === planned.companion_name);
+      if (!same) fail('E_PLAN_MISMATCH', 'as_companion 与已确认方案不一致');
+    }
+    // Locked companion must still be an eligible local partner; never re-pick a different one.
+    if (planned.companion_id) {
+      const current = this._localCompanionCandidates().find((c) => c.id === planned.companion_id);
+      if (!current || current.locality !== 'local' || current.paused) {
+        fail('E_PLAN_MISMATCH', '本机伙伴列表或设备归属已变化，请重新确认入网方案');
+      }
+    }
+    let calc = '';
+    try { calc = sha256Hex(Buffer.from(inv.hostPubkey, 'base64')); } catch { calc = ''; }
+    if (!calc || calc.slice(0, inv.hostFingerprint.length) !== inv.hostFingerprint) {
+      fail('E_HOST_FINGERPRINT_MISMATCH', '邀请中的房主指纹与房主公钥不一致，已拒绝入网');
+    }
+    const release = planned.companion ? [planned.companion] : [];
     const res = await this._relayJoin({
-      link: plan.link,
+      link,
       confirmedOrigin: inv.origin,
-      ...(p.spkiFingerprint ? { spkiFingerprint: p.spkiFingerprint } : {}),
+      ...(planned.spki_fingerprint ? { spkiFingerprint: planned.spki_fingerprint } : {}),
       ...(inv.guildName ? { guildName: inv.guildName } : {}),
       copyPassport: false,
       release_companions: release,
@@ -5001,12 +5148,12 @@ class WorkerCore {
     return {
       ...res,
       managed: true,
-      guild_name: plan.guild_name,
-      relay_origin: plan.relay_origin,
-      host_fingerprint: plan.host_fingerprint,
-      companion_released: release.length > 0 ? { id: plan.companion.id, name: plan.companion.name } : null,
-      plaintext_lan: plan.plaintext_lan,
-      warning: plan.warning || res.warning || null,
+      guild_name: planned.guild_name,
+      relay_origin: planned.relay_origin,
+      host_fingerprint: planned.host_fingerprint,
+      companion_released: release.length > 0 ? { id: planned.companion.id, name: planned.companion.name } : null,
+      plaintext_lan: planned.plaintext_lan,
+      warning: planned.warning || res.warning || null,
     };
   }
 
