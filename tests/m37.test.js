@@ -27,8 +27,8 @@ test('M3.7 local companions per guild: batch add, pause/resume, remove, live syn
     assert.ok(Array.isArray(init.guild.local_companions));
     assert.equal(init.guild.local_companions.length, 0);
     const initialGuildId = init.active_guild_id;
-    const c1 = { id: 'comp_ha', companion_id: 'comp_ha', name: '哈基米老师', description: '架构把关 · 证据核验', role: 'member', source: 'cindy', avatar: { src: TINY_PNG, fallback: '哈' }, online: true, host_status: 'running', activity: { phase: 'running', workingPhase: 'thinking', summary: '核对边界' } };
-    const c2 = { id: 'comp_wang', companion_id: 'comp_wang', name: '小王同学', description: '产品体验 · 协作推进', role: 'admin', source: 'cindy', avatar: { src: null, fallback: '王' }, online: true, host_status: 'idle' };
+    const c1 = { id: 'comp_ha', companion_id: 'comp_ha', name: '哈基米老师', description: '架构把关 · 证据核验', role: 'member', source: 'cindy', home: { isSelf: true, online: true }, avatar: { src: TINY_PNG, fallback: '哈' }, online: true, host_status: 'running', activity: { phase: 'running', workingPhase: 'thinking', summary: '核对边界' } };
+    const c2 = { id: 'comp_wang', companion_id: 'comp_wang', name: '小王同学', description: '产品体验 · 协作推进', role: 'admin', source: 'cindy', home: { isSelf: true, online: true }, avatar: { src: null, fallback: '王' }, online: true, host_status: 'idle' };
     await assert.rejects(() => w.rpc('guild/addLocalCompanion', { companion: { id: 'x' } }), (e) => e.code === 'E_INVALID_ARGS');
     await w.rpc('guild/addLocalCompanion', { companion: c1 });
     await w.rpc('guild/addLocalCompanion', { companion: c2 });

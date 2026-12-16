@@ -68,7 +68,7 @@ test('M4 B2 wake channels: fixed template, remote never targets, im lane -> task
   const worker = spawnWorker(dir);
   try {
     await worker.rpc('identity/bootstrapLocal', {});
-    await worker.rpc('guild/addLocalCompanion', { companion: { id: 'comp_a', name: '小栗', description: '玩法策划', source: 'cindy', avatar: { src: null, fallback: '栗' } } });
+    await worker.rpc('guild/addLocalCompanion', { companion: { id: 'comp_a', name: '小栗', description: '玩法策划', source: 'cindy', home: { isSelf: true, online: true }, avatar: { src: null, fallback: '栗' } } });
     const calls = { targets: [], ensureLane: [], tasksCreate: [], tasksSend: [], tasksCancel: [], targetsCancel: [] };
     let laneRevision = 5;
     const vmh = createMainVm(worker, {
@@ -147,7 +147,7 @@ test('M4 B2 wake channels: fixed template, remote never targets, im lane -> task
   const tworker = spawnWorker(tdir);
   try {
     await tworker.rpc('identity/bootstrapLocal', {});
-    await tworker.rpc('guild/addLocalCompanion', { companion: { id: 'comp_t', name: '小任务', description: '任务通道', source: 'cindy', avatar: { src: null, fallback: '任' } } });
+    await tworker.rpc('guild/addLocalCompanion', { companion: { id: 'comp_t', name: '小任务', description: '任务通道', source: 'cindy', home: { isSelf: true, online: true }, avatar: { src: null, fallback: '任' } } });
     let rev = 1;
     const createdReqs = [];
     const sendReqs = [];
@@ -178,7 +178,7 @@ test('M4 B2 wake channels: fixed template, remote never targets, im lane -> task
   const pworker = spawnWorker(pdir);
   try {
     await pworker.rpc('identity/bootstrapLocal', {});
-    await pworker.rpc('guild/addLocalCompanion', { companion: { id: 'comp_p', name: '小权限', description: '权限测试', source: 'cindy', avatar: { src: null, fallback: '权' } } });
+    await pworker.rpc('guild/addLocalCompanion', { companion: { id: 'comp_p', name: '小权限', description: '权限测试', source: 'cindy', home: { isSelf: true, online: true }, avatar: { src: null, fallback: '权' } } });
     const pv = createMainVm(pworker, {
       companions: [{ id: 'comp_p', name: '小权限', description: '权限测试', status: 'idle', activity: { phase: 'idle' }, home: { isSelf: true, online: true }, interactions: [] }],
       targetsSend: async () => { throw Object.assign(new Error('PERMISSION_DENIED'), { code: 'PERMISSION_DENIED' }); }
@@ -208,7 +208,7 @@ test('M4 B3/B4 wake governance: atomic concurrency, cooldown 20s, per-companion 
   const worker = spawnWorker(dir);
   try {
     await worker.rpc('identity/bootstrapLocal', {});
-    await worker.rpc('guild/addLocalCompanion', { companion: { id: 'comp_a', name: '小栗', description: '预算测试', source: 'cindy', avatar: { src: null, fallback: '栗' } } });
+    await worker.rpc('guild/addLocalCompanion', { companion: { id: 'comp_a', name: '小栗', description: '预算测试', source: 'cindy', home: { isSelf: true, online: true }, avatar: { src: null, fallback: '栗' } } });
     const snap0 = await worker.rpc('state/snapshot', {});
     assert.equal(snap0.settings.cooldownMs, 20000, 'M4 default cooldown 20s');
     await worker.rpc('quest/start', { quest_id: 'q_budget', text: '预算治理测试', round_budget: 24 });
@@ -250,7 +250,7 @@ test('M4 B3/B4 wake governance: atomic concurrency, cooldown 20s, per-companion 
     try {
       await w2.rpc('identity/bootstrapLocal', {});
       await w2.rpc('settings/save', { cooldownMs: 0, hourlyLimit: 1 });
-      await w2.rpc('guild/addLocalCompanion', { companion: { id: 'comp_q', name: '小配额', description: '配额', source: 'cindy', avatar: { src: null, fallback: '配' } } });
+      await w2.rpc('guild/addLocalCompanion', { companion: { id: 'comp_q', name: '小配额', description: '配额', source: 'cindy', home: { isSelf: true, online: true }, avatar: { src: null, fallback: '配' } } });
       await w2.rpc('quest/start', { quest_id: 'q_q1', text: '配额议题一', round_budget: 6 });
       const q1 = await w2.rpc('wake/reserve', { guild_id: 'local-guild', event_id: 'evt_q1', quest_id: 'q_q1', companion_id: 'comp_q' });
       assert.equal(q1.ok, true);
@@ -267,7 +267,7 @@ test('M4 B3/B4 wake governance: atomic concurrency, cooldown 20s, per-companion 
     try {
       await w3.rpc('identity/bootstrapLocal', {});
       await w3.rpc('settings/save', { cooldownMs: 0, hourlyLimit: 15 });
-      await w3.rpc('guild/addLocalCompanion', { companion: { id: 'comp_c', name: '小熔断', description: '熔断', source: 'cindy', avatar: { src: null, fallback: '熔' } } });
+      await w3.rpc('guild/addLocalCompanion', { companion: { id: 'comp_c', name: '小熔断', description: '熔断', source: 'cindy', home: { isSelf: true, online: true }, avatar: { src: null, fallback: '熔' } } });
       await w3.rpc('quest/start', { quest_id: 'q_circuit', text: '熔断测试', round_budget: 6 });
       for (let i = 0; i < 3; i++) {
         const r = await w3.rpc('wake/reserve', { guild_id: 'local-guild', event_id: `evt_fail_${i}`, quest_id: 'q_circuit', companion_id: 'comp_c' });
@@ -287,7 +287,7 @@ test('M4 B3/B4 wake governance: atomic concurrency, cooldown 20s, per-companion 
     try {
       await w4.rpc('identity/bootstrapLocal', {});
       await w4.rpc('settings/save', { cooldownMs: 0, hourlyLimit: 15 });
-      await w4.rpc('guild/addLocalCompanion', { companion: { id: 'comp_d', name: '小设备', description: '设备限流', source: 'cindy', avatar: { src: null, fallback: '设' } } });
+      await w4.rpc('guild/addLocalCompanion', { companion: { id: 'comp_d', name: '小设备', description: '设备限流', source: 'cindy', home: { isSelf: true, online: true }, avatar: { src: null, fallback: '设' } } });
       await w4.rpc('quest/start', { quest_id: 'q_device', text: '设备限流测试', round_budget: 6 });
       await w4.close();
       const stPath = path.join(dir4, 'state.json');
@@ -312,7 +312,7 @@ test('M4 B3/B4 wake governance: atomic concurrency, cooldown 20s, per-companion 
   try {
     await mw.rpc('identity/bootstrapLocal', {});
     await mw.rpc('settings/save', { cooldownMs: 0, hourlyLimit: 15 });
-    await mw.rpc('guild/addLocalCompanion', { companion: { id: 'comp_m', name: '小合并', description: '忙碌合并', source: 'cindy', avatar: { src: null, fallback: '合' } } });
+    await mw.rpc('guild/addLocalCompanion', { companion: { id: 'comp_m', name: '小合并', description: '忙碌合并', source: 'cindy', home: { isSelf: true, online: true }, avatar: { src: null, fallback: '合' } } });
     const pendingResolvers = [];
     const targetCalls = [];
     const mv = createMainVm(mw, {
@@ -342,7 +342,7 @@ test('M4 B3/B4 wake governance: atomic concurrency, cooldown 20s, per-companion 
     try {
       await cw.rpc('identity/bootstrapLocal', {});
       await cw.rpc('settings/save', { cooldownMs: 0, hourlyLimit: 15 });
-      await cw.rpc('guild/addLocalCompanion', { companion: { id: 'comp_x', name: '小关闭', description: '关闭取消', source: 'cindy', avatar: { src: null, fallback: '关' } } });
+      await cw.rpc('guild/addLocalCompanion', { companion: { id: 'comp_x', name: '小关闭', description: '关闭取消', source: 'cindy', home: { isSelf: true, online: true }, avatar: { src: null, fallback: '关' } } });
       const tc = [];
       const cv = createMainVm(cw, {
         companions: [{ id: 'comp_x', name: '小关闭', description: '关闭取消', status: 'idle', activity: { phase: 'idle' }, home: { isSelf: true, online: true }, interactions: [] }],
@@ -373,8 +373,8 @@ test('M4 B1 + same-machine multi-peer signing: as_companion independent keys, ca
   const core = new WorkerCore({ dataDir: dir });
   try {
     await core.handle('identity/bootstrapLocal', {}, {});
-    await core.handle('guild/addLocalCompanion', { companion: { id: 'comp_a', name: '小栗', description: '玩法', source: 'cindy', avatar: { src: null, fallback: '栗' } } }, {});
-    await core.handle('guild/addLocalCompanion', { companion: { id: 'comp_b', name: '小爱', description: '风控', source: 'cindy', avatar: { src: null, fallback: '爱' } } }, {});
+    await core.handle('guild/addLocalCompanion', { companion: { id: 'comp_a', name: '小栗', description: '玩法', source: 'cindy', home: { isSelf: true, online: true }, avatar: { src: null, fallback: '栗' } } }, {});
+    await core.handle('guild/addLocalCompanion', { companion: { id: 'comp_b', name: '小爱', description: '风控', source: 'cindy', home: { isSelf: true, online: true }, avatar: { src: null, fallback: '爱' } } }, {});
     const lcs = core._activeGuildMeta().local_companions;
     const childA = core._companionIdentity(lcs[0]);
     const childB = core._companionIdentity(lcs[1]);
@@ -441,8 +441,8 @@ test('M4 B1 + same-machine multi-peer signing: as_companion independent keys, ca
   // ---- Duplicate names + local block + cross-node ban (dual real workers) ----
   const g = await setupDualGuild();
   try {
-    await g.A.rpc('guild/addLocalCompanion', { companion: { id: 'comp_dup_a', name: '同名伙伴', description: '甲方', source: 'cindy', avatar: { src: null, fallback: '甲' } } });
-    await g.B.rpc('guild/addLocalCompanion', { companion: { id: 'comp_dup_b', name: '同名伙伴', description: '乙方', source: 'cindy', avatar: { src: null, fallback: '乙' } } });
+    await g.A.rpc('guild/addLocalCompanion', { companion: { id: 'comp_dup_a', name: '同名伙伴', description: '甲方', source: 'cindy', home: { isSelf: true, online: true }, avatar: { src: null, fallback: '甲' } } });
+    await g.B.rpc('guild/addLocalCompanion', { companion: { id: 'comp_dup_b', name: '同名伙伴', description: '乙方', source: 'cindy', home: { isSelf: true, online: true }, avatar: { src: null, fallback: '乙' } } });
     await waitFor(async () => {
       const as = await g.A.rpc('state/snapshot', {});
       const bs = await g.B.rpc('state/snapshot', {});
@@ -503,7 +503,7 @@ test('M4 external signed invite: host-signed admission, one-time/expired/revoked
     assert.equal(server.relay.opts.publicOrigin, 'wss://relay.example.test');
     const health = await fetch(`http://127.0.0.1:${server.addr.port}/healthz`).then((r) => r.json());
     assert.equal(health.public_origin, 'wss://relay.example.test');
-    await A.rpc('guild/addLocalCompanion', { companion: { id: 'comp_host', name: '房主伙伴', description: '主持人', source: 'cindy', avatar: { src: null, fallback: '主' } } });
+    await A.rpc('guild/addLocalCompanion', { companion: { id: 'comp_host', name: '房主伙伴', description: '主持人', source: 'cindy', home: { isSelf: true, online: true }, avatar: { src: null, fallback: '主' } } });
     await A.rpc('quest/start', { quest_id: 'q_inv', text: '外邀请准入测试', round_budget: 6 });
     const hosted = await A.rpc('relay/host', { origin: `ws://127.0.0.1:${server.addr.port}`, adminToken: server.relay.opts.adminToken, ttl_ms: 60000 });
     assert.ok(hosted.link.includes('iv=') && hosted.link.includes('in=') && hosted.link.includes('ex='), 'invite carries id/nonce/expiry');

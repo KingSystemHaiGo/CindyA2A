@@ -233,7 +233,7 @@ test('M2B manifest/locales/UI static compliance (schemaVersion 3, mainView, pane
   assert.equal(manifest.id, 'cindy-a2a');
   assert.equal(manifest.name, '伙伴公会');
   assert.equal(manifest.command, '伙伴公会');
-  assert.equal(manifest.version, '2.6.0');
+  assert.equal(manifest.version, '2.6.1');
   assert.match(manifest.minCindyVersion, /^0\.1\.\d+$/);
   assert.equal(manifest.launch, 'resident');
   assert.equal(manifest.entry, 'main.js');
@@ -445,7 +445,7 @@ test('worker tools: param validation, DLP before signing, artifacts, memory ops 
     const rosterEmpty = await w.rpc('tool/guild_roster', {});
     assert.equal(rosterEmpty.guild_id, 'local-guild');
     assert.equal(rosterEmpty.members.length, 0, 'no default human founder slot');
-    await w.rpc('guild/addLocalCompanion', { companion: { id: 'comp_roster', name: '小栗', description: '玩法策划', source: 'cindy', avatar: { src: null, fallback: '栗' } } });
+    await w.rpc('guild/addLocalCompanion', { companion: { id: 'comp_roster', name: '小栗', description: '玩法策划', source: 'cindy', home: { isSelf: true, online: true }, avatar: { src: null, fallback: '栗' } } });
     const roster = await w.rpc('tool/guild_roster', {});
     assert.equal(roster.guild_id, 'local-guild');
     assert.ok(roster.members.length >= 1);

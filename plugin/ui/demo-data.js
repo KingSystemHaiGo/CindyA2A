@@ -3,10 +3,10 @@
   window.GuildDemoMessage = function () {
     var now = Date.now();
     var companions = [
-      { id: 'comp_1', name: '小栗', description: '玩法策划 · 数值直觉', status: 'idle', activity: { phase: 'idle', summary: null }, home: { isSelf: true, online: true }, avatar: { src: null, fallback: '栗' }, unread: false },
-      { id: 'comp_2', name: '小爱', description: '边界挑刺 · 风险审查', status: 'running', activity: { phase: 'running', workingPhase: 'thinking', summary: '核对冷却与吸血交互' }, home: { isSelf: true, online: true }, avatar: { src: null, fallback: '爱' }, unread: true },
-      { id: 'comp_3', name: '雅美紫', description: '原型实现 · 交互体验', status: 'idle', activity: { phase: 'idle', summary: null }, home: { isSelf: false, online: true }, avatar: { src: null, fallback: '雅' }, unread: false },
-      { id: 'comp_4', name: '哈基米', description: '架构把关 · 证据核验', status: 'idle', activity: { phase: 'idle', summary: null }, home: { isSelf: false, online: true }, avatar: { src: null, fallback: '哈' }, unread: false }
+      { id: 'comp_1', name: '小栗', description: '玩法策划 · 数值直觉', status: 'idle', activity: { phase: 'idle', summary: null }, home: { isSelf: true, online: true }, locality: 'local', avatar: { src: null, fallback: '栗' }, unread: false },
+      { id: 'comp_2', name: '小爱', description: '边界挑刺 · 风险审查', status: 'running', activity: { phase: 'running', workingPhase: 'thinking', summary: '核对冷却与吸血交互' }, home: { isSelf: true, online: true }, locality: 'local', avatar: { src: null, fallback: '爱' }, unread: true },
+      { id: 'comp_3', name: '雅美紫', description: '原型实现 · 交互体验', status: 'idle', activity: { phase: 'idle', summary: null }, home: { isSelf: false, online: true, deviceName: 'MAC-STUDIO-01' }, locality: 'remote', device_name: 'MAC-STUDIO-01', avatar: { src: null, fallback: '雅' }, unread: false },
+      { id: 'comp_4', name: '哈基米', description: '架构把关 · 证据核验', status: 'idle', activity: { phase: 'idle', summary: null }, home: { isSelf: false, online: true, deviceName: 'MAC-STUDIO-01' }, locality: 'remote', device_name: 'MAC-STUDIO-01', avatar: { src: null, fallback: '哈' }, unread: false }
     ];
     var localCompanions = [
       { id: 'comp_1', companion_id: 'comp_1', member_id: 'lc_demo_1', name: '小栗', description: '玩法策划 · 数值直觉', role: 'member', status: 'active', source: 'cindy', avatar: { src: null, fallback: '栗' }, online: true, host_status: 'idle', activity: { phase: 'idle', workingPhase: null, summary: null }, added_at: now - 3600000, updated_at: now - 60000 },
@@ -31,8 +31,8 @@
     var passport = [
       { companion_id: 'comp_1', allowed: true, guild_ids: ['g_starfire', 'g_dungeon'], name: '小栗', description: '玩法策划 · 数值直觉', avatar_glyph: '栗', source: 'cindy', updated_at: now - 60000, agent_card: agentCards[0] },
       { companion_id: 'comp_2', allowed: true, guild_ids: ['g_starfire'], name: '小爱', description: '边界挑刺 · 风险审查', avatar_glyph: '爱', source: 'cindy', updated_at: now - 30000, agent_card: agentCards[1] },
-      { companion_id: 'comp_3', allowed: false, guild_ids: [], name: '雅美紫', description: '原型实现 · 交互体验', avatar_glyph: '雅', source: 'cindy', updated_at: now - 120000, agent_card: null },
-      { companion_id: 'comp_4', allowed: false, guild_ids: [], name: '哈基米', description: '架构把关 · 证据核验', avatar_glyph: '哈', source: 'cindy', updated_at: now - 180000, agent_card: null }
+      { companion_id: 'comp_3', allowed: false, guild_ids: [], name: '雅美紫', description: '原型实现 · 交互体验', avatar_glyph: '雅', source: 'cindy', locality: 'remote', device_name: 'MAC-STUDIO-01', updated_at: now - 120000, agent_card: null },
+      { companion_id: 'comp_4', allowed: false, guild_ids: [], name: '哈基米', description: '架构把关 · 证据核验', avatar_glyph: '哈', source: 'cindy', locality: 'remote', device_name: 'MAC-STUDIO-01', updated_at: now - 180000, agent_card: null }
     ];
     var quests = [
       {
@@ -144,7 +144,7 @@
       inbox: { items: [], pending_count: 0, total: 0 },
       settings: { bannedWords: ['内部密钥', '未公开数值表'], hourlyLimit: 15, cooldownMs: 20000, wallClockMs: 1800000, readOnlyWhitelist: ['docs/design', 'src/combat'], partners: [], memoryConfirm: { enabled: false, guilds: [], sources: [] } },
       routine: { status: 'listening', listening: true },
-      alerts: {}, companions, unread_count: 2, local_presence: 'active',
+      device_env: { device_label: 'DESKTOP-DEMO', platform: 'windows' }, alerts: {}, companions, unread_count: 2, local_presence: 'active',
       demo_relay_invite: {
         ok: true, hosted: true, connected: true,
         link: 'http://192.168.1.20:8787/j/g_starfire#demo-invite-token&g=' + encodeURIComponent('星火游戏工坊') + '&fp=9f3a1c7e5b2d4a80&iv=inv_demo_001&in=demo-nonce-001&ex=' + (now + 86400000),

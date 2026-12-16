@@ -395,6 +395,22 @@ textarea { min-height: 64px; resize: vertical; }
 .partners-pane.hidden { display: none; }
 .partners-guide { border: 1px solid var(--cg-border-default); background: var(--cg-surface); padding: 8px 10px; border-radius: var(--cg-radius-md); font-size: 12px; color: var(--cg-text-secondary); }
 .partner-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.device-group-title { grid-column: 1 / -1; font-size: 11px; font-weight: 500; color: var(--cg-text-tertiary); margin: 4px 0 0; }
+.device-section { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 8px; padding-top: 4px; }
+.remote-device-section { border-top: 1px solid var(--cg-border-default); margin-top: 4px; }
+.unverified-device-section { grid-column: 1 / -1; }
+.device-row { display: flex; align-items: center; gap: 9px; padding: 8px 10px; border: 1px solid var(--cg-border-default); border-radius: var(--cg-radius-md); background: var(--cg-surface); }
+.device-row .avatar { width: 28px; height: 28px; font-size: 11px; }
+.device-row.wrong-device { border-color: var(--cg-status-warn); }
+.device-row.unverified { opacity: .88; }
+.passport-card.device-row { flex-direction: row; align-items: center; }
+.device-row-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.device-row-main strong { font-size: 12px; font-weight: 500; color: var(--cg-text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.device-row-meta { font-size: 11px; color: var(--cg-text-secondary); }
+.device-row-hint { font-size: 11px; color: var(--cg-text-tertiary); line-height: 1.4; }
+.wrong-device-tag { font-size: 10px; color: var(--cg-status-warn); }
+.device-remove-btn { flex-shrink: 0; font-size: 11px; padding: 4px 8px; }
+.activity-device { font-size: 11px; color: var(--cg-text-tertiary); }
 .partner-card { display: flex; align-items: flex-start; justify-content: flex-start; gap: 10px; width: 100%; padding: 10px; border: 1px solid var(--cg-border-default); border-radius: var(--cg-radius-md); background: var(--cg-surface); text-align: left; line-height: 1.35; transition: background .12s ease, border-color .12s ease; }
 .partner-card:hover { background: var(--cg-surface-hover); }
 .partner-card.selected { border-color: var(--cg-text-primary); background: var(--cg-surface-chip); }

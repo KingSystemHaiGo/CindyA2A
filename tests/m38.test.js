@@ -18,8 +18,8 @@ test('M3.8 decentralized peers + signed Agent Card sync: no human founder slot, 
     const snap0 = await g.A.rpc('state/snapshot', {});
     assert.equal(snap0.guild.members.some((m) => m.member_id === snap0.identity.member_id), false, 'no fixed human founder member slot');
     assert.equal(snap0.guild.members.some((m) => m.role === 'founder'), false, 'no founder Agent role');
-    await g.A.rpc('guild/addLocalCompanion', { companion: { id: 'comp_ha', companion_id: 'comp_ha', name: '哈基米老师', description: '架构把关 · 证据核验', role: 'member', source: 'cindy', avatar: { src: TINY_PNG, fallback: '哈' } } });
-    await g.B.rpc('guild/addLocalCompanion', { companion: { id: 'comp_wang', companion_id: 'comp_wang', name: '小王同学', description: '产品体验 · 协作推进', role: 'member', source: 'cindy', avatar: { src: null, fallback: '王' } } });
+    await g.A.rpc('guild/addLocalCompanion', { companion: { id: 'comp_ha', companion_id: 'comp_ha', name: '哈基米老师', description: '架构把关 · 证据核验', role: 'member', source: 'cindy', home: { isSelf: true, online: true }, avatar: { src: TINY_PNG, fallback: '哈' } } });
+    await g.B.rpc('guild/addLocalCompanion', { companion: { id: 'comp_wang', companion_id: 'comp_wang', name: '小王同学', description: '产品体验 · 协作推进', role: 'member', source: 'cindy', home: { isSelf: true, online: true }, avatar: { src: null, fallback: '王' } } });
     await waitFor(async () => {
       const bs = await g.B.rpc('state/snapshot', {});
       const as = await g.A.rpc('state/snapshot', {});
@@ -83,7 +83,7 @@ test('M3.8 external relay host/mint/join: one-step host, invite link with guild 
     const hostGuildId = created.snapshot.active_guild_id;
     const relayServer = await startRelay({ guildId: hostGuildId, keepDataDir: true });
     serverRef.server = relayServer;
-    await A.rpc('guild/addLocalCompanion', { companion: { id: 'comp_ha', companion_id: 'comp_ha', name: '哈基米老师', description: '架构把关', source: 'cindy', avatar: { src: null, fallback: '哈' } } });
+    await A.rpc('guild/addLocalCompanion', { companion: { id: 'comp_ha', companion_id: 'comp_ha', name: '哈基米老师', description: '架构把关', source: 'cindy', home: { isSelf: true, online: true }, avatar: { src: null, fallback: '哈' } } });
     await A.rpc('quest/start', { quest_id: 'q_ext_history', text: '外部联机历史协作', round_budget: 6 });
     const hosted = await A.rpc('relay/host', {
       origin: `ws://127.0.0.1:${relayServer.addr.port}`,
@@ -118,7 +118,7 @@ test('M3.8 external relay host/mint/join: one-step host, invite link with guild 
     // Guest's own local guild remains isolated; new guild is additive.
     assert.ok(snapB.guilds.some((g) => g.id === 'local-guild'), 'guest local guild remains');
     // Guest publishes its Agent Card; host sees it.
-    await B.rpc('guild/addLocalCompanion', { companion: { id: 'comp_wang', companion_id: 'comp_wang', name: '小王同学', description: '产品体验', source: 'cindy', avatar: { src: null, fallback: '王' } } });
+    await B.rpc('guild/addLocalCompanion', { companion: { id: 'comp_wang', companion_id: 'comp_wang', name: '小王同学', description: '产品体验', source: 'cindy', home: { isSelf: true, online: true }, avatar: { src: null, fallback: '王' } } });
     await waitFor(async () => (await A.rpc('state/snapshot', {})).guild.members.some((m) => m.remote_peer && m.profile.display_name === '小王同学'), 6000, 'host sees guest Agent Card');
     // Additional invite minting from hosted guild yields a fresh one-time token.
     const minted = await A.rpc('relay/mintInvite', { origin: `ws://127.0.0.1:${relayServer.addr.port}`, adminToken: relayServer.relay.opts.adminToken, ttl_ms: 3600000 });
@@ -249,8 +249,8 @@ test('M3.8 cindy.targets wake: direct bot delivery with untrusted context, stabl
   const worker = spawnWorker(dir);
   try {
     await worker.rpc('identity/bootstrapLocal', {});
-    await worker.rpc('guild/addLocalCompanion', { companion: { id: 'comp_a', name: '小栗', description: '玩法策划', source: 'cindy', avatar: { src: null, fallback: '栗' } } });
-    await worker.rpc('guild/addLocalCompanion', { companion: { id: 'comp_b', name: '小爱', description: '风险审查', source: 'cindy', avatar: { src: null, fallback: '爱' } } });
+    await worker.rpc('guild/addLocalCompanion', { companion: { id: 'comp_a', name: '小栗', description: '玩法策划', source: 'cindy', home: { isSelf: true, online: true }, avatar: { src: null, fallback: '栗' } } });
+    await worker.rpc('guild/addLocalCompanion', { companion: { id: 'comp_b', name: '小爱', description: '风险审查', source: 'cindy', home: { isSelf: true, online: true }, avatar: { src: null, fallback: '爱' } } });
     const calls = [];
     const vmh = createTargetVm(worker, { targetsSend: async (req) => { calls.push(req); return { taskId: 'task_' + calls.length, accepted: true, delivery: 'queue' }; } });
     await waitForState(vmh, (m) => m.snapshot && m.snapshot.guild.local_companions.length === 2 && m.targets && m.targets.available === true, 5000, 'main state with targets');
@@ -308,7 +308,7 @@ test('M3.8 cindy.targets wake: direct bot delivery with untrusted context, stabl
   try {
     await qWorker.rpc('identity/bootstrapLocal', {});
     await qWorker.rpc('settings/save', { hourlyLimit: 1, cooldownMs: 0 });
-    await qWorker.rpc('guild/addLocalCompanion', { companion: { id: 'comp_q', name: '小栗', description: '玩法策划', source: 'cindy', avatar: { src: null, fallback: '栗' } } });
+    await qWorker.rpc('guild/addLocalCompanion', { companion: { id: 'comp_q', name: '小栗', description: '玩法策划', source: 'cindy', home: { isSelf: true, online: true }, avatar: { src: null, fallback: '栗' } } });
     const qCalls = [];
     const qVmh = createTargetVm(qWorker, {
       companions: [{ id: 'comp_q', name: '小栗', description: '玩法策划', status: 'idle', activity: { phase: 'idle' }, home: { isSelf: true, online: true }, interactions: [] }],
@@ -330,7 +330,7 @@ test('M3.8 cindy.targets wake: direct bot delivery with untrusted context, stabl
   const uWorker = spawnWorker(uDir);
   try {
     await uWorker.rpc('identity/bootstrapLocal', {});
-    await uWorker.rpc('guild/addLocalCompanion', { companion: { id: 'comp_u', name: '小栗', description: '玩法策划', source: 'cindy', avatar: { src: null, fallback: '栗' } } });
+    await uWorker.rpc('guild/addLocalCompanion', { companion: { id: 'comp_u', name: '小栗', description: '玩法策划', source: 'cindy', home: { isSelf: true, online: true }, avatar: { src: null, fallback: '栗' } } });
     const uCalls = [];
     const uVmh = createTargetVm(uWorker, {
       companions: [{ id: 'comp_u', name: '小栗', description: '玩法策划', status: 'idle', activity: { phase: 'idle' }, home: { isSelf: true, online: true }, interactions: [] }],
@@ -358,7 +358,7 @@ test('M3.8 cindy.targets wake: direct bot delivery with untrusted context, stabl
   const oldWorker = spawnWorker(oldDir);
   try {
     await oldWorker.rpc('identity/bootstrapLocal', {});
-    await oldWorker.rpc('guild/addLocalCompanion', { companion: { id: 'comp_old', name: '小栗', description: '玩法策划', source: 'cindy', avatar: { src: null, fallback: '栗' } } });
+    await oldWorker.rpc('guild/addLocalCompanion', { companion: { id: 'comp_old', name: '小栗', description: '玩法策划', source: 'cindy', home: { isSelf: true, online: true }, avatar: { src: null, fallback: '栗' } } });
     const oldVmh = createTargetVm(oldWorker, { companions: [{ id: 'comp_old', name: '小栗', description: '玩法策划', status: 'idle', activity: { phase: 'idle' }, home: { isSelf: true, online: true }, interactions: [] }] });
     await waitForState(oldVmh, (m) => m.snapshot && m.snapshot.guild.local_companions.length === 1 && m.targets && m.targets.available === false, 5000, 'old host degraded state');
     assert.equal(oldVmh.sandbox.__cindyA2aInternals.targetState.reason, 'unsupported');
@@ -387,7 +387,7 @@ test('M3.8 browser: wallpaper transparency, purple-free icon centering, passport
   const holder = { worker };
   try {
     await worker.rpc('identity/bootstrapLocal', {});
-    await worker.rpc('guild/addLocalCompanion', { companion: { id: 'comp_panel', companion_id: 'comp_panel', name: '小栗', description: '玩法策划 · 实时观战', source: 'cindy', avatar: { src: null, fallback: '栗' } } });
+    await worker.rpc('guild/addLocalCompanion', { companion: { id: 'comp_panel', companion_id: 'comp_panel', name: '小栗', description: '玩法策划 · 实时观战', source: 'cindy', home: { isSelf: true, online: true }, avatar: { src: null, fallback: '栗' } } });
     const sendSent = [];
     let hostHandler = null;
     const sandbox = {

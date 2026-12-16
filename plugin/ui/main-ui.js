@@ -175,14 +175,33 @@
     snap = snap || state.snapshot;
     return (snap && Array.isArray(snap.passport)) ? snap.passport : [];
   }
+  function companionLocality(c) {
+    if (!c) return 'unverified';
+    if (c.locality === 'local' || c.locality === 'remote' || c.locality === 'unverified') return c.locality;
+    if (c.home && typeof c.home.isSelf === 'boolean') return c.home.isSelf ? 'local' : 'remote';
+    if (c.local && c.local.locality) return c.local.locality;
+    if (c.passport && c.passport.locality) return c.passport.locality;
+    if (c.source === 'custom' || (c.local && c.local.source === 'custom') || (c.passport && c.passport.source === 'custom')) return 'local';
+    return 'unverified';
+  }
+  function companionDeviceName(c) {
+    if (!c) return '';
+    return c.device_name || c.deviceName || (c.home && c.home.deviceName) || (c.local && c.local.device_name) || (c.passport && c.passport.device_name) || '';
+  }
+  function hostDeviceName() {
+    var snap = state.snapshot || {};
+    return (snap.device_env && snap.device_env.device_label) || (state.companions && state.companions.device_name) || '';
+  }
   function allCompanions(snap) {
     var map = {};
     var out = [];
     var push = function (c, extra) {
       if (!c || !c.id) return;
       if (map[c.id]) { map[c.id] = Object.assign({}, map[c.id], extra || {}); return; }
-      map[c.id] = Object.assign({}, c, extra || {});
-      out.push(map[c.id]);
+      var next = Object.assign({}, c, extra || {});
+      if (!next.locality && next.home && typeof next.home.isSelf === 'boolean') next.locality = next.home.isSelf ? 'local' : 'remote';
+      map[c.id] = next;
+      out.push(next);
     };
     hostCompanions().forEach(function (c) { push(c, { source: c.source || 'cindy' }); });
     passportEntries(snap).forEach(function (e) {
@@ -191,7 +210,10 @@
         id: e.companion_id, companion_id: e.companion_id, name: e.name || '伙伴',
         description: e.description || '', role: 'member', source: e.source || 'cindy',
         avatar: { src: null, fallback: e.avatar_glyph || Array.from(String(e.name || '伴'))[0] || '伴' },
-        online: true, status: 'idle', passport: e
+        online: true, status: 'idle', passport: e,
+        locality: e.locality || (e.source === 'custom' ? 'local' : 'unverified'),
+        device_name: e.device_name || null,
+        wrong_device: e.wrong_device === true || e.device_unverified === true
       });
     });
     localCompanions(snap).forEach(function (c) {
@@ -199,10 +221,88 @@
         id: c.id, companion_id: c.companion_id || c.id, name: c.name, description: c.description || '',
         role: c.role || 'member', source: c.source || 'custom', avatar: c.avatar || { src: null, fallback: '伴' },
         online: c.online !== false, status: c.host_status || (c.status === 'paused' ? 'paused' : 'idle'),
-        paused: c.status === 'paused', local: c
-      }, { local: c, paused: c.status === 'paused' });
+        paused: c.status === 'paused', local: c,
+        locality: c.locality || (c.source === 'custom' ? 'local' : 'unverified'),
+        device_name: c.device_name || null,
+        wrong_device: c.wrong_device === true || c.device_unverified === true
+      }, { local: c, paused: c.status === 'paused', locality: c.locality || (c.source === 'custom' ? 'local' : 'unverified'), device_name: c.device_name || null, wrong_device: c.wrong_device === true || c.device_unverified === true });
     });
     return out;
+  }
+  function splitCompanions(snap) {
+    var groups = { all: [], local: [], remote: [], unverified: [] };
+    allCompanions(snap).forEach(function (c) {
+      groups.all.push(c);
+      var loc = companionLocality(c);
+      if (loc === 'local') groups.local.push(c);
+      else if (loc === 'remote') groups.remote.push(c);
+      else groups.unverified.push(c);
+    });
+    return groups;
+  }
+  function deviceRetryError(code) {
+    if (code === 'E_REMOTE_COMPANION_NOT_LOCAL') return T.errRemoteCompanionNotLocal || '';
+    if (code === 'E_COMPANION_DEVICE_UNVERIFIED') return T.errCompanionDeviceUnverified || '';
+    return '';
+  }
+  function retryCompanionDevices() {
+    return U.request('companions/refresh', {}).then(function () { return refreshSnapshot(); }).catch(showError);
+  }
+  function buildRemoteDeviceSection(groups, options) {
+    options = options || {};
+    var nodes = [];
+    if (groups.remote.length) {
+      var remoteWrap = el('div', { className: 'device-section remote-device-section' });
+      remoteWrap.appendChild(el('div', { className: 'device-group-title', text: T.otherDevicePartners || '其他设备上的伙伴' }));
+      groups.remote.forEach(function (c) {
+        var device = companionDeviceName(c) || T.otherDeviceUnknown || '其他设备';
+        var online = c.online !== false && !c.paused;
+        var row = el('div', { className: 'device-row' + (options.rowClass ? (' ' + options.rowClass) : '') + (c.wrong_device ? ' wrong-device' : ''), 'data-companion-id': c.id });
+        row.appendChild(makeAvatar(c, groups.all, 'avatar-sm'));
+        var main = el('div', { className: 'device-row-main' }, [
+          el('strong', { text: c.name || '' }),
+          el('span', { className: 'device-row-meta', text: device + ' · ' + (online ? (T.onlineStatus || '在线') : (T.offlineStatus || '离线')) }),
+          el('span', { className: 'device-row-hint', text: fmt('otherDeviceHint', { device: device }) })
+        ]);
+        row.appendChild(main);
+        if (c.wrong_device) {
+          main.appendChild(el('span', { className: 'wrong-device-tag', text: T.wrongDeviceTag || '' }));
+          if (typeof options.onRemoveWrong === 'function') {
+            row.appendChild(el('button', {
+              type: 'button', className: 'secondary-btn device-remove-btn', text: T.removeFromThisDevice || T.removePartner || '',
+              onClick: function (ev) { if (ev && ev.stopPropagation) ev.stopPropagation(); options.onRemoveWrong(c); }
+            }));
+          }
+        }
+        remoteWrap.appendChild(row);
+      });
+      nodes.push(remoteWrap);
+    }
+    if (groups.unverified.length) {
+      var unWrap = el('div', { className: 'device-section companions-notice unverified-device-section' });
+      unWrap.appendChild(el('p', { text: fmt('deviceUnverifiedTitle', { n: groups.unverified.length }) }));
+      unWrap.appendChild(el('p', { className: 'field-hint', text: T.deviceUnverifiedHint || '' }));
+      groups.unverified.forEach(function (c) {
+        var row = el('div', { className: 'device-row unverified', 'data-companion-id': c.id });
+        row.appendChild(makeAvatar(c, groups.all, 'avatar-sm'));
+        row.appendChild(el('div', { className: 'device-row-main' }, [
+          el('strong', { text: c.name || '' }),
+          el('span', { className: 'device-row-meta', text: companionDeviceName(c) || (T.deviceUnverifiedLabel || '归属待核验') })
+        ]));
+        unWrap.appendChild(row);
+      });
+      unWrap.appendChild(el('div', { className: 'inline-actions' }, [
+        el('button', { type: 'button', className: 'secondary-btn device-retry-btn', text: T.retryDeviceCheck || '', onClick: function (ev) { if (ev && ev.stopPropagation) ev.stopPropagation(); retryCompanionDevices(); } })
+      ]));
+      nodes.push(unWrap);
+    }
+    return nodes;
+  }
+  function removeWrongDeviceCompanion(c) {
+    var req = c.local
+      ? U.request('partners/removeLocal', { id: c.id })
+      : U.request('passport/set', { companion_id: c.id, allowed: false, guild_ids: [] });
+    req.then(function () { return refreshSnapshot(); }).then(function () { if (U.showToast) U.showToast(T.saved || ''); }).catch(showError);
   }
   function profileForMember(snap, memberId) {
     if (!snap) return null;
@@ -461,11 +561,14 @@
       var comp = p.companion_id ? comps.find(function (x) { return x.id === p.companion_id || x.companion_id === p.companion_id; }) : null;
       var actText = compStatusText(comp || m);
       if (m.host_status === 'running' || (m.activity && m.activity.phase === 'running')) actText = (m.activity && m.activity.summary) || T.compStatusRunning || (zh ? '正在执行' : 'Working');
-      who.push({ id: m.member_id, name: m.unverified_label || p.unverified_label || p.display_name || p.agent_name || m.member_id, role: actText || (zh ? '待命' : 'Idle'), isAI: true, basis: 'local_child' });
+      var localDev = m.wrong_device ? (m.device_label || T.wrongDeviceTag || (zh ? '设备异常' : 'Wrong device')) : (T.deviceLocal || '本机');
+      who.push({ id: m.member_id, name: m.unverified_label || p.unverified_label || p.display_name || p.agent_name || m.member_id, role: (actText || (zh ? '待命' : 'Idle')) + ' · ' + localDev, isAI: true, basis: 'local_child' });
     });
     members.filter(function (m) { return m.remote_peer; }).slice(0, 3).forEach(function (m) {
       var p = m.profile || (snap.profiles && snap.profiles[m.member_id]) || {};
-      who.push({ id: m.member_id, name: m.unverified_label || p.unverified_label || p.display_name || p.agent_name || m.member_id, role: p.description || (zh ? '远端伙伴' : 'Remote peer'), isAI: true, basis: 'signed_agent_card' });
+      var remoteDev = p.device_label || m.device_label || companionDeviceName(m) || (zh ? '其他设备' : 'Other device');
+      var remotePlatform = p.platform || m.platform;
+      who.push({ id: m.member_id, name: m.unverified_label || p.unverified_label || p.display_name || p.agent_name || m.member_id, role: (p.description || (zh ? '远端伙伴' : 'Remote peer')) + ' · ' + remoteDev + (remotePlatform ? (' · ' + remotePlatform) : ''), isAI: true, basis: 'signed_agent_card' });
     });
     var humanAct = (snap.activity || []).some(function (a) { return a.member && a.member.is_human; });
     if (humanAct) who.push({ id: 'human', name: zh ? '你' : 'You', role: zh ? '决策/责任人' : 'Owner', isAI: false, basis: 'human_surface' });
@@ -610,11 +713,17 @@
         var peerActor = !profile.is_human && !!(profile.is_local_companion || profile.is_remote_peer || profile.is_ai);
         var name = profile.unverified_label || (profile.is_human ? (profile.display_name || (zh ? '你' : 'You')) : (profile.display_name || profile.agent_name || ''));
         var sub = profile.is_human ? (zh ? '责任人' : 'Owner') : (profile.description || profile.agent_name || '');
+        var actDev = null;
+        if (!profile.is_human) {
+          var devLabel = profile.locality === 'local' || profile.is_local_companion ? (T.deviceLocal || (zh ? '本机' : 'This device')) : (profile.device_label || companionDeviceName(profile) || null);
+          if (devLabel) actDev = devLabel + (profile.platform ? (' · ' + profile.platform) : '');
+        }
         main.appendChild(el('div', { className: 'activity-head' }, [
           peerActor ? el('span', { className: 'ai-badge', text: 'AI' }) : null,
           el('span', { className: 'activity-name', text: name }),
           el('span', { className: 'activity-user', text: sub ? ('· ' + sub) : '' }),
           el('span', { className: 'activity-role', text: item.provenance_unverified ? (zh ? '来源待核实' : 'Unverified source') : (peerActor ? (T.rolePeer || (zh ? '对等伙伴' : 'Peer')) : roleLabel(profile.role)) }),
+          actDev ? el('span', { className: 'activity-device', text: actDev }) : null,
           el('span', { className: 'activity-time', text: formatTime(item.ts) })
         ]));
       } else {
@@ -874,19 +983,22 @@
   function renderOutboundQuick(snap) {
     var list = $('outbound-quick-list'); if (!list) return;
     clear(list);
-    var outCount = localCompanions(snap).filter(function (c) { return c.status !== 'paused'; }).length;
+    var outCount = localCompanions(snap).filter(function (c) { return c.status !== 'paused' && c.wrong_device !== true && c.device_unverified !== true; }).length;
     setText('outbound-quick-count', fmt('passportOutboundCount', { n: outCount }));
+    var hostName = hostDeviceName();
+    setText('outbound-quick-title', hostName ? fmt('localPartnersWithDevice', { device: hostName }) : (T.passportQuickTitle || ''));
     var stepPassport = $('empty-step-passport'); if (stepPassport) stepPassport.classList.toggle('done', outCount > 0);
     var stepGuild = $('empty-step-guild'); if (stepGuild) stepGuild.classList.toggle('done', (snap.guilds || []).length > 0);
-    var choices = allCompanions(snap);
-    if (!choices.length) {
+    var groups = splitCompanions(snap);
+    var choices = groups.all;
+    if (!groups.all.length) {
       list.appendChild(el('div', { className: 'field-hint', text: T.passportNoCompanions || '' }));
       return;
     }
     var activeId = snap.active_guild_id || (snap.guild && snap.guild.id);
-    choices.forEach(function (c) {
+    groups.local.forEach(function (c) {
       if (c.source === 'custom' && !localCompanions(snap).some(function (lc) { return lc.id === c.id; })) return;
-      var selected = localCompanions(snap).some(function (lc) { return lc.id === c.id; });
+      var selected = localCompanions(snap).some(function (lc) { return lc.id === c.id && lc.wrong_device !== true && lc.device_unverified !== true; });
       var row = el('div', { className: 'outbound-quick-row', 'data-companion-id': c.id });
       row.appendChild(makeAvatar(c, choices, ''));
       row.appendChild(el('div', { className: 'quick-text' }, [
@@ -904,6 +1016,7 @@
       }));
       list.appendChild(row);
     });
+    buildRemoteDeviceSection(groups, { onRemoveWrong: removeWrongDeviceCompanion }).forEach(function (node) { list.appendChild(node); });
   }
 
 
@@ -1232,11 +1345,13 @@
       var displayName = m.unverified_label || p.unverified_label || (m.local_companion ? (m.profile ? (m.profile.display_name || m.profile.agent_name) : (p.display_name || p.agent_name || ''))
         : (m.remote_peer ? (p.display_name || p.agent_name || '') : (p.agent_name || '')));
       var desc = m.local_companion ? (m.description || p.description || '') : (m.remote_peer ? (p.description || p.agent_name || '') : (p.display_name || ''));
-      var statusText = m.paused ? (T.pausedStatus || '') : (m.online === false ? (T.offlineStatus || '') : (m.local_companion ? compStatusText(comp || m) : (m.status === 'afk' ? T.away : T.online)));
+      var statusText = m.wrong_device ? (T.wrongDeviceTag || T.offlineStatus || '') : (m.device_unverified ? (T.deviceUnverifiedLabel || T.offlineStatus || '') : (m.paused ? (T.pausedStatus || '') : (m.online === false ? (T.offlineStatus || '') : (m.local_companion ? compStatusText(comp || m) : (m.status === 'afk' ? T.away : T.online)))));
+      var memberDev = m.local_companion ? (m.wrong_device ? (m.device_label || null) : (m.device_unverified ? null : (T.deviceLocal || '本机'))) : (m.device_label || p.device_label || null);
+      var memberDevText = memberDev ? (' · ' + memberDev + ((p.platform || m.platform) && !m.local_companion ? (' · ' + (p.platform || m.platform)) : '')) : '';
       row.appendChild(el('div', { className: 'member-text' }, [
         el('strong', { text: displayName }),
         el('span', { text: desc }),
-        el('span', { className: 'member-status-line', text: (T.rolePeer || roleLabel('member')) + ' · ' + statusText })
+        el('span', { className: 'member-status-line', text: (T.rolePeer || roleLabel('member')) + ' · ' + statusText + memberDevText })
       ]));
       if (m.local_companion) {
         var actions = el('div', { className: 'member-actions' });
@@ -1344,12 +1459,21 @@
       source: c.source === 'custom' ? 'custom' : 'cindy',
       avatar: c.avatar || { src: null, fallback: Array.from(c.name || '伙')[0] || '伙' },
       online: c.home ? c.home.online !== false : (c.online !== false),
+      home: c.home || (c.local && c.local.home) || null,
+      locality: companionLocality(c),
+      locality_source: c.locality_source || 'home',
+      device_name: companionDeviceName(c) || null,
       host_status: c.status || 'idle',
       activity: c.activity || { phase: 'idle', workingPhase: null, summary: null }
     };
   }
   function toggleLocalCompanion(c, selected) {
     if (busyCompanions[c.id]) return;
+    if (!selected) {
+      var loc = companionLocality(c);
+      if (loc === 'remote') { showError(new Error(T.errRemoteCompanionNotLocal || 'E_REMOTE_COMPANION_NOT_LOCAL')); return; }
+      if (loc === 'unverified') { showError(new Error(T.errCompanionDeviceUnverified || 'E_COMPANION_DEVICE_UNVERIFIED')); return; }
+    }
     busyCompanions[c.id] = true;
     var p = selected
       ? U.request('partners/removeLocal', { id: c.id })
@@ -1396,8 +1520,10 @@
       setText('partners-retry-btn', T.partnersAuthorize || T.settingsRetryCompanions || '');
     } else notice.classList.add('hidden');
     var grid = $('partners-companion-grid'); clear(grid);
-    var choices = allCompanions(snap);
-    choices.forEach(function (c) {
+    var groups = splitCompanions(snap);
+    var hostName = hostDeviceName();
+    grid.appendChild(el('div', { className: 'device-group-title device-group-full', text: hostName ? fmt('localPartnersWithDevice', { device: hostName }) : (T.passportQuickTitle || '本机伙伴') }));
+    groups.local.forEach(function (c) {
       var selected = !!selectedMap[c.id];
       var lc = selectedMap[c.id] || null;
       var paused = lc ? lc.status === 'paused' : false;
@@ -1408,7 +1534,7 @@
         'data-companion-id': c.id,
         onClick: function () { toggleLocalCompanion(c, selected); }
       }, [
-        makeAvatar(c, choices, ''),
+        makeAvatar(c, groups.all, ''),
         el('div', { className: 'partner-card-main' }, [
           el('div', { className: 'partner-card-name-row' }, [
             el('span', { className: 'partner-card-name', text: c.name || '' }),
@@ -1432,8 +1558,9 @@
       card.appendChild(toggle);
       grid.appendChild(card);
     });
+    buildRemoteDeviceSection(groups, { onRemoveWrong: removeWrongDeviceCompanion }).forEach(function (node) { grid.appendChild(node); });
     var empty = $('partners-empty');
-    if (!choices.length) {
+    if (!groups.all.length) {
       empty.classList.remove('hidden');
       setText('partners-empty-title', T.partnersNoSelection || '');
       setText('partners-empty-desc', T.partnersNoSelectionDesc || '');
@@ -1453,11 +1580,20 @@
   }
   function setPassport(c, allowed, guildIds) {
     if (busyPassport[c.id]) return;
+    if (allowed) {
+      var loc = companionLocality(c);
+      if (loc === 'remote') { showError(new Error(T.errRemoteCompanionNotLocal || 'E_REMOTE_COMPANION_NOT_LOCAL')); return; }
+      if (loc === 'unverified' && c.source !== 'custom') { showError(new Error(T.errCompanionDeviceUnverified || 'E_COMPANION_DEVICE_UNVERIFIED')); return; }
+    }
     busyPassport[c.id] = true;
     var companion = {
       id: c.id, name: c.name || '伙伴', description: c.description || '',
       source: c.source === 'custom' ? 'custom' : 'cindy',
-      avatar: { src: null, fallback: (c.avatar && c.avatar.fallback) || Array.from(String(c.name || '伴'))[0] || '伴' }
+      avatar: { src: null, fallback: (c.avatar && c.avatar.fallback) || Array.from(String(c.name || '伴'))[0] || '伴' },
+      home: c.home || (c.local && c.local.home) || null,
+      locality: companionLocality(c),
+      locality_source: c.locality_source || 'home',
+      device_name: companionDeviceName(c) || null
     };
     U.request('passport/set', { companion_id: c.id, allowed: !!allowed, guild_ids: guildIds || [], companion: companion })
       .then(function () { delete busyPassport[c.id]; return refreshSnapshot(); })
@@ -1494,11 +1630,16 @@
       setText('passport-notice-text', (cstate.reason === 'unsupported' ? T.partnersUnsupported : T.partnersDenied) || T.settingsCompanionDenied);
     } else notice.classList.add('hidden');
     var list = $('passport-list'); clear(list);
-    var choices = allCompanions(snap);
-    if (!choices.length) {
+    var groups = splitCompanions(snap);
+    var choices = groups.all;
+    var hostName = hostDeviceName();
+    if (groups.local.length) {
+      list.appendChild(el('div', { className: 'device-group-title', text: hostName ? fmt('localPartnersWithDevice', { device: hostName }) : (T.passportQuickTitle || '本机伙伴') }));
+    }
+    if (!groups.local.length && !groups.remote.length && !groups.unverified.length) {
       list.appendChild(el('div', { className: 'partners-empty' }, [el('p', { text: T.passportNoCompanions || '' }), el('p', { className: 'field-hint', text: T.passportHostHint || '' })]));
     }
-    choices.forEach(function (c) {
+    groups.local.forEach(function (c) {
       var entry = passportEntryFor(snap, c.id);
       var allowed = !!(entry && entry.allowed);
       var guildIds = entry && Array.isArray(entry.guild_ids) ? entry.guild_ids.slice() : [];
@@ -1550,6 +1691,7 @@
       }
       list.appendChild(card);
     });
+    buildRemoteDeviceSection(groups, { onRemoveWrong: removeWrongDeviceCompanion, rowClass: 'passport-card read-only' }).forEach(function (node) { list.appendChild(node); });
     var relayStatus = connectionLabel(snap);
     setText('relay-status-label', relayStatus.label);
     setText('relay-revoke-btn', T.relayRevokeInvite || '');

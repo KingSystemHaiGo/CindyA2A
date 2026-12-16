@@ -49,8 +49,8 @@ test('v5 R5 identity attribution: no silent lcs[0] fallback, name/ID/host contex
   const core = new WorkerCore({ dataDir: dir });
   try {
     await core.handle('identity/bootstrapLocal', {}, {});
-    await core.handle('guild/addLocalCompanion', { companion: { id: 'comp_a', name: '小栗', description: '玩法', source: 'cindy', avatar: { src: null, fallback: '栗' } } }, {});
-    await core.handle('guild/addLocalCompanion', { companion: { id: 'comp_b', name: '小爱', description: '风控', source: 'cindy', avatar: { src: null, fallback: '爱' } } }, {});
+    await core.handle('guild/addLocalCompanion', { companion: { id: 'comp_a', name: '小栗', description: '玩法', source: 'cindy', home: { isSelf: true, online: true }, avatar: { src: null, fallback: '栗' } } }, {});
+    await core.handle('guild/addLocalCompanion', { companion: { id: 'comp_b', name: '小爱', description: '风控', source: 'cindy', home: { isSelf: true, online: true }, avatar: { src: null, fallback: '爱' } } }, {});
     // Human quest start is attributed to human surface, not a companion.
     const start = await core.handle('quest/start', { quest_id: 'q_attr', text: '身份归属测试', round_budget: 6 }, {});
     assert.equal(start.ok, true);
@@ -67,7 +67,7 @@ test('v5 R5 identity attribution: no silent lcs[0] fallback, name/ID/host contex
     const hostCtx = await core.handle('tool/guild_ask_peer', { quest_id: 'q_attr', to_member_id: 'm_x', question: 'host context', __host_context: { companion_id: 'comp_a' } }, {});
     assert.equal(hostCtx.author_member, core._activeGuildMeta().local_companions[0].member_id);
     // Duplicate names become ambiguous and must reject rather than choose one.
-    await core.handle('guild/addLocalCompanion', { companion: { id: 'comp_dup', name: '小栗', description: '另一个同名人', source: 'cindy', avatar: { src: null, fallback: '栗' } } }, {});
+    await core.handle('guild/addLocalCompanion', { companion: { id: 'comp_dup', name: '小栗', description: '另一个同名人', source: 'cindy', home: { isSelf: true, online: true }, avatar: { src: null, fallback: '栗' } } }, {});
     const ambiguous = await core.handle('tool/guild_ask_peer', { quest_id: 'q_attr', to_member_id: 'm_x', question: 'ambiguous', as_companion: '小栗' }, {}).then(() => null, (e) => e);
     assert.ok(ambiguous && ambiguous.code === 'E_COMPANION_AMBIGUOUS');
     assert.match(ambiguous.message, /comp_a|comp_dup/);
@@ -127,8 +127,8 @@ test('v5 R1/R3 auto memory pipeline: default capture, 4-hop provenance, trust de
     await A.rpc('relay/join', { link: linkA, confirmedOrigin: parsedA.origin, createGuild: true });
     await A.rpc('guild/admit', { member_id: bInfo.member_id, pubkey: bInfo.pubkey, role: 'member' });
     // Second guild for A? default active local-guild replaced by relay join guild? We'll use current active guild.
-    await A.rpc('guild/addLocalCompanion', { companion: { id: 'comp_a', name: '小栗', description: '玩法', source: 'cindy', avatar: { src: null, fallback: '栗' } } });
-    await A.rpc('guild/addLocalCompanion', { companion: { id: 'comp_b', name: '小爱', description: '边界', source: 'cindy', avatar: { src: null, fallback: '爱' } } });
+    await A.rpc('guild/addLocalCompanion', { companion: { id: 'comp_a', name: '小栗', description: '玩法', source: 'cindy', home: { isSelf: true, online: true }, avatar: { src: null, fallback: '栗' } } });
+    await A.rpc('guild/addLocalCompanion', { companion: { id: 'comp_b', name: '小爱', description: '边界', source: 'cindy', home: { isSelf: true, online: true }, avatar: { src: null, fallback: '爱' } } });
     await A.rpc('quest/start', { quest_id: 'q_auto', text: '过载护盾自动沉淀', round_budget: 6 });
     const v1 = await A.rpc('tool/guild_publish_artifact', { quest_id: 'q_auto', title: '方案草案', kind: 'note', content: '# 草案 v1\n\n- 反伤吃暴击', as_companion: 'comp_a' });
     const v2 = await A.rpc('tool/guild_publish_artifact', { quest_id: 'q_auto', title: '方案草案', kind: 'note', content: '# 草案 v2\n\n- 反伤不吃暴击\n- 冷却 1.2 秒', as_companion: 'comp_a' });
@@ -262,7 +262,7 @@ test('v5 R1/R2/R3 memory governance red team: poison quarantine, conflict dual r
     assert.equal(restored.ok, true);
     assert.equal(restored.card.id, edited.card.id);
     // Confirm-before-save gate: default off; enabled per guild/source holds candidates until confirm.
-    await core.handle('guild/addLocalCompanion', { companion: { id: 'comp_a', name: '小栗', description: '玩法', source: 'cindy', avatar: { src: null, fallback: '栗' } } }, {});
+    await core.handle('guild/addLocalCompanion', { companion: { id: 'comp_a', name: '小栗', description: '玩法', source: 'cindy', home: { isSelf: true, online: true }, avatar: { src: null, fallback: '栗' } } }, {});
     await core.handle('settings/save', { memoryConfirm: { enabled: true, guilds: [], sources: ['local'] } }, {});
     await core.handle('quest/start', { quest_id: 'q_confirm', text: '需确认议题', round_budget: 6 }, {});
     const pending = await core.handle('tool/guild_post', { quest_id: 'q_confirm', kind: 'proposal', text: '方案讨论', as_companion: 'comp_a' }, {});
@@ -344,8 +344,8 @@ test('v5 UI suite: zero check cards/empty 3-step/editorial layout, live Markdown
   let cdp = null;
   try {
     await worker.rpc('identity/bootstrapLocal', {});
-    await worker.rpc('guild/addLocalCompanion', { companion: { id: 'comp_a', name: '小栗', description: '玩法策划', source: 'cindy', avatar: { src: null, fallback: '栗' }, host_status: 'idle', activity: { phase: 'idle' } } });
-    await worker.rpc('guild/addLocalCompanion', { companion: { id: 'comp_b', name: '小爱', description: '风险审查', source: 'cindy', avatar: { src: null, fallback: '爱' }, host_status: 'running', activity: { phase: 'running', workingPhase: 'thinking', summary: '核对冷却与吸血交互' } } });
+    await worker.rpc('guild/addLocalCompanion', { companion: { id: 'comp_a', name: '小栗', description: '玩法策划', source: 'cindy', home: { isSelf: true, online: true }, avatar: { src: null, fallback: '栗' }, host_status: 'idle', activity: { phase: 'idle' } } });
+    await worker.rpc('guild/addLocalCompanion', { companion: { id: 'comp_b', name: '小爱', description: '风险审查', source: 'cindy', home: { isSelf: true, online: true }, avatar: { src: null, fallback: '爱' }, host_status: 'running', activity: { phase: 'running', workingPhase: 'thinking', summary: '核对冷却与吸血交互' } } });
     const mainVm = createBrowserMainVm(worker, bridge);
     cdp = await launchChrome();
     await cdp.send('Page.enable');

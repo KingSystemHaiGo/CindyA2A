@@ -87,6 +87,38 @@ function sanitizeDiagFields(value, extra = {}, depth = 0) {
 }
 
 
+function sanitizeDeviceLabel(v) {
+  if (typeof v !== 'string') return null;
+  const cleaned = v.trim().replace(/[^A-Za-z0-9._-]/g, '').slice(0, 40);
+  return cleaned || null;
+}
+
+function hostDeviceEnv() {
+  const platform = process.platform === 'win32' ? 'windows' : (process.platform === 'darwin' ? 'macos' : process.platform);
+  let label = null;
+  try { label = sanitizeDeviceLabel(os.hostname()); } catch { label = null; }
+  return { device_label: label || 'this-device', platform };
+}
+
+function normalizeCompanionHome(home) {
+  if (!home || typeof home !== 'object' || Array.isArray(home)) return null;
+  return {
+    isSelf: typeof home.isSelf === 'boolean' ? home.isSelf : null,
+    online: home.online === false ? false : true,
+    deviceName: sanitizeDeviceLabel(home.deviceName),
+  };
+}
+
+function platformLabel(v) {
+  if (typeof v !== 'string') return null;
+  const s = v.trim().toLowerCase().slice(0, 16);
+  if (!s) return null;
+  if (s === 'win32' || s === 'windows') return 'windows';
+  if (s === 'darwin' || s === 'macos') return 'macos';
+  if (s === 'linux') return 'linux';
+  return s.replace(/[^a-z0-9._-]/g, '') || null;
+}
+
 const ROUTINE_TYPES = Object.freeze({
   'quest.created': ['guild_id', 'quest_id', 'to_member_id'],
   'round.advanced': ['guild_id', 'quest_id', 'round', 'phase', 'next_member', 'to_member_id'],
@@ -350,6 +382,7 @@ class WorkerCore {
     this._reconnectNextAt = null;
     this._lastReconnectError = null;
     this.companions = [];
+    this.companionLocality = this.state.companionLocality && typeof this.state.companionLocality === 'object' && !Array.isArray(this.state.companionLocality) ? this.state.companionLocality : {};
     this.presence = new PresenceManager({ now: this.now, quorum: 2 });
     this.quarantine = new IngressQuarantine({ now: this.now });
     this.governor = new QuotaGovernor({ now: this.now, limits: { memberPerHour: this.config.hourlyLimit } });
@@ -435,7 +468,7 @@ class WorkerCore {
   }
 
   _diagExport(limit = 50) {
-    let version = '2.6.0';
+    let version = '2.6.1';
     try { version = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'ghost.json'), 'utf8')).version || version; } catch { /* keep fallback */ }
     const conn = this.engine ? (this.engine.connected ? 'connected' : (this.transport?.state || 'disconnected')) : 'disconnected';
     const reconnecting = !!this._reconnectTimer || (this._reconnectAttempts > 0 && conn !== 'connected' && !!this.config.relay);
@@ -462,6 +495,15 @@ class WorkerCore {
           validation_errors: this.validationErrors.slice(-10).map((e) => ({ code: e.code, at: e.at })),
         },
         stats: { ...this.diagStats },
+        device_env: this._hostDeviceEnv(),
+        companions_home_summary: (Array.isArray(this.companions) ? this.companions : []).map((c) => ({
+          id: c.id, isSelf: c.home && typeof c.home.isSelf === 'boolean' ? c.home.isSelf : null,
+          online: c.home ? c.home.online !== false : null,
+          deviceName: c.home ? c.home.deviceName || null : null,
+          locality: c.locality || 'unverified',
+        })),
+        targets_local_ids: Array.isArray(this.wakeStatus?.targets_local_ids) ? this.wakeStatus.targets_local_ids.slice() : [],
+        targets_probe_retries: typeof this.wakeStatus?.targets_probe_retries === 'number' ? this.wakeStatus.targets_probe_retries : 0,
         wake: {
           ready: !!(this.wakeStatus && this.wakeStatus.ready),
           needs_permission_confirm: !!(this.wakeStatus && this.wakeStatus.needs_permission_confirm),
@@ -548,7 +590,64 @@ class WorkerCore {
       added_at: typeof raw.added_at === 'number' ? raw.added_at : this.now(),
       updated_at: typeof raw.updated_at === 'number' ? raw.updated_at : this.now(),
       card_version: Number.isInteger(raw.card_version) && raw.card_version > 0 ? raw.card_version : 1,
+      locality: (raw.locality === 'local' || raw.locality === 'remote' || raw.locality === 'unverified')
+        ? raw.locality : ((raw.source === 'cindy') ? 'unverified' : 'local'),
+      locality_source: typeof raw.locality_source === 'string' ? clampStr(raw.locality_source, 32) : (raw.source === 'cindy' ? null : 'custom'),
+      wrong_device: raw.wrong_device === true,
+      device_unverified: raw.device_unverified === true,
+      targets_warn: raw.targets_warn === true,
+      device_name: sanitizeDeviceLabel(raw.device_name) || (raw.home && typeof raw.home === 'object' ? sanitizeDeviceLabel(raw.home.deviceName) : null),
     };
+  }
+
+  _hostDeviceEnv() {
+    return hostDeviceEnv();
+  }
+
+  _resolveCompanionLocality(raw) {
+    const src = raw && typeof raw === 'object' ? raw : {};
+    const home = normalizeCompanionHome(src.home);
+    if (home && typeof home.isSelf === 'boolean') {
+      return { locality: home.isSelf ? 'local' : 'remote', source: 'home', home };
+    }
+    if (src.locality === 'local' || src.locality === 'remote' || src.locality === 'unverified') {
+      return {
+        locality: src.locality,
+        source: typeof src.locality_source === 'string' ? clampStr(src.locality_source, 32) : 'targets_list',
+        home,
+      };
+    }
+    return { locality: 'unverified', source: 'unverified', home };
+  }
+
+  _companionLocalityOf(cid, payload = null) {
+    const id = String(cid || '');
+    if (payload && (payload.source === 'custom')) return { locality: 'local', source: 'custom', home: null };
+    const reg = this.companionLocality[id];
+    if (reg && (reg.locality === 'local' || reg.locality === 'remote' || reg.locality === 'unverified')) {
+      return { locality: reg.locality, source: reg.source || reg.locality_source || 'registry', home: normalizeCompanionHome(reg.home || (reg.isSelf === null ? null : { isSelf: reg.isSelf, online: reg.online !== false, deviceName: reg.deviceName })) };
+    }
+    if (payload && payload.home && typeof payload.home === 'object' && typeof payload.home.isSelf === 'boolean') {
+      return this._resolveCompanionLocality(payload);
+    }
+    if (payload && (payload.locality === 'local' || payload.locality === 'remote' || payload.locality === 'unverified')) {
+      return { locality: payload.locality, source: typeof payload.locality_source === 'string' ? clampStr(payload.locality_source, 32) : 'targets_list', home: normalizeCompanionHome(payload.home) };
+    }
+    return { locality: 'unverified', source: 'unverified', home: null };
+  }
+
+  _validateCompanionLocal(cid, payload = null) {
+    const info = payload && typeof payload === 'object' ? payload : {};
+    const source = info.source === 'custom' ? 'custom' : (info.source === 'cindy' ? 'cindy' : null);
+    if (source === 'custom') return { locality: 'local', source: 'custom', home: null };
+    const loc = this._companionLocalityOf(cid, { ...info, source: source || 'cindy' });
+    if (loc.locality === 'remote') {
+      fail('E_REMOTE_COMPANION_NOT_LOCAL', `伙伴 ${cid} 运行在其他设备上，不能在本机放行、入会或唤醒；请前往对应设备操作`);
+    }
+    if (loc.locality !== 'local') {
+      fail('E_COMPANION_DEVICE_UNVERIFIED', `尚未确认伙伴 ${cid} 是否为本机伙伴，已拒绝放行与唤醒；请刷新伙伴列表后重试`);
+    }
+    return loc;
   }
 
   _passportKey(companionId) { return String(companionId || ''); }
@@ -649,6 +748,8 @@ class WorkerCore {
       owner_member_id: ownerId,
       owner_fingerprint: fp,
       state,
+      device_label: this._hostDeviceEnv().device_label,
+      platform: this._hostDeviceEnv().platform,
     };
   }
 
@@ -668,6 +769,8 @@ class WorkerCore {
       pubkey: payload.pubkey ? clampStr(String(payload.pubkey), 400) : null,
       guild_id: payload.guild_id ? clampStr(String(payload.guild_id), 120) : null,
       version: Number.isInteger(payload.version) && payload.version > 0 ? payload.version : 1,
+      device_label: sanitizeDeviceLabel(payload.device_label),
+      platform: platformLabel(payload.platform),
       updated_at: this.now(),
       ...extra,
     };
@@ -878,6 +981,10 @@ class WorkerCore {
       description: lc.description,
       avatar_glyph: (lc.avatar && lc.avatar.fallback) || '伴',
       source: lc.source || prev.source || 'cindy',
+      locality: lc.locality || prev.locality || (lc.source === 'custom' ? 'local' : 'unverified'),
+      wrong_device: lc.wrong_device === true,
+      device_unverified: lc.device_unverified === true,
+      device_name: lc.device_name || prev.device_name || null,
       updated_at: this.now(),
     };
     return this.passport[pid];
@@ -1019,7 +1126,10 @@ class WorkerCore {
         role: (this.log ? this.log.roles.get(m) : null) || s.role || base.role,
       };
     });
+    const hostEnv = this._hostDeviceEnv();
     for (const lc of (meta.local_companions || [])) {
+      const isWrong = lc.wrong_device === true || lc.locality === 'remote';
+      const isUnverified = lc.device_unverified === true || lc.locality === 'unverified';
       profiles[lc.member_id] = {
         member_id: lc.member_id,
         display_name: lc.name,
@@ -1031,7 +1141,13 @@ class WorkerCore {
         is_local_companion: true,
         description: lc.description,
         local_status: lc.status,
-        online: lc.online !== false,
+        online: !isWrong && !isUnverified && lc.online !== false,
+        locality: isWrong ? 'remote' : (isUnverified ? 'unverified' : 'local'),
+        wrong_device: isWrong,
+        device_unverified: isUnverified,
+        device_label: isWrong ? (lc.device_name || '其他设备') : (isUnverified ? null : '本机'),
+        host_device: hostEnv.device_label,
+        platform: isWrong ? null : hostEnv.platform,
       };
     }
     return profiles;
@@ -1061,6 +1177,7 @@ class WorkerCore {
           member_id: card.agent_id, display_name: card.name, agent_name: card.specialty || card.name,
           description: card.specialty || card.description || '', companion_id: card.companion_id || card.agent_id,
           avatar: { src: null, fallback: card.avatar_glyph || '伴' }, role: 'member', is_remote_peer: true, is_ai: true, attribution_basis: 'signed_agent_card',
+          locality: 'remote', device_label: card.device_label || null, platform: card.platform || null,
         };
       }
       const p = profiles[ev.member_id];
@@ -1413,6 +1530,7 @@ class WorkerCore {
       pendingWakes: this.pendingWakes,
       wakeStatus: this.wakeStatus,
       wakeBudget: this.wakeBudget,
+      companionLocality: this.companionLocality,
       memoryCandidates: this.memoryCandidates,
       pipelineRuns: this.pipelineRuns,
       diagStats: this.diagStats,
@@ -2330,22 +2448,34 @@ class WorkerCore {
     const presenceStatuses = this.presence.statuses();
     const profiles = this._resolveProfiles();
     const activeMeta = this._activeGuildMeta();
-    const localCompanionMembers = (activeMeta.local_companions || []).map((lc) => ({
-      member_id: lc.member_id,
-      role: 'member',
-      pubkey_fingerprint: null,
-      revoked: false,
-      status: lc.status === 'paused' ? 'afk' : (lc.online === false ? 'afk' : 'active'),
-      profile: profiles[lc.member_id],
-      local_companion: true,
-      companion_id: lc.companion_id || lc.id,
-      description: lc.description,
-      paused: lc.status === 'paused',
-      online: lc.online !== false,
-      source: lc.source,
-      host_status: lc.host_status || 'idle',
-      activity: lc.activity || { phase: 'idle', summary: null },
-    }));
+    const hostEnv = this._hostDeviceEnv();
+    const localCompanionMembers = (activeMeta.local_companions || []).map((lc) => {
+      const isWrong = lc.wrong_device === true || lc.locality === 'remote';
+      const isUnverified = lc.device_unverified === true || lc.locality === 'unverified';
+      const blockedDevice = isWrong || isUnverified;
+      return {
+        member_id: lc.member_id,
+        role: 'member',
+        pubkey_fingerprint: null,
+        revoked: false,
+        status: (lc.status === 'paused' || blockedDevice || lc.online === false) ? 'afk' : 'active',
+        profile: profiles[lc.member_id],
+        local_companion: true,
+        companion_id: lc.companion_id || lc.id,
+        description: lc.description,
+        paused: lc.status === 'paused',
+        online: !blockedDevice && lc.online !== false,
+        source: lc.source,
+        host_status: lc.host_status || 'idle',
+        activity: lc.activity || { phase: 'idle', summary: null },
+        locality: isWrong ? 'remote' : (isUnverified ? 'unverified' : 'local'),
+        wrong_device: isWrong,
+        device_unverified: isUnverified,
+        device_label: isWrong ? (lc.device_name || '其他设备') : (isUnverified ? null : '本机'),
+        host_device: hostEnv.device_label,
+        platform: isWrong || isUnverified ? null : hostEnv.platform,
+      };
+    });
     const localAgentIds = new Set((activeMeta.local_companions || []).map((lc) => lc.member_id));
     const remoteCards = Object.values(activeMeta.agent_cards || {}).filter((c) => c && c.owner_member_id !== log.memberId && c.state !== 'removed' && !localAgentIds.has(c.agent_id) && !this._isBlockedPubkey(c.pubkey || null));
     const remoteCardMembers = remoteCards.map((card) => ({
@@ -2359,6 +2489,7 @@ class WorkerCore {
         description: card.specialty || card.description || '', companion_id: card.companion_id || card.agent_id,
         avatar: { src: null, fallback: card.avatar_glyph || '伴' }, role: 'member',
         is_remote_peer: true, owner_member_id: card.owner_member_id || null, owner_fingerprint: card.owner_fingerprint || null,
+        locality: 'remote', device_label: card.device_label || null, platform: card.platform || null,
       },
       local_companion: false,
       remote_peer: true,
@@ -2367,6 +2498,9 @@ class WorkerCore {
       description: card.specialty || card.description || '',
       paused: card.state === 'paused',
       online: card.state !== 'paused',
+      locality: 'remote',
+      device_label: card.device_label || null,
+      platform: card.platform || null,
     }));
     const cardOwners = new Set();
     for (const c of remoteCards) {
@@ -2378,8 +2512,8 @@ class WorkerCore {
       return {
         member_id: m, role: 'member', pubkey_fingerprint: fp,
         revoked: log.revocations.has(m), status: presenceStatuses[m] || 'active',
-        profile: { member_id: m, display_name: `${fp.slice(0, 6)}`, agent_name: `远端伙伴 · ${fp.slice(0, 6)}`, companion_id: null, avatar: { src: null, fallback: '远' }, role: 'member', is_remote_peer: true },
-        local_companion: false, remote_peer: true, agent_card: null,
+        profile: { member_id: m, display_name: `${fp.slice(0, 6)}`, agent_name: `远端伙伴 · ${fp.slice(0, 6)}`, companion_id: null, avatar: { src: null, fallback: '远' }, role: 'member', is_remote_peer: true, locality: 'remote', device_label: null, platform: null },
+        local_companion: false, remote_peer: true, agent_card: null, locality: 'remote', device_label: null, platform: null,
         description: '', paused: false, online: true,
       };
     });
@@ -2413,6 +2547,10 @@ class WorkerCore {
       guild_ids: Array.isArray(e.guild_ids) ? e.guild_ids.slice() : [],
       name: e.name || '', description: e.description || '', avatar_glyph: e.avatar_glyph || '伴',
       source: e.source || 'cindy', updated_at: e.updated_at || null,
+      locality: e.locality || (e.source === 'custom' ? 'local' : (this.companionLocality[e.companion_id] && this.companionLocality[e.companion_id].locality) || 'unverified'),
+      wrong_device: e.wrong_device === true,
+      device_unverified: e.device_unverified === true,
+      device_name: e.device_name || null,
       agent_card: e.allowed ? {
         card_id: `card_${String(this._localCompanionMemberId(e.companion_id || e.companion_id || 'x')).slice(3)}`,
         agent_id: this._localCompanionMemberId(e.companion_id || e.companion_id || 'x'),
@@ -2421,6 +2559,7 @@ class WorkerCore {
         avatar_glyph: e.avatar_glyph || '伴', owner_member_id: log.memberId,
         owner_fingerprint: this.identity ? String(this.identity.fingerprint || '').slice(0, 16) : null,
         state: 'active', ownership: 'signature-bound',
+        device_label: hostEnv.device_label, platform: hostEnv.platform,
       } : null,
     }));
     const guilds = this._guildSummaries();
@@ -2514,7 +2653,17 @@ class WorkerCore {
     if (this.engine) connectionState = this.engine.connected ? 'connected' : (this.transport?.state || 'disconnected');
     const reconnecting = !!this._reconnectTimer || (this._reconnectAttempts > 0 && connectionState !== 'connected' && !!this.config.relay);
     if (reconnecting) connectionState = 'reconnecting';
+    const companionsHomeSummary = (Array.isArray(this.companions) ? this.companions : []).map((c) => ({
+      id: c.id, isSelf: c.home && typeof c.home.isSelf === 'boolean' ? c.home.isSelf : null,
+      online: c.home ? c.home.online !== false : null,
+      deviceName: c.home ? c.home.deviceName || null : null,
+      locality: c.locality || 'unverified',
+    }));
+    const targetsLocalIds = Array.isArray(this.wakeStatus && this.wakeStatus.targets_local_ids) ? this.wakeStatus.targets_local_ids.slice() : [];
     return {
+      device_env: { ...hostEnv },
+      companions_home_summary: companionsHomeSummary,
+      targets_local_ids: targetsLocalIds,
       identity: this._identityStatus(),
       connection: {
         state: connectionState,
@@ -2824,12 +2973,20 @@ class WorkerCore {
         if (!rid) fail('E_INVALID_ARGS', 'companion.id is required');
         if (typeof raw.name !== 'string' || !raw.name.trim()) fail('E_INVALID_ARGS', 'companion.name is required');
         const existing = meta.local_companions.find((c) => c.id === rid);
+        const source = raw.source === 'cindy' ? 'cindy' : (raw.source === 'custom' ? 'custom' : (existing ? existing.source : 'custom'));
+        const loc = this._validateCompanionLocal(rid, { ...raw, source });
         const candidate = {
           ...(existing || {}),
           ...raw,
           id: rid,
           name: raw.name,
-          source: raw.source === 'cindy' ? 'cindy' : (existing ? existing.source : 'custom'),
+          source,
+          locality: loc.locality,
+          locality_source: loc.source,
+          wrong_device: false,
+          device_unverified: false,
+          targets_warn: raw.targets_warn === true,
+          device_name: (loc.home && loc.home.deviceName) || sanitizeDeviceLabel(raw.device_name) || (existing && existing.device_name) || null,
           status: 'active',
           added_at: existing ? existing.added_at : this.now(),
           updated_at: this.now(),
@@ -2860,7 +3017,9 @@ class WorkerCore {
         const target = meta.local_companions.find((c) => c.id === rid);
         if (!target) fail('E_COMPANION_NOT_FOUND', `local companion not found: ${rid}`);
         meta.local_companions = meta.local_companions.filter((c) => c.id !== rid);
+        const rmPid = this._passportKey(target.companion_id || target.id);
         this._syncPassportEntry(target, this.config.guildId, false);
+        if (target.wrong_device || target.device_unverified) delete this.passport[rmPid];
         // Publish a signed card state=removed so peers stop showing this peer.
         try {
           const removedCopy = { ...target, status: 'active', card_version: (target.card_version || 1) + 1 };
@@ -2879,10 +3038,18 @@ class WorkerCore {
         const meta = this._activeGuildMeta();
         const target = meta.local_companions.find((c) => c.id === rid);
         if (!target) fail('E_COMPANION_NOT_FOUND', `local companion not found: ${rid}`);
+        if (status === 'active') {
+          if (target.wrong_device || target.locality === 'remote') {
+            fail('E_REMOTE_COMPANION_NOT_LOCAL', `伙伴 ${target.name} 运行在其他设备上，不能在本机恢复放行与唤醒`);
+          }
+          if (target.device_unverified || target.locality === 'unverified') {
+            fail('E_COMPANION_DEVICE_UNVERIFIED', `尚未确认伙伴 ${target.name} 是否为本机伙伴，不能在本机恢复放行与唤醒`);
+          }
+        }
         target.status = status;
         target.updated_at = this.now();
         target.card_version = (target.card_version || 1) + 1;
-        this._syncPassportEntry(target, this.config.guildId, true);
+        this._syncPassportEntry(target, this.config.guildId, status === 'active');
         this._saveState();
         await this._publishAgentCard(target, status === 'paused' ? 'paused' : 'active');
         this._emitStateChanged();
@@ -2902,15 +3069,34 @@ class WorkerCore {
         if (p.allowed && guildIds.length === 0) guildIds = [this.config.guildId];
         const info = p.companion && typeof p.companion === 'object' ? p.companion : {};
         const prevEntry = this._passportFor(cid) || {};
+        const source = info.source === 'custom' ? 'custom' : (info.source === 'cindy' ? 'cindy' : (prevEntry.source || 'cindy'));
+        const allowed = p.allowed === true && guildIds.length > 0;
+        let loc = null;
+        if (allowed) loc = this._validateCompanionLocal(cid, { ...info, source });
+        if (!allowed && (prevEntry.wrong_device === true || prevEntry.device_unverified === true)) {
+          delete this.passport[cid];
+          for (const g of Object.values(this.guilds)) {
+            g.local_companions = (g.local_companions || []).filter((c) => c.id !== cid && (c.companion_id || c.id) !== cid);
+          }
+          this._saveState();
+          this._emitStateChanged();
+          return {
+            ok: true, passport: null, removed: true,
+            local_companions: this._activeGuildMeta().local_companions.map((lc) => ({ ...lc })),
+          };
+        }
         const name = typeof info.name === 'string' && info.name.trim() ? clampStr(info.name.trim(), 80) : (prevEntry.name || '伙伴');
         const desc = typeof info.description === 'string' ? clampStr(info.description, 300) : (prevEntry.description || '');
         const av = info.avatar && typeof info.avatar === 'object' ? info.avatar : null;
         const glyph = av && typeof av.fallback === 'string' && av.fallback ? clampStr(av.fallback, 4) : (prevEntry.avatar_glyph || Array.from(name)[0] || '伴');
-        const source = info.source === 'custom' ? 'custom' : (prevEntry.source || 'cindy');
-        const allowed = p.allowed === true && guildIds.length > 0;
+        const passportLocality = allowed ? 'local' : (prevEntry.locality || (source === 'custom' ? 'local' : 'unverified'));
         this.passport[cid] = {
           companion_id: cid, allowed, guild_ids: guildIds, name, description: desc,
           avatar_glyph: glyph, source, updated_at: this.now(),
+          locality: passportLocality,
+          wrong_device: false,
+          device_unverified: false,
+          device_name: (loc && loc.home && loc.home.deviceName) || sanitizeDeviceLabel(info.device_name) || prevEntry.device_name || null,
         };
         const activeId = this.config.guildId;
         let activeChanged = null;
@@ -2924,6 +3110,9 @@ class WorkerCore {
               avatar: { src: av && typeof av.src === 'string' ? av.src : (idx >= 0 ? g.local_companions[idx].avatar && g.local_companions[idx].avatar.src : null), fallback: glyph },
               online: idx >= 0 ? g.local_companions[idx].online !== false : true,
               status: idx >= 0 ? g.local_companions[idx].status : 'active',
+              locality: 'local', locality_source: loc ? loc.source : 'registry',
+              wrong_device: false, device_unverified: false,
+              device_name: (loc && loc.home && loc.home.deviceName) || sanitizeDeviceLabel(info.device_name) || null,
               updated_at: this.now(),
             };
             const normalized = this._normalizeLocalCompanion(candidate);
@@ -2979,24 +3168,73 @@ class WorkerCore {
             src: typeof c.avatar.src === 'string' && c.avatar.src.startsWith('data:image/') && c.avatar.src.length <= 200000 ? c.avatar.src : null,
             fallback: typeof c.avatar.fallback === 'string' && c.avatar.fallback ? c.avatar.fallback.slice(0, 4) : c.name.slice(0, 1),
           } : { src: null, fallback: c.name.slice(0, 1) };
+          const loc = this._resolveCompanionLocality(c);
+          const home = loc.home;
+          const deviceName = (home && home.deviceName) || sanitizeDeviceLabel(c.device_name) || null;
+          const targetsWarn = c.targets_warn === true;
           safeList.push({
             id: c.id, name: clampStr(c.name, 80),
             description: typeof c.description === 'string' ? clampStr(c.description, 300) : '',
             status: typeof c.status === 'string' ? c.status : 'idle',
-            home: c.home && typeof c.home === 'object' ? { isSelf: !!c.home.isSelf, online: !!c.home.online, deviceName: typeof c.home.deviceName === 'string' ? c.home.deviceName : null } : { isSelf: true, online: true, deviceName: null },
+            home,
+            locality: loc.locality,
+            locality_source: loc.source,
+            local_verified: loc.locality === 'local',
+            targets_warn: targetsWarn,
+            device_name: deviceName,
+            device_label: deviceName || null,
+            platform: platformLabel(c.platform),
             activity: act, unread: !!c.unread, avatar: av,
             interactions: Array.isArray(c.interactions) ? c.interactions.slice(0, 8).map((x) => ({ ref: x.ref, kind: x.kind, title: x.title || null })) : [],
             lastReplyAt: typeof c.lastReplyAt === 'number' ? c.lastReplyAt : null,
           });
+          this.companionLocality[c.id] = {
+            id: c.id, locality: loc.locality, source: loc.source,
+            isSelf: home && typeof home.isSelf === 'boolean' ? home.isSelf : null,
+            online: home ? home.online !== false : (c.status !== 'offline'),
+            deviceName, home, updated_at: this.now(),
+          };
         }
         this.companions = safeList;
         const byId = new Map(safeList.map((c) => [c.id, c]));
         const changedActive = [];
+        const quarantined = [];
         for (const g of Object.values(this.guilds)) {
           for (const lc of (g.local_companions || [])) {
             if (lc.source !== 'cindy') continue;
             const live = byId.get(lc.companion_id || lc.id);
             if (!live) { lc.online = false; continue; }
+            const pid = this._passportKey(lc.companion_id || lc.id);
+            const localOk = live.locality === 'local';
+            if (!localOk) {
+              const isRemote = live.locality === 'remote';
+              lc.locality = live.locality;
+              lc.locality_source = live.locality_source;
+              lc.wrong_device = isRemote;
+              lc.device_unverified = !isRemote;
+              lc.targets_warn = live.targets_warn === true;
+              lc.device_name = live.device_name || lc.device_name || null;
+              lc.online = false;
+              lc.updated_at = this.now();
+              if (this.passport[pid]) {
+                const wasAllowed = this.passport[pid].allowed === true;
+                this.passport[pid].allowed = false;
+                this.passport[pid].guild_ids = [];
+                if (isRemote) this.passport[pid].wrong_device = true;
+                else this.passport[pid].device_unverified = true;
+                this.passport[pid].locality = live.locality;
+                this.passport[pid].device_name = live.device_name || null;
+                this.passport[pid].updated_at = this.now();
+                if (wasAllowed) quarantined.push({ companion_id: lc.companion_id || lc.id, name: lc.name, locality: live.locality, device_name: live.device_name || null });
+              }
+              continue;
+            }
+            lc.locality = 'local';
+            lc.locality_source = live.locality_source;
+            lc.wrong_device = false;
+            lc.device_unverified = false;
+            lc.targets_warn = live.targets_warn === true;
+            lc.device_name = live.device_name || null;
             const beforeSig = JSON.stringify([lc.name, lc.description, lc.avatar && lc.avatar.fallback]);
             lc.name = live.name || lc.name;
             lc.description = live.description || lc.description;
@@ -3006,11 +3244,14 @@ class WorkerCore {
             lc.activity = live.activity || lc.activity;
             lc.updated_at = this.now();
             const afterSig = JSON.stringify([lc.name, lc.description, lc.avatar && lc.avatar.fallback]);
-            const pid = this._passportKey(lc.companion_id || lc.id);
             if (this.passport[pid]) {
               this.passport[pid].name = lc.name;
               this.passport[pid].description = lc.description;
               this.passport[pid].avatar_glyph = (lc.avatar && lc.avatar.fallback) || this.passport[pid].avatar_glyph || '伴';
+              this.passport[pid].locality = 'local';
+              this.passport[pid].wrong_device = false;
+              this.passport[pid].device_unverified = false;
+              this.passport[pid].device_name = lc.device_name || null;
               this.passport[pid].updated_at = this.now();
             }
             if (beforeSig !== afterSig) {
@@ -3021,25 +3262,54 @@ class WorkerCore {
             }
           }
         }
+        // Self-heal historical passport entries that were allowed without a local_companions row.
+        for (const c of safeList) {
+          if (c.locality === 'local') continue;
+          const pid = this._passportKey(c.id);
+          const entry = this.passport[pid];
+          if (!entry) continue;
+          if (entry.allowed === true) quarantined.push({ companion_id: c.id, name: c.name, locality: c.locality, device_name: c.device_name || null });
+          entry.allowed = false;
+          entry.guild_ids = [];
+          entry.locality = c.locality;
+          entry.device_name = c.device_name || null;
+          if (c.locality === 'remote') entry.wrong_device = true;
+          else entry.device_unverified = true;
+          entry.updated_at = this.now();
+        }
         const meta = this._activeGuildMeta();
         if (this.log && this.log.memberId && safeList.length > 0) {
           const localId = this.log.memberId;
           const prev = meta.member_profiles[localId] || {};
-          if (!prev.companion_id) {
-            const chosen = safeList.find((c) => c.home.isSelf && c.home.online) || safeList[0];
-            meta.member_profiles[localId] = {
-              ...prev,
-              companion_id: chosen.id,
-              agent_name: prev.agent_name && prev.agent_name !== '本机伙伴' ? prev.agent_name : chosen.name,
-              avatar: prev.avatar && prev.avatar.src ? prev.avatar : chosen.avatar,
-            };
+          const prevComp = prev.companion_id ? byId.get(prev.companion_id) : null;
+          if (!prev.companion_id || (prevComp && prevComp.locality !== 'local')) {
+            const chosen = safeList.find((c) => c.locality === 'local' && c.home && c.home.online !== false)
+              || safeList.find((c) => c.locality === 'local') || null;
+            if (chosen) {
+              meta.member_profiles[localId] = {
+                ...prev,
+                companion_id: chosen.id,
+                agent_name: prev.agent_name && prev.agent_name !== '本机伙伴' ? prev.agent_name : chosen.name,
+                avatar: prev.avatar && prev.avatar.src ? prev.avatar : chosen.avatar,
+              };
+            } else if (prev.companion_id) {
+              meta.member_profiles[localId] = { ...prev, companion_id: null };
+            }
           }
         }
+        for (const q of quarantined) this._diag('wake', 'companion_wrong_device_quarantined', { companion_id: q.companion_id, locality: q.locality, device_label: q.device_name || null });
+        this._diag('ui', 'companions_synced', {
+          total: safeList.length,
+          local_count: safeList.filter((c) => c.locality === 'local').length,
+          remote_count: safeList.filter((c) => c.locality === 'remote').length,
+          unverified_count: safeList.filter((c) => c.locality === 'unverified').length,
+          companions_home_summary: safeList.map((c) => ({ id: c.id, isSelf: c.home && typeof c.home.isSelf === 'boolean' ? c.home.isSelf : null, online: c.home ? c.home.online !== false : null, deviceName: c.device_name || null, locality: c.locality })),
+        });
         this._saveState();
         for (const lc of changedActive) await this._publishAgentCard(lc);
         this._saveState();
         this._emitStateChanged();
-        return { ok: true, count: safeList.length };
+        return { ok: true, count: safeList.length, quarantined_count: quarantined.length };
       }
       case 'guild/admit': {
         checkKeys(p, ['member_id', 'pubkey', 'role'], 'params');
@@ -3600,6 +3870,10 @@ class WorkerCore {
         const meta = this._activeGuildMeta();
         const lc = (meta.local_companions || []).find((c) => c && (c.companion_id === companionId || c.id === companionId));
         if (!lc || lc.status !== 'active') return deny('companion_closed', 'E_PASSPORT_CLOSED');
+        if (lc.wrong_device || lc.locality === 'remote') return deny('wrong_device', 'E_REMOTE_COMPANION_NOT_LOCAL');
+        if (lc.device_unverified || lc.locality === 'unverified' || (!lc.locality && lc.local_verified !== true && lc.source !== 'custom')) {
+          return deny('device_unverified', 'E_COMPANION_DEVICE_UNVERIFIED');
+        }
         if (lc.source !== 'cindy') return deny('no_host_target', 'E_NO_HOST_TARGET');
         let childPub = null;
         try { childPub = this._companionIdentity(lc).publicKeyBase64; } catch { childPub = null; }
@@ -3737,7 +4011,8 @@ class WorkerCore {
           'companion_im_lanes', 'create_permission_mode', 'message_context', 'message_relay', 'im_entrance',
           'tasks_capabilities_ok', 'probe_error', 'probe_error_code', 'probe_error_message', 'needs_permission_confirm',
           'permission_hint', 'last_error', 'last_error_code', 'last_channel', 'last_event_id', 'last_at', 'probe',
-          'detected_at', 'permission_reconfirm_hint'];
+          'detected_at', 'permission_reconfirm_hint', 'targets_probe_count', 'targets_probe_retries',
+          'targets_local_ids', 'companions_home_summary', 'targets_probe_ok'];
         for (const k of Object.keys(p)) {
           if (!allowed.includes(k)) continue;
           this.wakeStatus[k] = p[k] === undefined ? null : p[k];

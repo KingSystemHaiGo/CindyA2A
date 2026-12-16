@@ -143,8 +143,8 @@ test('M3.5 activity stream v3: ordered structured cards with profiles, conclusio
   const g = await setupDualGuild();
   try {
     const bId = g.bInfo.member_id;
-    await g.A.rpc('guild/addLocalCompanion', { companion: { id: 'comp_a', companion_id: 'comp_a', name: '小栗', description: '玩法策划', role: 'member', source: 'cindy', avatar: { src: null, fallback: '栗' } } });
-    await g.B.rpc('guild/addLocalCompanion', { companion: { id: 'comp_b', companion_id: 'comp_b', name: '小爱', description: '风险审查', role: 'member', source: 'cindy', avatar: { src: null, fallback: '爱' } } });
+    await g.A.rpc('guild/addLocalCompanion', { companion: { id: 'comp_a', companion_id: 'comp_a', name: '小栗', description: '玩法策划', role: 'member', source: 'cindy', home: { isSelf: true, online: true }, avatar: { src: null, fallback: '栗' } } });
+    await g.B.rpc('guild/addLocalCompanion', { companion: { id: 'comp_b', companion_id: 'comp_b', name: '小爱', description: '风险审查', role: 'member', source: 'cindy', home: { isSelf: true, online: true }, avatar: { src: null, fallback: '爱' } } });
     const questId = 'q_activity';
     await confirmAnchor(g.A, { questId, text: '过载护盾机制攻坚', wallClockMs: 60000 });
     await waitFor(async () => (await g.B.rpc('state/snapshot', {})).quests.some((q) => q.quest_id === questId && q.phase === 'active'), 5000, 'B absorbs start');
