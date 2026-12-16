@@ -58,6 +58,24 @@
 
     <div class="settings-group">
       <div class="settings-group-head">
+        <h3 id="group-memory-title">团队经验沉淀</h3>
+        <p id="group-memory-desc">默认自动沉淀为未核实团队结论；只有需要逐步确认时才打开。</p>
+      </div>
+      <div class="settings-row">
+        <div class="settings-row-label"><div class="title" id="label-memory-confirm">沉淀前需要我的确认</div><div class="desc" id="label-memory-confirm-desc">默认关闭。开启后可限定只对某些公会或来源生效；本地代码仓与个人经验仍需独立确认。</div></div>
+        <div class="settings-row-control"><input id="settings-memory-confirm" type="checkbox"></div>
+      </div>
+      <div class="settings-row hidden" id="settings-memory-scope-row">
+        <div class="settings-row-label"><div class="title" id="label-memory-scope">适用范围</div><div class="desc" id="label-memory-scope-desc">留空表示全部公会与全部来源。</div></div>
+        <div class="settings-row-control">
+          <div id="settings-memory-guilds" class="memory-scope-options"></div>
+          <div id="settings-memory-sources" class="memory-scope-options"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="settings-group">
+      <div class="settings-group-head">
         <h3 id="group-connection-title">联机与自动响应</h3>
         <p id="group-connection-desc">粘贴邀请链接即可识别并加入公会；自动响应状态一目了然。</p>
       </div>
@@ -110,6 +128,7 @@
   <div id="settings-toast" class="save-toast" role="status" aria-live="polite"></div>
   <script src="/ui/i18n.js"></script>
   <script src="/ui/demo-data.js"></script>
+  <script src="/ui/markdown.js"></script>
   <script src="/ui/common.js"></script>
   <script src="/ui/settings-view.js"></script>
   <script src="/ui/settings-ui.js"></script>

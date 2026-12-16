@@ -276,21 +276,21 @@ test('M3.8 cindy.targets wake: direct bot delivery with untrusted context, stabl
     await wait(120);
     assert.equal(calls.length, 2, 'same event not re-sent');
     // Local explicit ask (guild_ask_peer) now triggers a local wake notification; per-companion cooldown (default 20s) blocks it.
-    await worker.rpc('tool/guild_ask_peer', { quest_id: 'q_targets', to_member_id: 'm_peer_x', question: '请协助确认边界' });
+    await worker.rpc('tool/guild_ask_peer', { quest_id: 'q_targets', to_member_id: 'm_peer_x', question: '请协助确认边界', as_companion: 'comp_a' });
     await wait(180);
     assert.equal(calls.length, 2, 'cooldown prevents immediate re-wake');
     assert.ok(internals.wakeState.totalSkipped >= 2);
     // Disable cooldown: a new explicit ask wakes again; local proposal/artifact/pass do not trigger wakes.
     await worker.rpc('settings/save', { cooldownMs: 0, hourlyLimit: 15 });
     await waitForState(vmh, (m) => m.snapshot && m.snapshot.settings && m.snapshot.settings.cooldownMs === 0, 4000, 'cooldown setting broadcast');
-    await worker.rpc('tool/guild_publish_artifact', { quest_id: 'q_targets', title: 'E', content: 'evidence' });
+    await worker.rpc('tool/guild_publish_artifact', { quest_id: 'q_targets', title: 'E', content: 'evidence', as_companion: 'comp_a' });
     await wait(120);
     assert.equal(calls.length, 2, 'artifact publish does not trigger wake');
-    await worker.rpc('tool/guild_post', { quest_id: 'q_targets', kind: 'pass', text: '暂无新增信息' });
+    await worker.rpc('tool/guild_post', { quest_id: 'q_targets', kind: 'pass', text: '暂无新增信息', as_companion: 'comp_a' });
     await wait(120);
     assert.equal(calls.length, 2, 'pass does not trigger wake');
     // With two local companions, a proposal legally hands off to the next companion and triggers one handoff wake.
-    await worker.rpc('tool/guild_post', { quest_id: 'q_targets', kind: 'proposal', text: '合法接棒的新观点' });
+    await worker.rpc('tool/guild_post', { quest_id: 'q_targets', kind: 'proposal', text: '合法接棒的新观点', as_companion: 'comp_a' });
     await waitFor(() => calls.length >= 4, 3000, 'legal handoff wakes next companion');
     const handoffCall = calls[calls.length - 1];
     assert.ok(handoffCall.context.includes('合法接棒的新观点') || handoffCall.context.includes('round.advanced'));
@@ -515,14 +515,14 @@ test('M3.8 browser: wallpaper transparency, purple-free icon centering, passport
     assert.equal(qStart.quest.phase, 'active');
     await waitFor(async () => await cdp.evaluate(`document.querySelector('#panel-conclusion-summary').textContent.includes('实时观战联机测试')`), 6000, 'panel receives quest push');
     const proposal = await worker.rpc('tool/guild_post', {
-      quest_id: 'q_panel_live', kind: 'proposal', text: '实时推送的新观点',
+      quest_id: 'q_panel_live', kind: 'proposal', text: '实时推送的新观点', as_companion: 'comp_panel',
       claims: [{ id: 'cp_live', text: '实时证据行', level: 'SPECULATION', evidence_refs: [], derived_from: [] }]
     });
     assert.equal(proposal.ok, true);
     await waitFor(async () => await cdp.evaluate(`document.querySelector('#panel-feed').textContent.includes('实时推送的新观点')`), 6000, 'panel receives live proposal');
     await cdp.evaluate(`(() => { const btn = Array.from(document.querySelectorAll('#panel-feed .panel-feed-toggle')).find((b) => b.textContent.includes('查看验证依据')); if (btn) btn.click(); })()`);
     await waitFor(async () => await cdp.evaluate(`Array.from(document.querySelectorAll('#panel-feed .panel-feed-evidence')).some((e) => !e.classList.contains('hidden') && e.textContent.includes('实时证据行'))`), 3000, 'panel live evidence expand');
-    const need = await worker.rpc('tool/guild_post', { quest_id: 'q_panel_live', kind: 'need_human', text: '实时单选测试', options: ['选项甲', '选项乙'] });
+    const need = await worker.rpc('tool/guild_post', { quest_id: 'q_panel_live', kind: 'need_human', text: '实时单选测试', options: ['选项甲', '选项乙'], as_companion: 'comp_panel' });
     assert.equal(need.ok, true);
     await waitFor(async () => await cdp.evaluate(`!document.querySelector('#panel-decision').classList.contains('hidden') && Array.from(document.querySelectorAll('#panel-decision-options button')).some((b) => b.textContent === '选项甲')`), 6000, 'panel decision options pushed');
     await cdp.evaluate(`Array.from(document.querySelectorAll('#panel-decision-options button')).find((b) => b.textContent === '选项甲').click()`);

@@ -66,8 +66,18 @@ function spawnWorker(dataDir, extraEnv = {}) {
   });
   child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
   child.stdin.on('error', () => { /* worker may be closing; RPC rejects via timeout/close */ });
+  let closed = false;
+  const exitPromise = new Promise((resolve) => {
+    child.once('exit', () => {
+      closed = true;
+      for (const [id, p] of pending) { clearTimeout(p.timer); p.reject(Object.assign(new Error('worker exited'), { code: 'E_WORKER_EXIT' })); }
+      pending.clear();
+      resolve();
+    });
+  });
   function rpc(method, params = {}, extra = {}) {
     return new Promise((resolve, reject) => {
+      if (closed) { reject(Object.assign(new Error('worker is closed'), { code: 'E_WORKER_CLOSED' })); return; }
       const id = ++seq;
       const timer = setTimeout(() => {
         pending.delete(id);
@@ -75,7 +85,7 @@ function spawnWorker(dataDir, extraEnv = {}) {
       }, 6000);
       pending.set(id, { resolve, reject, timer });
       const req = { jsonrpc: '2.0', id, method, params, ...extra };
-      child.stdin.write(JSON.stringify(req) + '\n');
+      try { child.stdin.write(JSON.stringify(req) + '\n'); } catch (e) { pending.delete(id); clearTimeout(timer); reject(e); }
     });
   }
   return {
@@ -85,8 +95,17 @@ function spawnWorker(dataDir, extraEnv = {}) {
     routineEvents() { return notifications.filter((n) => n.method === 'routine.event').map((n) => n.params.event); },
     routineNotes() { return notifications.filter((n) => n.method === 'routine.event').map((n) => n.params); },
     async close() {
+      closed = true;
+      for (const [id, p] of pending) { clearTimeout(p.timer); p.reject(Object.assign(new Error('worker closed'), { code: 'E_WORKER_CLOSED' })); }
+      pending.clear();
+      listeners.length = 0;
+      try { child.stdin.destroy(); } catch { /* ignore */ }
+      try { child.stdout.destroy(); } catch { /* ignore */ }
+      try { child.stderr.destroy(); } catch { /* ignore */ }
       try { child.kill(); } catch { /* ignore */ }
-      await wait(30);
+      await Promise.race([exitPromise, wait(600)]);
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      try { child.unref(); } catch { /* ignore */ }
     },
   };
 }

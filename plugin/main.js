@@ -936,7 +936,20 @@
     }
     try {
       var args = msg.args && typeof msg.args === 'object' ? msg.args : {};
-      var result = await workerRequest(method, args);
+      var cleanArgs = {};
+      for (var ak in args) if (Object.prototype.hasOwnProperty.call(args, ak) && ak.indexOf('__host_') !== 0) cleanArgs[ak] = args[ak];
+      // Trusted host tool-call context (never agent-supplied args). We only forward a
+      // companion selector if the host envelope explicitly exposes one.
+      var hostCtx = null;
+      var ctxSrc = msg.context && typeof msg.context === 'object' ? msg.context : (msg.caller && typeof msg.caller === 'object' ? msg.caller : null);
+      if (ctxSrc) {
+        var hostCid = ctxSrc.companion_id || ctxSrc.companionId || ctxSrc.agent_id || ctxSrc.bot_id || ctxSrc.botId || null;
+        var hostCname = ctxSrc.companion_name || ctxSrc.companionName || null;
+        if (typeof hostCid === 'string' && hostCid.trim()) hostCtx = { companion_id: hostCid.trim(), companion_name: typeof hostCname === 'string' ? hostCname : null };
+        else if (typeof hostCname === 'string' && hostCname.trim()) hostCtx = { companion_name: hostCname.trim() };
+      }
+      if (hostCtx) cleanArgs.__host_context = hostCtx;
+      var result = await workerRequest(method, cleanArgs);
       cindy.send({ type: 'tool-result', callId: msg.callId, ok: true, result: result });
       scheduleBroadcast();
     } catch (e) {
@@ -1021,6 +1034,38 @@
       }
       case 'memory/archive':
         return humanAction('human/memoryArchive', { card_id: p.card_id });
+      case 'memory/governance': {
+        var mg = {};
+        if (p.query !== undefined) mg.query = p.query;
+        if (p.status !== undefined) mg.status = p.status;
+        if (p.trust !== undefined) mg.trust = p.trust;
+        if (p.scope !== undefined) mg.scope = p.scope;
+        if (p.include_quarantined !== undefined) mg.include_quarantined = p.include_quarantined === true;
+        return workerRequest('memory/governance', mg);
+      }
+      case 'memory/edit': {
+        var me = { card_id: p.card_id };
+        if (p.text !== undefined) me.text = p.text;
+        if (p.applies_when !== undefined) me.applies_when = p.applies_when;
+        if (p.not_for !== undefined) me.not_for = p.not_for;
+        return workerRequest('memory/edit', me);
+      }
+      case 'memory/delete':
+        return workerRequest('memory/delete', { card_id: p.card_id, reason: p.reason || 'user_delete' });
+      case 'memory/restore':
+        return workerRequest('memory/restore', { card_id: p.card_id });
+      case 'memory/rollback':
+        return workerRequest('memory/rollback', { pipeline_run_id: p.pipeline_run_id });
+      case 'memory/candidateConfirm':
+        return workerRequest('memory/candidateConfirm', { run_id: p.run_id });
+      case 'memory/candidateReject':
+        return workerRequest('memory/candidateReject', { run_id: p.run_id });
+      case 'memory/decay':
+        return workerRequest('memory/decay', p.threshold === undefined ? {} : { threshold: p.threshold });
+      case 'artifact/restore':
+        return workerRequest('artifact/restore', { artifact_id: p.artifact_id });
+      case 'a2a/export':
+        return workerRequest('a2a/export', p.quest_id ? { quest_id: p.quest_id } : {});
       case 'adopt/confirm':
         return humanAction('human/adoptConfirm', { proposal_id: p.proposal_id, checked: p.checked === true });
       case 'adopt/reject':
@@ -1097,6 +1142,7 @@
         if (p.readOnlyWhitelist !== undefined) s.readOnlyWhitelist = p.readOnlyWhitelist;
         if (p.partners !== undefined) s.partners = p.partners;
         if (p.wallClockMs !== undefined) s.wallClockMs = p.wallClockMs;
+        if (p.memoryConfirm !== undefined) s.memoryConfirm = p.memoryConfirm;
         return workerRequest('settings/save', s);
       }
       case 'relay/parse': {

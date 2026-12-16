@@ -164,13 +164,19 @@ async function launchChrome() {
     await waitHtml(async () => (await evaluate('document.readyState')) === 'complete', 10000, 'document ready after reload');
   }
   async function close() {
+    const exitPromise = new Promise((resolve) => { if (child.exitCode !== null) resolve(); else child.once('exit', resolve); });
+    try { await Promise.race([send('Browser.close'), wait(300)]); } catch { /* ignore */ }
     try { ws.close(); } catch { /* ignore */ }
     try {
       if (process.platform === 'win32') {
-        spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+        const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+        await Promise.race([new Promise((resolve) => killer.once('exit', resolve)), wait(1000)]);
+        killer.unref();
       } else child.kill('SIGKILL');
     } catch { /* ignore */ }
-    await wait(200);
+    await Promise.race([exitPromise, wait(600)]);
+    try { child.kill('SIGKILL'); } catch { /* ignore */ }
+    try { child.unref(); } catch { /* ignore */ }
     try { fs.rmSync(userDir, { recursive: true, force: true }); } catch { /* ignore */ }
   }
   return { send, evaluate, navigate, reload, close };
@@ -256,7 +262,8 @@ function createBridgeServer() {
     async close() {
       for (const res of clients) { try { res.end(); } catch { /* ignore */ } }
       clients.clear();
-      await new Promise((resolve) => server.close(resolve));
+      if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+      await Promise.race([new Promise((resolve) => server.close(resolve)), wait(600)]);
     }
   };
 }

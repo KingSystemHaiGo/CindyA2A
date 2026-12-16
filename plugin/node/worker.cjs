@@ -25,10 +25,10 @@ const { RelayWsTransport } = require('../lib/relay-ws-transport');
 const { SyncEngine } = require('../lib/sync-engine');
 const { IngressQuarantine } = require('../lib/quarantine');
 const { QuotaGovernor, PresenceManager } = require('../lib/governor');
-const { initialState, reduce, validateAnchor, commitHashFor } = require('../lib/state-machine');
+const { initialState, reduce, validateAnchor, commitHashFor, a2aStateFor, A2A_STATES } = require('../lib/state-machine');
 const { validateAssertion } = require('../lib/assertions');
 const { validateVerificationReceipt } = require('../lib/receipts');
-const { AtomicMemoryStore } = require('../lib/memory');
+const { AtomicMemoryStore, normalizeText, normalizeKey, hasInjectionPatterns } = require('../lib/memory');
 const { loadOrCreateIdentity } = require('./identity-store');
 
 const ROUTINE_TYPES = Object.freeze({
@@ -50,6 +50,7 @@ const DEFAULT_CONFIG = {
   partners: [],
   relay: null,
   wallClockMs: 30 * 60 * 1000,
+  memoryConfirm: { enabled: false, guilds: [], sources: [] },
 };
 
 function resolveDataDir(options = {}) {
@@ -224,6 +225,12 @@ class WorkerCore {
     this.collectedNotifications = [];
     this.state = readJsonFile(this.statePath, {}) || {};
     this.config = { ...DEFAULT_CONFIG, ...(this.state.config || {}) };
+    if (!this.config.memoryConfirm || typeof this.config.memoryConfirm !== 'object') this.config.memoryConfirm = { enabled: false, guilds: [], sources: [] };
+    this.config.memoryConfirm = {
+      enabled: this.config.memoryConfirm.enabled === true,
+      guilds: Array.isArray(this.config.memoryConfirm.guilds) ? this.config.memoryConfirm.guilds.slice() : [],
+      sources: Array.isArray(this.config.memoryConfirm.sources) ? this.config.memoryConfirm.sources.slice() : [],
+    };
     this.identity = null;
     this.identitySource = null;
     this.identityBoundary = null;
@@ -257,6 +264,9 @@ class WorkerCore {
       needs_permission_confirm: false, permission_hint: '', last_error: null, last_error_code: null,
       last_channel: null, last_event_id: null, last_at: null, probe: null, detected_at: null,
     };
+    this.memoryCandidates = this.state.memoryCandidates && typeof this.state.memoryCandidates === 'object' ? this.state.memoryCandidates : {};
+    this.pipelineRuns = this.state.pipelineRuns && typeof this.state.pipelineRuns === 'object' ? this.state.pipelineRuns : {};
+    this._hostCallContext = null;
     this.wakeBudget = this.state.wakeBudget && typeof this.state.wakeBudget === 'object' ? this.state.wakeBudget : {};
     this.wakeBudget.perCompanion = this.wakeBudget.perCompanion || {};
     this.wakeBudget.deviceHour = Array.isArray(this.wakeBudget.deviceHour) ? this.wakeBudget.deviceHour : [];
@@ -503,25 +513,88 @@ class WorkerCore {
     return child;
   }
 
-  _resolveActor(asCompanion) {
+  _availableCompanionOptions(meta) {
+    return (meta.local_companions || []).filter((c) => c && c.status === 'active').map((c) => ({ id: c.companion_id || c.id, name: c.name, member_id: c.member_id }));
+  }
+
+  _companionAllowed(lc) {
+    if (!lc) return false;
+    if (lc.status !== 'active') return false;
+    const pid = this._passportKey(lc.companion_id || lc.id);
+    const p = this.passport[pid];
+    if (p && p.allowed === false) return false;
+    return true;
+  }
+
+  _matchCompanion(meta, key) {
+    const k = String(key || '').trim();
+    if (!k) return { lc: null, ambiguous: [], reason: 'empty' };
+    const list = meta.local_companions || [];
+    const byId = list.filter((c) => c && (c.id === k || c.companion_id === k || c.member_id === k));
+    if (byId.length === 1) return { lc: byId[0], ambiguous: [], reason: 'id' };
+    if (byId.length > 1) return { lc: null, ambiguous: byId, reason: 'ambiguous_id' };
+    const byName = list.filter((c) => c && String(c.name || '').trim() === k);
+    if (byName.length === 1) return { lc: byName[0], ambiguous: [], reason: 'name' };
+    if (byName.length > 1) return { lc: null, ambiguous: byName, reason: 'ambiguous_name' };
+    return { lc: null, ambiguous: [], reason: 'not_found' };
+  }
+
+  _resolveActor(asCompanion, hostContext = null) {
     this._ensureReady();
     const meta = this._activeGuildMeta();
-    const lcs = (meta.local_companions || []).filter((c) => c && c.status === 'active');
-    let lc = null;
-    if (asCompanion !== undefined && asCompanion !== null && asCompanion !== '') {
-      const key = String(asCompanion);
-      lc = (meta.local_companions || []).find((c) => c && (c.id === key || c.companion_id === key || c.member_id === key)) || null;
-      if (!lc) fail('E_COMPANION_NOT_FOUND', `local companion not found: ${key}`);
-      if (lc.status !== 'active') fail('E_COMPANION_PAUSED', `local companion is paused: ${lc.member_id}`);
-    } else if (lcs.length > 0) {
-      lc = lcs[0];
+    const all = meta.local_companions || [];
+    const active = all.filter((c) => c && c.status === 'active');
+    const options = this._availableCompanionOptions(meta);
+    let requested = null;
+    let basis = null;
+    if (asCompanion !== undefined && asCompanion !== null && String(asCompanion).trim() !== '') {
+      requested = String(asCompanion).trim();
+      basis = 'explicit_as_companion';
+    } else if (hostContext && typeof hostContext === 'object') {
+      const hc = hostContext.companion_id || hostContext.companionId || hostContext.as_companion || hostContext.agent_id || hostContext.bot_id || hostContext.botId || null;
+      if (typeof hc === 'string' && hc.trim()) { requested = hc.trim(); basis = 'host_tool_context'; }
+      else if (typeof hostContext.companion_name === 'string' && hostContext.companion_name.trim()) { requested = hostContext.companion_name.trim(); basis = 'host_tool_context'; }
     }
-    if (lc) {
-      const child = this._companionIdentity(lc);
+    if (requested) {
+      const m = this._matchCompanion(meta, requested);
+      if (!m.lc) {
+        if (m.ambiguous.length > 1) {
+          fail('E_COMPANION_AMBIGUOUS', `存在重名伙伴：${requested}；请改用伙伴编号或完整成员编号：${m.ambiguous.map((c) => `${c.name}(${c.companion_id || c.id})`).join('、')}`);
+        }
+        fail('E_COMPANION_NOT_FOUND', `本机已放行伙伴中没有 "${requested}"；可选伙伴：${options.map((o) => `${o.name}(${o.id})`).join('、') || '无'}`);
+      }
+      if (m.lc.status !== 'active') fail('E_COMPANION_PAUSED', `伙伴 ${m.lc.name} 已暂停，不能代为署名`);
+      if (!this._companionAllowed(m.lc)) fail('E_COMPANION_NOT_ALLOWED', `伙伴 ${m.lc.name} 未在护照中放行；请先在伙伴护照中放行`);
+      const child = this._companionIdentity(m.lc);
       if (this._isBlockedPubkey(child.publicKeyBase64)) fail('E_AUTHOR_BLOCKED', 'companion identity is blocked');
-      return { identity: child, memberId: lc.member_id, companion: lc, isCompanion: true };
+      return { identity: child, memberId: m.lc.member_id, companion: m.lc, isCompanion: true, attribution_basis: basis, attribution_label: basis === 'host_tool_context' ? '宿主上下文校验' : '显式指定' };
     }
-    return { identity: this.identity, memberId: this.log.memberId, companion: null, isCompanion: false };
+    // Never silently fall back to the first local companion when any companion is configured.
+    if (all.length > 0 || active.length > 0) {
+      fail('E_COMPANION_REQUIRED', `本机存在多位/已配置伙伴，必须用 as_companion 指定伙伴名或编号，绝不冒签；可选伙伴：${options.map((o) => `${o.name}(${o.id})`).join('、') || all.map((c) => c.name).join('、')}`);
+    }
+    return { identity: this.identity, memberId: this.log.memberId, companion: null, isCompanion: false, attribution_basis: 'main_identity', attribution_label: '本机身份' };
+  }
+
+  _memberTrustDomain(memberId) {
+    if (!memberId) return 'unknown';
+    const roots = new Map();
+    if (this.log) {
+      for (const ev of this.log.allEvents()) {
+        if (ev.type !== 'member.admitted' || !ev.payload) continue;
+        const p = ev.payload;
+        if (p.local_child === true && p.member_id && p.parent_member_id) roots.set(p.member_id, p.parent_member_id);
+      }
+    }
+    let cur = memberId;
+    const seen = new Set();
+    while (roots.has(cur) && !seen.has(cur)) { seen.add(cur); cur = roots.get(cur); }
+    return `domain:${cur}`;
+  }
+
+  _sameTrustDomain(a, b) {
+    if (!a || !b) return false;
+    return this._memberTrustDomain(a) === this._memberTrustDomain(b);
   }
 
   _migratePassport() {
@@ -770,6 +843,7 @@ class WorkerCore {
         companion_id: lc.companion_id || lc.id,
         avatar: lc.avatar,
         role: 'member',
+        is_ai: true,
         is_local_companion: true,
         description: lc.description,
         local_status: lc.status,
@@ -785,22 +859,29 @@ class WorkerCore {
     const localComps = activeMeta.local_companions || [];
     const remoteCards = Object.values(activeMeta.agent_cards || {}).filter((c) => c && c.owner_member_id !== (this.log ? this.log.memberId : null) && c.state !== 'removed' && !this._isBlockedPubkey(c.pubkey || null));
     const actorProfile = (ev) => {
+      const humanEv = ['human.decision', 'human.constraint', 'quest.abort', 'human.signoff', 'need.human'].includes(ev.type) || !!(ev.payload && (ev.payload.human_initiated === true || String(ev.payload.attribution_basis || '').startsWith('human')));
       if (this.log && ev.member_id === this.log.memberId) {
-        const lc = localComps.find((c) => c.status !== 'paused') || localComps[0];
-        if (lc) return { ...(profiles[lc.member_id] || {}), role: 'member', is_local_companion: true };
-        return { member_id: ev.member_id, display_name: '本机伙伴', agent_name: '本机伙伴', description: '', avatar: { src: null, fallback: '伴' }, role: 'member' };
+        if (humanEv) {
+          return { member_id: ev.member_id, display_name: '你', agent_name: '人类', description: '责任人', avatar: { src: null, fallback: '你' }, role: 'human', is_human: true, attribution_basis: 'human_surface' };
+        }
+        // Historical event signed by main identity after local companions exist: never misattribute to lcs[0].
+        return { member_id: ev.member_id, display_name: '本机身份（来源待核实）', agent_name: '来源待核实', description: '历史归属不明，未自动归给任何伙伴', avatar: { src: null, fallback: '?' }, role: 'member', is_ai: false, provenance_unverified: true, attribution_basis: 'legacy_unverified' };
+      }
+      const lc = localComps.find((c) => c.member_id === ev.member_id);
+      if (lc) {
+        return { ...(profiles[lc.member_id] || {}), role: 'member', is_local_companion: true, is_ai: true, attribution_basis: (ev.payload && ev.payload.attribution_basis) || 'local_child', attribution_label: (ev.payload && ev.payload.attribution_basis === 'host_tool_context') ? '宿主上下文校验' : ((ev.payload && ev.payload.attribution_basis === 'explicit_as_companion') ? '显式指定' : '本机子身份') };
       }
       const card = remoteCards.find((c) => c.agent_id === ev.member_id || c.owner_member_id === ev.member_id);
       if (card) {
         return {
           member_id: card.agent_id, display_name: card.name, agent_name: card.specialty || card.name,
           description: card.specialty || card.description || '', companion_id: card.companion_id || card.agent_id,
-          avatar: { src: null, fallback: card.avatar_glyph || '伴' }, role: 'member', is_remote_peer: true,
+          avatar: { src: null, fallback: card.avatar_glyph || '伴' }, role: 'member', is_remote_peer: true, is_ai: true, attribution_basis: 'signed_agent_card',
         };
       }
       const p = profiles[ev.member_id];
-      if (p) return { ...p, role: 'member' };
-      return { member_id: ev.member_id, display_name: '远端伙伴', agent_name: '远端伙伴', description: '', avatar: { src: null, fallback: '远' }, role: 'member', is_remote_peer: true };
+      if (p) return { ...p, role: 'member', is_ai: true, attribution_basis: 'remote_identity' };
+      return { member_id: ev.member_id, display_name: '远端伙伴', agent_name: '远端伙伴', description: '', avatar: { src: null, fallback: '远' }, role: 'member', is_remote_peer: true, is_ai: true, attribution_basis: 'remote_identity' };
     };
     const events = this.log ? this.log.allEvents() : [];
     const sorted = events.slice().sort((a, b) => (a.ts === b.ts ? (a.member_id === b.member_id ? a.seq - b.seq : a.member_id.localeCompare(b.member_id)) : a.ts - b.ts));
@@ -813,13 +894,13 @@ class WorkerCore {
       if (questId && payload.quest_id && payload.quest_id !== questId) continue;
       if (questId && !payload.quest_id) continue;
       const member = actorProfile(ev);
-      const base = { id: ev.event_id, ts: ev.ts, member_id: ev.member_id, member, quest_id: payload.quest_id || null };
+      const base = { id: ev.event_id, ts: ev.ts, member_id: ev.member_id, member, quest_id: payload.quest_id || null, attribution_basis: member.attribution_basis || null, provenance_unverified: !!member.provenance_unverified };
       if (ev.type === 'quest.created') {
         items.push({ ...base, kind: 'start', title: '发起协作', topic: payload.topic || payload.text || '' });
       } else if (ev.type === 'critique.proposal') {
-        items.push({ ...base, kind: 'critique', title: '发言', text: payload.text || '', claims: payload.claims || [] });
+        items.push({ ...base, kind: 'critique', activity_kind: 'response', title: '发言', text: payload.text || '', claims: payload.claims || [], claim: payload.claim || null, evidence: payload.evidence || null, counterexample: payload.counterexample || null, open_questions: payload.open_questions || null, round: payload.round || null });
       } else if (ev.type === 'synthesis') {
-        items.push({ ...base, kind: 'synthesis', title: '收敛方案', text: payload.summary || '', claims: payload.claims || [] });
+        items.push({ ...base, kind: 'synthesis', activity_kind: 'response', title: '收敛方案', text: payload.summary || payload.text || '', claims: payload.claims || [], claim: payload.claim || null, evidence: payload.evidence || null, counterexample: payload.counterexample || null, open_questions: payload.open_questions || null, no_new_evidence: payload.no_new_evidence === true });
       } else if (ev.type === 'pass') {
         items.push({ ...base, kind: 'pass', note: payload.note || '无新增信息' });
       } else if (ev.type === 'need.human') {
@@ -831,11 +912,12 @@ class WorkerCore {
       } else if (ev.type === 'human.constraint') {
         items.push({ ...base, kind: 'human_constraint', title: '人类补充要求', constraint: payload.constraint || '', seq: payload.seq || null });
       } else if (ev.type === 'artifact.published') {
-        const safePreview = clampStr(payload.content || '', 400);
+        const safePreview = clampStr(payload.content || '', 2000);
         items.push({
-          ...base, kind: 'artifact', artifact_id: payload.artifact_id, title: payload.title || '',
+          ...base, kind: 'artifact', activity_kind: 'artifact', artifact_id: payload.artifact_id, title: payload.title || '',
           artifact_kind: payload.kind || 'note', summary: payload.summary || '',
           size_bytes: payload.size_bytes || 0, content_preview: safePreview, hash: payload.hash || '',
+          version: payload.version || 1, family_id: payload.family_id || null, parent_version: payload.parent_version || null,
         });
       } else if (ev.type === 'draft.report') {
         items.push({ ...base, kind: 'draft_report', title: '自动收敛交付当前最佳版', summary: payload.summary || '', unresolved: !!payload.unresolved });
@@ -877,6 +959,8 @@ class WorkerCore {
         artifact_id: payload.artifact_id, title: payload.title || '', kind: payload.kind || 'note',
         summary: payload.summary || '', content_preview: clampStr(payload.content || '', 500),
         size_bytes: payload.size_bytes || 0, hash: payload.hash || '',
+        version: payload.version || 1, family_id: payload.family_id || null,
+        parent_version: payload.parent_version || null, author_member: ev.member_id,
       };
     } else if (ev.type === 'human.decision') {
       if (payload.resolution) c.default_assumption = payload.resolution;
@@ -884,6 +968,15 @@ class WorkerCore {
       if (payload.summary) c.summary = payload.summary;
       c.status = payload.unresolved === true ? 'needs_human' : 'ready';
     }
+    if (payload && payload.counterexample) {
+      const cxText = typeof payload.counterexample === 'string' ? payload.counterexample : (payload.counterexample.text || payload.counterexample.summary || '');
+      if (cxText) c.counterexample = { text: clampStr(cxText, 400), by: ev.member_id, ts: ev.ts || this.now(), event_id: ev.event_id };
+    }
+    if (payload && payload.open_questions !== undefined) {
+      const oq = Array.isArray(payload.open_questions) ? payload.open_questions.map((x) => clampStr(String(x), 200)).filter(Boolean).slice(0, 8) : [];
+      c.open_questions = oq;
+    }
+    if (payload && payload.no_new_evidence === true) c.no_new_evidence = true;
     if (q.state && q.state.phase === 'resolved') c.status = 'ready';
     if (q.state && q.state.phase === 'awaiting_human') {
       const open = (q.state.needs_human || []).filter((n) => !n.resolved);
@@ -892,6 +985,205 @@ class WorkerCore {
       c.pending_decision = null;
     }
     c.updated_at = this.now();
+    if (q.state && q.state.phase === 'resolved') this._maybeAutoMemoryResolved(q, ev);
+    if (payload && payload.counterexample) this._maybeAutoCounterexample(q, ev, payload);
+  }
+
+  _memoryConfirmApplies(guildId, source) {
+    const mc = this.config.memoryConfirm || {};
+    if (mc.enabled !== true) return false;
+    const gOk = !Array.isArray(mc.guilds) || mc.guilds.length === 0 || mc.guilds.includes(guildId);
+    const sOk = !Array.isArray(mc.sources) || mc.sources.length === 0 || mc.sources.includes(source);
+    return gOk && sOk;
+  }
+
+  _questIdOf(q) {
+    if (!q) return null;
+    if (q.quest_id) return q.quest_id;
+    for (const [id, val] of this.quests.entries()) if (val === q) { q.quest_id = id; return id; }
+    return null;
+  }
+
+  _buildMemoryProvenance(q, { runId, kind, sourceEvents, artifactVersions, authorAgents }) {
+    const qid = this._questIdOf(q);
+    const now = this.now();
+    const lastEvent = sourceEvents[sourceEvents.length - 1] || q.created_event_id || q.quest_id;
+    const artifactRef = artifactVersions[0] || null;
+    return {
+      source_event_ids: sourceEvents.slice(-12),
+      artifact_versions: artifactVersions.slice(-8),
+      author_agents: [...new Set(authorAgents.filter(Boolean))],
+      host_context: false,
+      kind,
+      created_at: now,
+      hops: [
+        { hop: 1, kind: 'source_event', from: 'source_event', to: 'artifact_version', ref: lastEvent, at: now },
+        { hop: 2, kind: 'artifact_version', from: 'artifact_version', to: 'quest', ref: artifactRef || qid, at: now },
+        { hop: 3, kind: 'quest_conclusion', from: 'quest', to: 'candidate', ref: qid, at: now },
+        { hop: 4, kind: 'pipeline_run', from: 'pipeline_run', to: 'memory_card', ref: runId, at: now },
+      ],
+    };
+  }
+
+  _autoMemoryContext(q) {
+    const qid = this._questIdOf(q);
+    const acts = this._buildActivity(qid);
+    const crossNode = acts.some((a) => a.member && a.member.is_remote_peer === true);
+    const authorAgents = [...new Set(acts.map((a) => a.member_id).filter(Boolean))];
+    const artifacts = [...this.artifacts.values()].filter((a) => a.quest_id === qid);
+    const artifactVersions = artifacts.map((a) => `${a.family_id || a.artifact_id}#v${a.version || 1}`);
+    return { acts, crossNode, authorAgents, artifacts, artifactVersions, source: crossNode ? 'cross_node' : 'local' };
+  }
+
+  _storeAutoCandidates(q, trigger, candidates, ctx) {
+    const now = this.now();
+    const runId = `pipe_${now.toString(16)}_${crypto.randomBytes(4).toString('hex')}`;
+    const pipeline = {
+      run_id: runId, guild_id: this.config.guildId, quest_id: this._questIdOf(q), trigger,
+      source: ctx.source, cross_node: ctx.crossNode === true, created_at: now,
+      status: 'pending_confirmation', candidate_ids: candidates.map((c) => c.id),
+      captured_ids: [], actions: [],
+    };
+    if (this._memoryConfirmApplies(this.config.guildId, ctx.source)) {
+      this.memoryCandidates[runId] = {
+        run_id: runId, guild_id: this.config.guildId, quest_id: this._questIdOf(q), trigger,
+        source: ctx.source, status: 'pending', candidates, created_at: now,
+      };
+      this.pipelineRuns[runId] = pipeline;
+      this._trimGovernanceMaps();
+      this._saveState();
+      this._notify('memory.auto', { run_id: runId, count: 0, pending: candidates.length, quest_id: this._questIdOf(q), trigger });
+      return { run_id: runId, count: 0, pending: candidates.length, results: [] };
+    }
+    const results = [];
+    const captured = [];
+    for (const cand of candidates) {
+      const r = this.memory.autoIngest({ ...cand, pipeline_run_id: runId });
+      results.push({ id: cand.id, subject_key: cand.subject_key, action: r.action, card_id: r.card ? r.card.id : cand.id, disputed_ids: r.disputed_ids || null });
+      if (r.card && ['created', 'merged', 'merged_near', 'disputed', 'quarantined', 'superseded'].includes(r.action)) captured.push(r.card.id);
+      if (r.action === 'superseded' || r.action === 'superseded_by_peer') {
+        if (r.superseded_ids) captured.push(...r.superseded_ids);
+      }
+    }
+    pipeline.status = 'completed';
+    pipeline.captured_ids = [...new Set(captured)];
+    pipeline.actions = results;
+    pipeline.completed_at = this.now();
+    this.pipelineRuns[runId] = pipeline;
+    this._trimGovernanceMaps();
+    const count = results.filter((r) => ['created', 'merged', 'merged_near', 'disputed', 'quarantined'].includes(r.action)).length;
+    this._saveState();
+    this._notify('memory.auto', { run_id: runId, count, quest_id: this._questIdOf(q), trigger });
+    return { run_id: runId, count, pending: 0, results };
+  }
+
+  _trimGovernanceMaps() {
+    const pruneObj = (obj, max) => {
+      const keys = Object.keys(obj);
+      if (keys.length <= max) return;
+      keys.sort((a, b) => ((obj[a] && obj[a].created_at) || 0) - ((obj[b] && obj[b].created_at) || 0));
+      for (const k of keys.slice(0, keys.length - max)) delete obj[k];
+    };
+    pruneObj(this.pipelineRuns, 100);
+    pruneObj(this.memoryCandidates, 100);
+  }
+
+  _maybeAutoMemoryResolved(q, ev) {
+    if (!q || q.state.phase !== 'resolved' || q.auto_memory_resolved_run_id) return;
+    const qid = this._questIdOf(q);
+    const c = q.conclusion || {};
+    const summary = clampStr(String(c.summary || q.topic || '').trim(), 400);
+    if (!summary) return;
+    const ctx = this._autoMemoryContext(q);
+    const sourceEvents = [...(q.applied || [])].slice(-8);
+    if (!sourceEvents.length) sourceEvents.push(ev.event_id || q.created_event_id || qid);
+    const runPlaceholder = 'pending';
+    const makeCand = (suffix, subjectKey, text, kind, evidenceExtra = []) => {
+      const author = q.issuer || this.log.memberId;
+      const evidence = [
+        ...sourceEvents.map((id) => ({ type: 'event', ref: id, tool_verified: false })),
+        ...ctx.artifacts.slice(-3).map((a) => ({ type: 'artifact_version', ref: `${a.family_id || a.artifact_id}#v${a.version || 1}`, tool_verified: false })),
+        ...evidenceExtra,
+      ];
+      return {
+        id: `auto_${sha256Hex(`${qid}:${q.state.head_hash || ''}:${suffix}`).slice(0, 12)}`,
+        subject_key: subjectKey,
+        text: clampStr(text, 400),
+        applies_when: `适用于：${clampStr(q.topic || summary, 120)}`,
+        not_for: '前提或约束不同的场景',
+        author_member: author,
+        kind, scope: 'guild',
+        trust: ctx.crossNode ? 'unverified' : 'team_conclusion',
+        reference_only: !!ctx.crossNode, cross_node: !!ctx.crossNode,
+        provenance: this._buildMemoryProvenance(q, { runId: runPlaceholder, kind, sourceEvents, artifactVersions: ctx.artifactVersions, authorAgents: ctx.authorAgents }),
+        evidence,
+        importance: kind === 'counterexample' ? 0.8 : 0.6,
+      };
+    };
+    const topicKey = normalizeKey(q.topic || summary).slice(0, 80) || qid;
+    const candidates = [makeCand('conclusion', `topic:${topicKey}`, summary, 'conclusion')];
+    if (c.counterexample && c.counterexample.text) {
+      const cx = c.counterexample.text;
+      candidates.push(makeCand('counterexample', `quest:${qid}:counterexample`, `反例修正：${cx}`, 'counterexample', [{ type: 'counterexample', ref: c.counterexample.event_id || 'counterexample', tool_verified: false }]));
+    }
+    // Generate run id first by storing; need provenance runId. Use first storage then patch run ids.
+    const res = this._storeAutoCandidates(q, 'quest_resolved', candidates, ctx);
+    const runId = res.run_id;
+    for (const cand of candidates) {
+      cand.provenance.hops[3].ref = runId;
+      cand.pipeline_run_id = runId;
+    }
+    if (this.memoryCandidates[runId]) {
+      this.memoryCandidates[runId].candidates = candidates;
+      this._saveState();
+    } else {
+      // Re-ingest with correct runId? Existing cards already stored with pipeline_run_id set by autoIngest; update provenance hops.
+      for (const cand of candidates) {
+        const stored = this.memory.cards.get(cand.id);
+        if (stored) {
+          stored.provenance = cand.provenance;
+          stored.pipeline_run_id = runId;
+          stored.updated_at = this.now();
+        }
+      }
+      this._saveState();
+    }
+    q.auto_memory_resolved_run_id = runId;
+    q.auto_memory_count = res.count;
+    q.auto_memory_ids = res.results.map((r) => r.card_id);
+    q.last_auto_memory_at = this.now();
+  }
+
+  _maybeAutoCounterexample(q, ev, payload) {
+    if (!q || !ev || !ev.event_id) return;
+    const qid = this._questIdOf(q);
+    if (!q.captured_counterexamples || typeof q.captured_counterexamples !== 'object') q.captured_counterexamples = {};
+    if (q.captured_counterexamples[ev.event_id]) return;
+    const raw = typeof payload.counterexample === 'string' ? payload.counterexample : (payload.counterexample.text || payload.counterexample.summary || '');
+    const cx = clampStr(String(raw || '').trim(), 360);
+    if (!cx) return;
+    q.captured_counterexamples[ev.event_id] = this.now();
+    const ctx = this._autoMemoryContext(q);
+    const runPlaceholder = 'pending';
+    const cand = {
+      id: `auto_${sha256Hex(`cx:${ev.event_id}:${cx}`).slice(0, 12)}`,
+      subject_key: `quest:${qid}:counterexample:${sha256Hex(cx).slice(0, 8)}`,
+      text: clampStr(`反例教训：${cx}`, 400),
+      applies_when: `适用于：${clampStr(q.topic || '当前协作', 120)}`,
+      not_for: '未复现该反例的场景',
+      author_member: ev.member_id || q.issuer || this.log.memberId,
+      kind: 'counterexample', scope: 'guild',
+      trust: ctx.crossNode ? 'unverified' : 'team_conclusion',
+      reference_only: !!ctx.crossNode, cross_node: !!ctx.crossNode,
+      provenance: this._buildMemoryProvenance(q, { runId: runPlaceholder, kind: 'counterexample', sourceEvents: [ev.event_id, ...(q.applied || [])].slice(-6), artifactVersions: ctx.artifactVersions, authorAgents: ctx.authorAgents }),
+      evidence: [{ type: 'event', ref: ev.event_id, tool_verified: false }, { type: 'counterexample', ref: ev.event_id, tool_verified: false }],
+      importance: 0.8,
+    };
+    const res = this._storeAutoCandidates(q, 'counterexample', [cand], ctx);
+    cand.provenance.hops[3].ref = res.run_id;
+    if (this.memoryCandidates[res.run_id]) { this.memoryCandidates[res.run_id].candidates = [cand]; this._saveState(); }
+    else { const st = this.memory.cards.get(cand.id); if (st) { st.provenance = cand.provenance; st.pipeline_run_id = res.run_id; st.updated_at = this.now(); this._saveState(); } }
+    q.auto_memory_ids = [...(q.auto_memory_ids || []), ...res.results.map((r) => r.card_id)];
   }
 
   _notify(method, params) {
@@ -937,6 +1229,8 @@ class WorkerCore {
       pendingWakes: this.pendingWakes,
       wakeStatus: this.wakeStatus,
       wakeBudget: this.wakeBudget,
+      memoryCandidates: this.memoryCandidates,
+      pipelineRuns: this.pipelineRuns,
     };
     writeJsonAtomic(this.statePath, data, 0o600);
   }
@@ -1104,6 +1398,7 @@ class WorkerCore {
 
   _suppressedCardIds() {
     const ids = new Set(this.memory.suppressed.keys());
+    if (this.memory.deleted) for (const id of this.memory.deleted.keys()) ids.add(id);
     for (const ep of this.memory.epochs.values()) {
       for (const d of ep.deltas || []) if (d.card_id) ids.add(d.card_id);
     }
@@ -1203,6 +1498,13 @@ class WorkerCore {
     for (const c of claims) if (assertionSummary[c.level] !== undefined) assertionSummary[c.level]++;
     if (!q.conclusion) this._initConclusion(q, q.topic || (q.draft && q.draft.goal) || '', {});
     if (q.state && q.state.phase === 'resolved') q.conclusion.status = 'ready';
+    let lastActivityAt = q.last_activity_at || q.deadline_at || null;
+    if (this.log) {
+      for (const ev of this.log.allEvents()) {
+        if (ev.payload && ev.payload.quest_id === questId && ev.ts) lastActivityAt = Math.max(lastActivityAt || 0, ev.ts);
+      }
+    }
+    const a2aState = a2aStateFor(st, { accepted: q.accepted_at ? true : (st.phase === 'resolved' && q.conclusion && q.conclusion.status === 'accepted' ? true : undefined), failed: q.failed === true, unauthorized: q.unauthorized === true });
     return {
       quest_id: questId,
       squad_id: q.squad_id || null,
@@ -1232,7 +1534,42 @@ class WorkerCore {
       accepted_at: q.accepted_at || null,
       accepted_by: q.accepted_by || null,
       remembered_card_id: q.remembered_card_id || null,
+      a2a_state: a2aState,
+      last_activity_at: lastActivityAt,
+      auto_memory_run_id: q.auto_memory_resolved_run_id || null,
+      auto_memory_count: q.auto_memory_count || 0,
     };
+  }
+
+  _exportA2a(questId = null) {
+    const snap = this._snapshot();
+    const q = questId ? snap.quests.find((x) => x.quest_id === questId) : (snap.quests[0] || null);
+    const artifacts = snap.artifacts.filter((a) => !q || a.quest_id === q.quest_id).map((a) => ({
+      artifactId: a.artifact_id,
+      name: a.title,
+      description: a.summary || '',
+      parts: [{ text: a.content || '' }],
+      metadata: { version: a.version || 1, familyId: a.family_id || null, parentVersion: a.parent_version || null, verification: a.verification_status || 'unverified', author: a.author_member },
+    }));
+    const agentCards = snap.agent_cards.map((c) => ({
+      name: c.name,
+      description: c.description || c.specialty || '',
+      capabilities: { skills: [{ id: c.agent_id, name: c.specialty || c.name, description: c.description || '' }] },
+      metadata: { agentId: c.agent_id, companionId: c.companion_id || null, owner: c.owner_member_id || null, pubkey: c.pubkey || null, version: c.version || 1, verification: 'signed' },
+    }));
+    const task = q ? {
+      id: q.quest_id,
+      contextId: this.config.guildId,
+      status: {
+        state: q.a2a_state || 'working',
+        timestamp: new Date(q.last_activity_at || this.now()).toISOString(),
+        message: q.conclusion && q.conclusion.summary ? { role: 'agent', parts: [{ text: q.conclusion.summary }] } : null,
+      },
+      metadata: { topic: q.topic, phase: q.phase, stage: q.stage, round: q.round, roundsUsed: q.rounds_used, roundBudget: q.round_budget, updatedAt: q.last_activity_at || null },
+      artifacts,
+      history: [],
+    } : null;
+    return { ok: true, task, artifacts, agentCards, states: A2A_STATES.slice() };
   }
 
   _buildEvidenceContext(questId, q) {
@@ -1353,9 +1690,26 @@ class WorkerCore {
         title: ev.payload.title || '', kind: ev.payload.kind || 'note', content: ev.payload.content || '',
         summary: ev.payload.summary || '', hash: ev.payload.hash, size_bytes: ev.payload.size_bytes || 0,
         author_member: ev.member_id, created_at: ev.ts, event_id: ev.event_id,
+        family_id: ev.payload.family_id || null, version: ev.payload.version || 1,
+        parent_version: ev.payload.parent_version || null,
+        verification_status: ev.payload.verification_status || 'unverified',
       });
       const aq = ev.payload.quest_id ? this.quests.get(ev.payload.quest_id) : null;
       if (aq) this._updateConclusionFromEvent(aq, ev);
+    }
+    if (ev.type === 'memory.delete' && ev.payload) {
+      const ids = [];
+      if (ev.payload.card_id) ids.push(ev.payload.card_id);
+      if (Array.isArray(ev.payload.card_ids)) ids.push(...ev.payload.card_ids);
+      for (const id of ids) {
+        if (typeof id !== 'string' || !id) continue;
+        try {
+          if (this.memory.cards.has(id) || this.memory.archives.has(id)) this.memory.deleteLogical(id, ev.payload.reason || 'remote_delete', ev.member_id);
+        } catch { /* ignore missing */ }
+      }
+      this._saveState();
+      this._emitStateChanged();
+      return;
     }
     if (ev.type === 'adopt.proposed' && ev.payload?.proposal_id) {
       if (!this.proposals.has(ev.payload.proposal_id)) {
@@ -1371,7 +1725,26 @@ class WorkerCore {
     if (ev.type === 'memory.put' && ev.payload?.card) {
       try {
         const c = ev.payload.card;
-        if (!this.memory.cards.has(c.id)) this.memory.put({ ...c, status: 'draft' }, { memberId: ev.member_id });
+        if (!this.memory.cards.has(c.id)) {
+          const poison = hasInjectionPatterns([c.text, c.applies_when, c.not_for].join('\n'));
+          const trust = (c.trust === 'team_conclusion') ? 'unverified' : (c.trust || 'unverified');
+          if (poison) {
+            this.memory.put({
+              ...c, author_member: ev.member_id, status: 'quarantined', trust: 'unverified',
+              reference_only: true, cross_node: true, poison_flags: ['instruction_injection'],
+              quarantine_reason: 'instruction_injection', provenance: { ...(c.provenance || {}), remote_member: ev.member_id, source_event_ids: [ev.event_id] },
+            }, { memberId: ev.member_id });
+          } else {
+            this.memory.put({
+              ...c, author_member: ev.member_id, status: c.status === 'verified' ? 'draft' : (c.status || 'draft'),
+              verification_level: c.verification_level === 'verified' ? 'none' : (c.verification_level || 'none'),
+              trust: c.trust === 'team_conclusion' ? 'unverified' : (c.trust || 'unverified'),
+              reference_only: true, cross_node: true,
+              provenance: { ...(c.provenance || {}), remote_member: ev.member_id, source_event_ids: [ev.event_id] },
+              evidence: Array.isArray(c.evidence) ? c.evidence : [],
+            }, { memberId: ev.member_id });
+          }
+        }
       } catch (e) { this._recordValidationError(e.code || 'E_MEMORY', e.message); }
     }
     if (ev.type === 'memory.verify' && ev.payload?.card_id) {
@@ -1415,6 +1788,7 @@ class WorkerCore {
           ? ev.payload.participants.slice().sort()
           : [...this.log.pubkeys.keys()].filter((m) => !this.log.revocations.has(m)).sort();
         q = {
+          quest_id: questId,
           draft: { goal: topic, in_scope: topic, out_of_scope: '', done_criteria: '交付当前最佳方案' },
           topic, state: qSt, participants, epoch_id: null, deadline_at: null,
           wall_clock_ms: ev.payload?.wall_clock_ms || this.config.wallClockMs,
@@ -1569,11 +1943,13 @@ class WorkerCore {
     return n;
   }
 
-  async _startQuest(params) {
+  async _startQuest(params, options = {}) {
     this._ensureReady();
     const payload = { ...params };
     delete payload.gesture;
-    const actor = this._resolveActor(payload.as_companion);
+    const actor = options.humanSurface === true
+      ? { identity: this.identity, memberId: this.log.memberId, companion: null, isCompanion: false, attribution_basis: 'human_surface', attribution_label: '你' }
+      : this._resolveActor(payload.as_companion, this._hostCallContext);
     if (actor.isCompanion) await this._ensureCompanionAdmitted(actor.companion);
     const topic = payload.text !== undefined ? payload.text : payload.topic;
     if (typeof topic !== 'string' || !topic.trim()) fail('E_INVALID_ARGS', 'text (topic) is required');
@@ -1599,8 +1975,10 @@ class WorkerCore {
     let state = initialState({ guildId: this.config.guildId, questId, roundBudget: budget, now: this.now(), topic });
     const eventPayload = {
       quest_id: questId, topic, round_budget: budget, wall_clock_ms: wallClockMs,
-      participants, issuer: this.log.memberId, squad_id: squadId,
+      participants, issuer: actor.memberId, squad_id: squadId,
       default_assumption: defaultAssumption, alternatives,
+      human_initiated: options.humanSurface === true,
+      attribution_basis: actor.attribution_basis || 'main_identity',
     };
     const ev = await this._appendEvent('quest.created', eventPayload, {
       agentSurface: true, ts: this.now(), signerIdentity: actor.identity, memberId: actor.memberId,
@@ -1611,6 +1989,7 @@ class WorkerCore {
     let epochId = null;
     try { const ep = this.memory.startEpoch({ questId }); epochId = ep.id; } catch (e) { epochId = null; }
     const quest = {
+      quest_id: questId,
       draft: { goal: topic, in_scope: topic, out_of_scope: '', done_criteria: '交付当前最佳方案' },
       topic, state, participants,
       epoch_id: epochId,
@@ -1840,11 +2219,25 @@ class WorkerCore {
     const cards = memState.cards.map((c) => ({
       id: c.id, subject_key: c.subject_key, text: c.text,
       applies_when: c.applies_when, not_for: c.not_for,
-      status: this.memory.isSuppressed(c.id) && c.status !== 'conflict' ? 'superseded' : c.status,
+      status: this.memory.isSuppressed(c.id) && c.status !== 'conflict' && c.status !== 'disputed' && c.status !== 'tombstone' ? 'superseded' : c.status,
       verification_level: c.verification_level || 'none',
-      supersedes: c.supersedes || null, author_member: c.author_member || null,
+      supersedes: c.supersedes || null, superseded_by: c.superseded_by || null, author_member: c.author_member || null,
       revision: c.revision, content_hash: c.content_hash,
       suppressed: this.memory.isSuppressed(c.id),
+      normalized_key: c.normalized_key || normalizeKey(c.subject_key),
+      trust: c.trust || (c.verification_level === 'verified' ? 'independently_verified' : 'team_conclusion'),
+      scope: c.scope || 'guild', kind: c.kind || 'conclusion',
+      pipeline_run_id: c.pipeline_run_id || null,
+      provenance: c.provenance ? JSON.parse(JSON.stringify(c.provenance)) : null,
+      evidence: Array.isArray(c.evidence) ? c.evidence.map((e) => ({ ...e })) : [],
+      verification: c.verification ? { ...c.verification } : null,
+      retrieval: c.retrieval ? { ...c.retrieval } : null,
+      poison_flags: Array.isArray(c.poison_flags) ? c.poison_flags.slice() : [],
+      quarantine_reason: c.quarantine_reason || null,
+      reference_only: !!c.reference_only, cross_node: !!c.cross_node,
+      revised_from: c.revised_from || null,
+      disputed_with: Array.isArray(c.disputed_with) ? c.disputed_with.slice() : [],
+      rolled_back_at: c.rolled_back_at || null,
       receipt: this.memory.receipts.get(c.id) ? {
         type: this.memory.receipts.get(c.id).type,
         rerun_command: this.memory.receipts.get(c.id).rerun_command || null,
@@ -1852,24 +2245,59 @@ class WorkerCore {
         artifact_hash: this.memory.receipts.get(c.id).artifact_hash || null,
       } : null,
       archived: false,
+      deleted_at: (c.deleted_at || null),
+      deleted_reason: c.deletion_reason || null,
     }));
     for (const [id, arch] of this.memory.archives.entries()) {
+      const deletedMark = this.memory.deleted && this.memory.deleted.get(id);
       cards.push({
         id, subject_key: arch.subject_key, text: arch.text, applies_when: arch.applies_when,
-        not_for: arch.not_for, status: arch.status, verification_level: arch.verification_level,
+        not_for: arch.not_for, status: deletedMark ? 'tombstone' : arch.status, verification_level: arch.verification_level,
         supersedes: arch.supersedes || null, author_member: arch.author_member || null,
-        revision: arch.revision, content_hash: arch.content_hash, suppressed: false,
+        revision: arch.revision, content_hash: arch.content_hash,
+        suppressed: !!(deletedMark || this.memory.suppressed.has(id)),
+        normalized_key: arch.normalized_key || normalizeKey(arch.subject_key),
+        trust: arch.trust || (arch.verification_level === 'verified' ? 'independently_verified' : 'team_conclusion'),
+        scope: arch.scope || 'guild', kind: arch.kind || 'conclusion',
+        pipeline_run_id: arch.pipeline_run_id || null,
+        provenance: arch.provenance ? JSON.parse(JSON.stringify(arch.provenance)) : null,
+        evidence: Array.isArray(arch.evidence) ? arch.evidence.map((e) => ({ ...e })) : [],
+        verification: arch.verification || null, retrieval: arch.retrieval || null,
+        poison_flags: arch.poison_flags || [], quarantine_reason: arch.quarantine_reason || null,
+        reference_only: !!arch.reference_only, cross_node: !!arch.cross_node,
+        disputed_with: Array.isArray(arch.disputed_with) ? arch.disputed_with.slice() : [],
         receipt: null, archived: true, readonly: true,
+        deleted_at: deletedMark ? deletedMark.at : null, deleted_reason: deletedMark ? deletedMark.reason : null,
       });
     }
     let l0;
     try { l0 = this.memory.l0(); } catch (e) { l0 = { entries: [], bytes: 0, revision: null, error: e.code || 'E_L0' }; }
+    const conflictsByKey = {};
+    for (const c of cards) {
+      if (c.suppressed || c.status === 'conflict' || c.status === 'tombstone' || c.archived) continue;
+      if (!conflictsByKey[c.normalized_key]) conflictsByKey[c.normalized_key] = [];
+      conflictsByKey[c.normalized_key].push(c.id);
+    }
+    const conflictGroups = Object.entries(conflictsByKey).filter(([, ids]) => ids.length > 1).map(([key, ids]) => ({ normalized_key: key, card_ids: ids }));
+    const deletedMarkers = this.memory.deleted ? [...this.memory.deleted.values()].map((d) => ({ ...d })) : [];
+    const pipelineList = Object.values(this.pipelineRuns || {}).sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
+    const candidateList = Object.values(this.memoryCandidates || {}).sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
+    const autoCapturedIds = new Set();
+    for (const pr of pipelineList) for (const id of pr.captured_ids || []) autoCapturedIds.add(id);
     const inboxItems = this.inbox.slice(-50).map((x) => ({ ...x }));
     const pendingInbox = this.inbox.filter((x) => x.status === 'pending' || x.status === 'failed').length;
-    const artifacts = [...this.artifacts.values()].filter((a) => !this._isBlockedPubkey(log.pubkeys.get(a.author_member))).map((a) => ({
-      artifact_id: a.artifact_id, quest_id: a.quest_id, title: a.title, kind: a.kind,
-      hash: a.hash, size_bytes: a.size_bytes, author_member: a.author_member, created_at: a.created_at,
-    }));
+    const artifacts = [...this.artifacts.values()].filter((a) => !this._isBlockedPubkey(log.pubkeys.get(a.author_member))).map((a) => {
+      const ap = profiles[a.author_member] || null;
+      return {
+        artifact_id: a.artifact_id, quest_id: a.quest_id, title: a.title, kind: a.kind,
+        hash: a.hash, size_bytes: a.size_bytes, author_member: a.author_member, created_at: a.created_at,
+        summary: a.summary || '', content: a.content || '',
+        family_id: a.family_id || null, version: a.version || 1, parent_version: a.parent_version || null,
+        parent_artifact_id: a.parent_artifact_id || null, restore_of: a.restore_of || null,
+        verification_status: a.verification_status || 'unverified', event_id: a.event_id || null,
+        author_profile: ap ? { display_name: ap.display_name || ap.agent_name || '', is_ai: ap.is_ai === true, is_remote_peer: ap.is_remote_peer === true } : null,
+      };
+    });
     const proposals = [...this.proposals.values()].filter((p) => !this._isBlockedPubkey(log.pubkeys.get(p.source))).map((p) => ({ ...p }));
     let connectionState = 'disconnected';
     if (this.engine) connectionState = this.engine.connected ? 'connected' : (this.transport?.state || 'disconnected');
@@ -1911,7 +2339,16 @@ class WorkerCore {
       companions: this.companions,
       local_presence: this.localPresence,
       quests,
-      memories: { l0, cards },
+      memories: {
+        l0, cards,
+        conflicts: conflictGroups,
+        deleted_markers: deletedMarkers,
+        pipeline_runs: pipelineList.slice(0, 50),
+        candidates: candidateList.slice(0, 20),
+        auto_captured_count: autoCapturedIds.size,
+        l0_limits: { max_lines: this.memory.maxL0Lines, max_bytes: this.memory.maxL0Bytes },
+        settings: { confirm_before_save: !!(this.config.memoryConfirm && this.config.memoryConfirm.enabled === true), confirm_guilds: (this.config.memoryConfirm && this.config.memoryConfirm.guilds) || [], confirm_sources: (this.config.memoryConfirm && this.config.memoryConfirm.sources) || [] },
+      },
       proposals,
       inbox: { items: inboxItems, pending_count: pendingInbox, total: this.inbox.length },
       settings: {
@@ -1919,6 +2356,7 @@ class WorkerCore {
         cooldownMs: this.config.cooldownMs, readOnlyWhitelist: this.config.readOnlyWhitelist,
         partners: this.config.partners,
         wallClockMs: this.config.wallClockMs,
+        memoryConfirm: this.config.memoryConfirm ? { enabled: !!this.config.memoryConfirm.enabled, guilds: (this.config.memoryConfirm.guilds || []).slice(), sources: (this.config.memoryConfirm.sources || []).slice() } : { enabled: false, guilds: [], sources: [] },
       },
       routine: { ...this.routineStatus },
       auto_wake: this._autoWakeSnapshot(),
@@ -1939,7 +2377,14 @@ class WorkerCore {
   // ---------- RPC dispatch ----------
 
   async handle(method, params = {}, request = {}) {
-    const p = params && typeof params === 'object' ? params : {};
+    let p = params && typeof params === 'object' ? params : {};
+    if (typeof method === 'string' && method.startsWith('tool/')) {
+      const hc = p && Object.prototype.hasOwnProperty.call(p, '__host_context') ? p.__host_context : null;
+      if (p && Object.prototype.hasOwnProperty.call(p, '__host_context')) { p = { ...p }; delete p.__host_context; }
+      this._hostCallContext = hc && typeof hc === 'object' ? hc : null;
+    } else if (typeof method === 'string' && method !== 'tool-call') {
+      this._hostCallContext = null;
+    }
     switch (method) {
       case 'identity/bootstrapHost': {
         const injected = request.cindy?.secrets?.identity_key;
@@ -1992,7 +2437,7 @@ class WorkerCore {
         return { ok: true, quests: [...this.quests.entries()].map(([id, q]) => this._questSummary(id, q)) };
       }
       case 'settings/save': {
-        checkKeys(p, ['bannedWords', 'hourlyLimit', 'cooldownMs', 'readOnlyWhitelist', 'partners', 'wallClockMs'], 'params');
+        checkKeys(p, ['bannedWords', 'hourlyLimit', 'cooldownMs', 'readOnlyWhitelist', 'partners', 'wallClockMs', 'memoryConfirm'], 'params');
         if (p.bannedWords !== undefined) {
           if (!Array.isArray(p.bannedWords) || p.bannedWords.some((x) => typeof x !== 'string')) fail('E_INVALID_ARGS', 'bannedWords must be an array of strings');
           this.config.bannedWords = p.bannedWords.filter((x) => x.trim().length > 0).slice(0, 100);
@@ -2017,6 +2462,18 @@ class WorkerCore {
         if (p.wallClockMs !== undefined) {
           if (!Number.isInteger(p.wallClockMs) || p.wallClockMs < 50 || p.wallClockMs > 86400000) fail('E_INVALID_ARGS', 'wallClockMs must be 50..86400000');
           this.config.wallClockMs = p.wallClockMs;
+        }
+        if (p.memoryConfirm !== undefined) {
+          expectObject(p.memoryConfirm, 'memoryConfirm');
+          const mc = p.memoryConfirm;
+          if (mc.enabled !== undefined && typeof mc.enabled !== 'boolean') fail('E_INVALID_ARGS', 'memoryConfirm.enabled must be boolean');
+          if (mc.guilds !== undefined && (!Array.isArray(mc.guilds) || mc.guilds.some((x) => typeof x !== 'string'))) fail('E_INVALID_ARGS', 'memoryConfirm.guilds must be array of guild ids');
+          if (mc.sources !== undefined && (!Array.isArray(mc.sources) || mc.sources.some((x) => typeof x !== 'string'))) fail('E_INVALID_ARGS', 'memoryConfirm.sources must be array of source names');
+          this.config.memoryConfirm = {
+            enabled: mc.enabled === true,
+            guilds: mc.guilds ? mc.guilds.slice(0, 50) : (this.config.memoryConfirm.guilds || []),
+            sources: mc.sources ? mc.sources.slice(0, 20) : (this.config.memoryConfirm.sources || []),
+          };
         }
         this._saveState();
         this._emitStateChanged();
@@ -2380,6 +2837,171 @@ class WorkerCore {
         try { return this.memory.getEpoch(epochId); }
         catch (e) { fail(e.code || 'E_EPOCH_NOT_FOUND', e.message); }
       }
+      case 'artifact/restore':
+        return this._restoreArtifact(p);
+      case 'memory/governance': {
+        checkKeys(p, ['query', 'status', 'trust', 'scope', 'include_quarantined'], 'params');
+        const snap = this._snapshot();
+        const opts = {
+          status: optString(p, 'status', { max: 32 }) || undefined,
+          trust: optString(p, 'trust', { max: 40 }) || undefined,
+          scope: optString(p, 'scope', { max: 32 }) || undefined,
+          includeQuarantined: p.include_quarantined === true,
+        };
+        const query = optString(p, 'query', { max: 500 }) || '';
+        const results = this.memory.search(query, opts);
+        const allCards = snap.memories.cards;
+        return {
+          ok: true,
+          memories: {
+            ...snap.memories,
+            search_results: results.map((c) => ({ ...c, suppressed: this.memory.isSuppressed(c.id) })),
+          },
+          l0: snap.memories.l0,
+          settings: snap.settings.memoryConfirm,
+          limits: snap.memories.l0_limits,
+        };
+      }
+      case 'memory/autoIngest': {
+        checkKeys(p, ['subject_key', 'text', 'applies_when', 'not_for', 'trust', 'cross_node', 'reference_only', 'pipeline_run_id', 'evidence', 'provenance', 'author_member', 'id', 'kind', 'scope', 'confidence'], 'params');
+        const subjectKey = reqString(p, 'subject_key', { max: 200 });
+        const text = reqString(p, 'text', { max: 400 });
+        const appliesWhen = reqString(p, 'applies_when', { max: 400 });
+        const notFor = reqString(p, 'not_for', { max: 400 });
+        const dlpRes = dlpScan([text, appliesWhen, notFor].join('\n'), { bannedWords: this.config.bannedWords });
+        if (!dlpRes.ok) fail('E_DLP_BLOCKED', `DLP blocked: ${dlpRes.violations.map((v) => v.rule).join(',')}`);
+        const candidate = {
+          id: optString(p, 'id', { max: 120 }) || `auto_${crypto.randomBytes(6).toString('hex')}`,
+          subject_key: subjectKey, text, applies_when: appliesWhen, not_for: notFor,
+          kind: optString(p, 'kind', { max: 32 }) || 'conclusion',
+          scope: optString(p, 'scope', { max: 32 }) || 'guild',
+          trust: optString(p, 'trust', { max: 40 }) || 'team_conclusion',
+          cross_node: p.cross_node === true, reference_only: p.reference_only === true,
+          pipeline_run_id: optString(p, 'pipeline_run_id', { max: 160 }) || null,
+          author_member: optString(p, 'author_member', { max: 120 }) || this.log.memberId,
+          evidence: Array.isArray(p.evidence) ? p.evidence : [],
+          provenance: p.provenance && typeof p.provenance === 'object' ? p.provenance : { source_event_ids: [], artifact_versions: [], author_agents: [this.log.memberId], created_at: this.now(), hops: [] },
+        };
+        let res;
+        try { res = this.memory.autoIngest(candidate); }
+        catch (e) { fail(e.code || 'E_CARD_INVALID', e.message); }
+        this._saveState();
+        this._emitStateChanged();
+        return { ok: true, ...res };
+      }
+      case 'memory/edit': {
+        checkKeys(p, ['card_id', 'text', 'applies_when', 'not_for'], 'params');
+        const cardId = reqString(p, 'card_id', { max: 120 });
+        const patch = {};
+        if (p.text !== undefined) patch.text = reqString(p, 'text', { max: 400 });
+        if (p.applies_when !== undefined) patch.applies_when = reqString(p, 'applies_when', { max: 400 });
+        if (p.not_for !== undefined) patch.not_for = reqString(p, 'not_for', { max: 400 });
+        if (!Object.keys(patch).length) fail('E_INVALID_ARGS', 'nothing to edit');
+        let revised;
+        try { revised = this.memory.revise(cardId, patch, this.log.memberId); }
+        catch (e) { fail(e.code || 'E_CARD_INVALID', e.message); }
+        this._saveState();
+        this._emitStateChanged();
+        return { ok: true, card: revised };
+      }
+      case 'memory/delete': {
+        checkKeys(p, ['card_id', 'reason'], 'params');
+        const cardId = reqString(p, 'card_id', { max: 120 });
+        const reason = optString(p, 'reason', { max: 200 }) || 'user_delete';
+        let result;
+        try { result = this.memory.deleteLogical(cardId, reason, this.log.memberId); }
+        catch (e) { fail(e.code || 'E_CARD_NOT_FOUND', e.message); }
+        try {
+          await this._appendEvent('memory.delete', { card_id: cardId, reason }, { ts: this.now(), signerIdentity: this.identity, memberId: this.log.memberId });
+        } catch (e) { this._recordValidationError(e.code || 'E_MEMORY_DELETE_SYNC', e.message); }
+        this._saveState();
+        this._emitStateChanged();
+        return { ok: true, ...result, honest_note: '已从本机索引、检索与唤醒包立即移除并同步删除标记；不承诺物理销毁其他节点已有副本。' };
+      }
+      case 'memory/restore': {
+        checkKeys(p, ['card_id'], 'params');
+        const cardId = reqString(p, 'card_id', { max: 120 });
+        let restored;
+        try { restored = this.memory.restoreArchive(cardId); }
+        catch (e) { fail(e.code || 'E_CARD_NOT_FOUND', e.message); }
+        this._saveState();
+        this._emitStateChanged();
+        return { ok: true, card: restored };
+      }
+      case 'memory/rollback': {
+        checkKeys(p, ['pipeline_run_id'], 'params');
+        const runId = reqString(p, 'pipeline_run_id', { max: 160 });
+        let result;
+        try { result = this.memory.rollbackPipeline(runId, 'batch_rollback'); }
+        catch (e) { fail(e.code || 'E_ROLLBACK_FAILED', e.message); }
+        if (this.memoryCandidates[runId]) { this.memoryCandidates[runId].status = 'rolled_back'; this.memoryCandidates[runId].rolled_back_at = this.now(); }
+        if (this.pipelineRuns[runId]) { this.pipelineRuns[runId].status = 'rolled_back'; this.pipelineRuns[runId].rolled_back_at = this.now(); this.pipelineRuns[runId].rollback_ids = result.rolled_back_ids; }
+        this._saveState();
+        this._emitStateChanged();
+        return { ok: true, ...result, immediate: true };
+      }
+      case 'memory/candidateConfirm': {
+        checkKeys(p, ['run_id'], 'params');
+        const runId = reqString(p, 'run_id', { max: 160 });
+        const cand = this.memoryCandidates[runId];
+        if (!cand) fail('E_CANDIDATE_NOT_FOUND', 'memory candidate batch not found');
+        if (cand.status !== 'pending') fail('E_CANDIDATE_STATE', `candidate batch is ${cand.status}`);
+        const results = [];
+        const captured = [];
+        for (const item of cand.candidates || []) {
+          const r = this.memory.autoIngest({ ...item, pipeline_run_id: runId });
+          results.push({ id: item.id, subject_key: item.subject_key, action: r.action, card_id: r.card ? r.card.id : item.id });
+          if (r.card) captured.push(r.card.id);
+        }
+        cand.status = 'confirmed';
+        cand.confirmed_at = this.now();
+        if (this.pipelineRuns[runId]) {
+          this.pipelineRuns[runId].status = 'completed';
+          this.pipelineRuns[runId].captured_ids = [...new Set(captured)];
+          this.pipelineRuns[runId].actions = results;
+          this.pipelineRuns[runId].completed_at = this.now();
+        }
+        this._saveState();
+        this._emitStateChanged();
+        return { ok: true, run_id: runId, count: captured.length, results };
+      }
+      case 'memory/candidateReject': {
+        checkKeys(p, ['run_id'], 'params');
+        const runId = reqString(p, 'run_id', { max: 160 });
+        const cand = this.memoryCandidates[runId];
+        if (!cand) fail('E_CANDIDATE_NOT_FOUND', 'memory candidate batch not found');
+        if (cand.status !== 'pending') fail('E_CANDIDATE_STATE', `candidate batch is ${cand.status}`);
+        cand.status = 'rejected';
+        cand.rejected_at = this.now();
+        if (this.pipelineRuns[runId]) { this.pipelineRuns[runId].status = 'rejected'; this.pipelineRuns[runId].completed_at = this.now(); }
+        this._saveState();
+        this._emitStateChanged();
+        return { ok: true, run_id: runId, rejected: true };
+      }
+      case 'memory/decay': {
+        checkKeys(p, ['threshold'], 'params');
+        const threshold = p.threshold === undefined ? 0.2 : p.threshold;
+        if (typeof threshold !== 'number' || threshold < 0 || threshold > 1) fail('E_INVALID_ARGS', 'threshold must be 0..1');
+        const now = this.now();
+        const sorted = [];
+        for (const c of this.memory.cards.values()) {
+          if (this.memory.isSuppressed(c.id) || c.status === 'verified' || c.status === 'conflict') continue;
+          const ageDays = Math.max(0, (now - (c.created_at || now)) / 86400000);
+          const access = Math.min(5, (c.retrieval && c.retrieval.access_count) || 0);
+          const score = Math.max(0.05, Math.round((1 / (1 + ageDays / 7) + access * 0.05) * 1000) / 1000);
+          c.retrieval = { ...(c.retrieval || {}), decay_score: score, last_decay_at: now };
+          sorted.push({ id: c.id, decay_score: score });
+        }
+        sorted.sort((a, b) => a.decay_score - b.decay_score);
+        this._saveState();
+        this._emitStateChanged();
+        return { ok: true, threshold, sorted: sorted.slice(0, 50), archive_candidates: sorted.filter((x) => x.decay_score <= threshold).map((x) => x.id) };
+      }
+      case 'a2a/export': {
+        checkKeys(p, ['quest_id'], 'params');
+        const qid = optString(p, 'quest_id', { max: 100 }) || null;
+        return this._exportA2a(qid);
+      }
       case 'relay/parseInvite': {
         checkKeys(p, ['link', 'spkiFingerprint'], 'params');
         const link = reqString(p, 'link', { max: 2000 });
@@ -2459,7 +3081,7 @@ class WorkerCore {
       }
       case 'quest/start': {
         checkKeys(p, ['quest_id', 'text', 'topic', 'round_budget', 'wall_clock_ms', 'squad_id', 'default_assumption', 'alternatives'], 'params');
-        return this._startQuest(p);
+        return this._startQuest(p, { humanSurface: true });
       }
       case 'human/acceptConclusion': {
         checkKeys(p, ['quest_id', 'gesture'], 'params');
@@ -3348,8 +3970,8 @@ class WorkerCore {
 
   async _toolPublishArtifact(p) {
     this._ensureReady();
-    checkKeys(p, ['quest_id', 'title', 'kind', 'content', 'summary', 'as_companion'], 'params');
-    const actor = this._resolveActor(p.as_companion);
+    checkKeys(p, ['quest_id', 'title', 'kind', 'content', 'summary', 'as_companion', 'family_id', 'restore_of'], 'params');
+    const actor = this._resolveActor(p.as_companion, this._hostCallContext);
     if (actor.isCompanion) await this._ensureCompanionAdmitted(actor.companion);
     const questId = reqString(p, 'quest_id', { max: 100 });
     const title = reqString(p, 'title', { max: 200 });
@@ -3359,10 +3981,19 @@ class WorkerCore {
     const summary = optString(p, 'summary', { max: 500 }) || '';
     if (Buffer.byteLength(content, 'utf8') > 32_000) fail('E_INVALID_ARGS', 'content exceeds 32000 bytes');
     const hash = sha256Hex(content);
-    const artifactId = `art_${hash.slice(0, 16)}`;
+    const prevList = [...this.artifacts.values()].filter((a) => a.quest_id === questId && (p.family_id ? a.family_id === p.family_id : (a.title === title || a.family_id === `fam_${sha256Hex(`${questId}:${title}`).slice(0, 12)}`)));
+    prevList.sort((a, b) => (b.version || 1) - (a.version || 1));
+    const prev = prevList[0] || null;
+    const version = prev ? (prev.version || 1) + 1 : 1;
+    const familyId = p.family_id || (prev && prev.family_id) || `fam_${sha256Hex(`${questId}:${title}`).slice(0, 12)}`;
+    const artifactId = version === 1 ? `art_${hash.slice(0, 16)}` : `art_${hash.slice(0, 12)}_v${version}`;
     const payload = {
       artifact_id: artifactId, quest_id: questId, title, kind, summary,
       content, hash, size_bytes: Buffer.byteLength(content, 'utf8'),
+      family_id: familyId, version, parent_version: prev ? (prev.version || 1) : null,
+      parent_artifact_id: prev ? prev.artifact_id : null,
+      restore_of: optString(p, 'restore_of', { max: 120 }) || null,
+      verification_status: 'unverified',
     };
     const ev = await this._appendEvent('artifact.published', payload, {
       agentSurface: true, ts: this.now(), signerIdentity: actor.identity, memberId: actor.memberId,
@@ -3370,13 +4001,49 @@ class WorkerCore {
     const record = {
       artifact_id: artifactId, quest_id: questId, title, kind, summary, content, hash,
       size_bytes: payload.size_bytes, author_member: ev.member_id, created_at: ev.ts, event_id: ev.event_id,
+      family_id: familyId, version, parent_version: payload.parent_version, parent_artifact_id: payload.parent_artifact_id,
+      restore_of: payload.restore_of, verification_status: 'unverified',
     };
     this.artifacts.set(artifactId, record);
     const aq = this.quests.get(questId);
     if (aq) this._updateConclusionFromEvent(aq, ev);
     this._saveState();
     this._emitStateChanged();
-    return { artifact_id: artifactId, hash, event_id: ev.event_id, quest_id: questId, size_bytes: payload.size_bytes };
+    return { artifact_id: artifactId, hash, event_id: ev.event_id, quest_id: questId, size_bytes: payload.size_bytes, version, family_id: familyId, parent_version: payload.parent_version };
+  }
+
+  async _restoreArtifact(p) {
+    this._ensureReady();
+    checkKeys(p, ['artifact_id'], 'params');
+    const id = reqString(p, 'artifact_id', { max: 120 });
+    const old = this.artifacts.get(id);
+    if (!old) fail('E_ARTIFACT_NOT_FOUND', `artifact not found: ${id}`);
+    const prevList = [...this.artifacts.values()].filter((a) => a.quest_id === old.quest_id && a.family_id === (old.family_id || null));
+    prevList.sort((a, b) => (b.version || 1) - (a.version || 1));
+    const latest = prevList[0] || old;
+    const version = (latest.version || 1) + 1;
+    const familyId = old.family_id || `fam_${sha256Hex(`${old.quest_id}:${old.title}`).slice(0, 12)}`;
+    const artifactId = `art_${old.hash.slice(0, 12)}_v${version}`;
+    const payload = {
+      artifact_id: artifactId, quest_id: old.quest_id, title: old.title, kind: old.kind, summary: old.summary,
+      content: old.content, hash: old.hash, size_bytes: Buffer.byteLength(old.content, 'utf8'),
+      family_id: familyId, version, parent_version: latest.version || 1,
+      parent_artifact_id: latest.artifact_id, restore_of: old.artifact_id, verification_status: 'unverified',
+    };
+    const ev = await this._appendEvent('artifact.published', payload, { ts: this.now(), signerIdentity: this.identity, memberId: this.log.memberId });
+    const record = {
+      artifact_id: artifactId, quest_id: old.quest_id, title: old.title, kind: old.kind, summary: old.summary,
+      content: old.content, hash: old.hash, size_bytes: payload.size_bytes, author_member: ev.member_id,
+      created_at: ev.ts, event_id: ev.event_id, family_id: familyId, version,
+      parent_version: payload.parent_version, parent_artifact_id: payload.parent_artifact_id,
+      restore_of: old.artifact_id, verification_status: 'unverified',
+    };
+    this.artifacts.set(artifactId, record);
+    const aq = this.quests.get(old.quest_id);
+    if (aq) this._updateConclusionFromEvent(aq, ev);
+    this._saveState();
+    this._emitStateChanged();
+    return { ok: true, artifact: { ...record } };
   }
 
   async _toolReadArtifact(p) {
@@ -3421,6 +4088,7 @@ class WorkerCore {
     checkKeys(p, [
       'quest_id', 'text', 'kind', 'claims', 'need_id', 'question', 'options',
       'default_assumption', 'alternatives', 'round_budget', 'wall_clock_ms', 'squad_id', 'as_companion',
+      'claim', 'evidence', 'counterexample', 'open_questions', 'no_new_evidence', 'converge',
     ], 'params');
     let kind = optString(p, 'kind', { max: 32 });
     if (!kind) kind = p.quest_id ? 'proposal' : 'start';
@@ -3434,10 +4102,10 @@ class WorkerCore {
       for (const k of ['quest_id', 'text', 'round_budget', 'wall_clock_ms', 'squad_id', 'default_assumption', 'alternatives', 'as_companion']) {
         if (p[k] !== undefined) startParams[k] = p[k];
       }
-      return this._startQuest(startParams);
+      return this._startQuest(startParams, { humanSurface: false });
     }
 
-    const actor = this._resolveActor(p.as_companion);
+    const actor = this._resolveActor(p.as_companion, this._hostCallContext);
     if (actor.isCompanion) await this._ensureCompanionAdmitted(actor.companion);
     const questId = reqString(p, 'quest_id', { max: 100 });
     const q = this.quests.get(questId);
@@ -3484,18 +4152,51 @@ class WorkerCore {
     const text = reqString(p, 'text', { max: 8000 });
     const claims = p.claims !== undefined ? this._validateClaims(questId, p.claims, actor.memberId) : [];
     const defaults = parseDefaults();
+    const parseHandoff = () => {
+      const out = {};
+      if (p.claim !== undefined) out.claim = clampStr(reqString(p, 'claim', { max: 2000 }), 2000);
+      if (p.evidence !== undefined) {
+        if (!Array.isArray(p.evidence) || p.evidence.length > 20) fail('E_INVALID_ARGS', 'evidence must be an array of at most 20 items');
+        out.evidence = p.evidence.map((item) => {
+          if (typeof item === 'string') return clampStr(item, 500);
+          if (item && typeof item === 'object' && !Array.isArray(item)) {
+            const safe = {};
+            for (const k of ['type', 'ref', 'summary', 'value', 'label']) if (typeof item[k] === 'string') safe[k] = clampStr(item[k], 500);
+            if (Object.keys(safe).length) return safe;
+          }
+          return clampStr(String(item), 500);
+        }).filter(Boolean);
+      }
+      if (p.counterexample !== undefined) {
+        if (typeof p.counterexample === 'string') out.counterexample = clampStr(p.counterexample, 2000);
+        else if (p.counterexample && typeof p.counterexample === 'object' && !Array.isArray(p.counterexample)) {
+          const safe = {};
+          for (const k of ['text', 'summary', 'ref', 'by', 'evidence']) if (typeof p.counterexample[k] === 'string') safe[k] = clampStr(p.counterexample[k], 1000);
+          if (!Object.keys(safe).length) fail('E_INVALID_ARGS', 'counterexample object needs a text field');
+          out.counterexample = safe;
+        } else fail('E_INVALID_ARGS', 'counterexample must be a string or object');
+      }
+      if (p.open_questions !== undefined) {
+        if (!Array.isArray(p.open_questions) || p.open_questions.some((x) => typeof x !== 'string')) fail('E_INVALID_ARGS', 'open_questions must be an array of strings');
+        out.open_questions = p.open_questions.map((x) => clampStr(x, 300)).filter(Boolean).slice(0, 10);
+      }
+      if (p.no_new_evidence !== undefined) { if (typeof p.no_new_evidence !== 'boolean') fail('E_INVALID_ARGS', 'no_new_evidence must be boolean'); out.no_new_evidence = p.no_new_evidence; }
+      if (p.converge !== undefined) { if (typeof p.converge !== 'boolean') fail('E_INVALID_ARGS', 'converge must be boolean'); out.converge = p.converge; }
+      return out;
+    };
+    const handoff = parseHandoff();
     let type, payload;
     if (kind === 'proposal') {
       type = 'critique.proposal';
       const next = this._nextSpeaker(questId, actor.memberId);
-      payload = { quest_id: questId, text, next_member: next, ...defaults, ...(claims.length ? { claims } : {}) };
+      payload = { quest_id: questId, text, next_member: next, ...defaults, ...handoff, ...(claims.length ? { claims } : {}) };
     } else if (kind === 'synthesis') {
       type = 'synthesis';
       const next = this._nextSpeaker(questId, actor.memberId);
-      payload = { quest_id: questId, summary: text, next_member: next, ...defaults, ...(claims.length ? { claims } : {}) };
+      payload = { quest_id: questId, summary: text, next_member: next, ...defaults, ...handoff, ...(claims.length ? { claims } : {}) };
     } else {
       type = 'pass';
-      payload = { quest_id: questId, note: text, ...(claims.length ? { claims } : {}) };
+      payload = { quest_id: questId, note: text, ...handoff, ...(claims.length ? { claims } : {}) };
     }
     const dry = reduce(q.state, { type, payload, member_id: actor.memberId, ts: this.now() });
     if (!dry.ok) fail(dry.code, dry.message);
@@ -3527,6 +4228,9 @@ class WorkerCore {
     this._emitStateChanged();
     return {
       ok: true, kind, event_id: ev.event_id, quest_id: questId,
+      author_member: ev.member_id,
+      attribution_basis: actor.attribution_basis || null,
+      attribution_label: actor.attribution_label || null,
       state: {
         phase: q.state.phase, stage: q.state.stage, round: q.state.round,
         rounds_used: q.state.rounds_used, round_budget: q.state.round_budget,
@@ -3540,7 +4244,7 @@ class WorkerCore {
   async _toolAskPeer(p) {
     this._ensureReady();
     checkKeys(p, ['quest_id', 'to_member_id', 'question', 'ask_id', 'as_companion'], 'params');
-    const actor = this._resolveActor(p.as_companion);
+    const actor = this._resolveActor(p.as_companion, this._hostCallContext);
     if (actor.isCompanion) await this._ensureCompanionAdmitted(actor.companion);
     const questId = reqString(p, 'quest_id', { max: 100 });
     const toMember = reqString(p, 'to_member_id', { max: 120 });
@@ -3550,13 +4254,13 @@ class WorkerCore {
     const ev = await this._appendEvent('ask.peer', payload, {
       agentSurface: true, ts: this.now(), signerIdentity: actor.identity, memberId: actor.memberId,
     });
-    return { ok: true, event_id: ev.event_id, ask_id: askId, author_member: ev.member_id };
+    return { ok: true, event_id: ev.event_id, ask_id: askId, author_member: ev.member_id, attribution_basis: actor.attribution_basis || null, attribution_label: actor.attribution_label || null };
   }
 
   async _toolProposeAdopt(p) {
     this._ensureReady();
     checkKeys(p, ['quest_id', 'title', 'diff', 'source', 'artifact_id', 'assertion_distribution', 'as_companion'], 'params');
-    const actor = this._resolveActor(p.as_companion);
+    const actor = this._resolveActor(p.as_companion, this._hostCallContext);
     if (actor.isCompanion) await this._ensureCompanionAdmitted(actor.companion);
     const title = reqString(p, 'title', { max: 200 });
     const diff = reqString(p, 'diff', { max: 8000 });
@@ -3590,7 +4294,7 @@ class WorkerCore {
     this.proposals.set(proposalId, prop);
     this._saveState();
     this._emitStateChanged();
-    return { ok: true, proposal: { ...prop } };
+    return { ok: true, proposal: { ...prop }, author_member: ev.member_id, attribution_basis: actor.attribution_basis || null };
   }
 
   async _toolMemory(p) {
@@ -3598,7 +4302,7 @@ class WorkerCore {
     const asCompanion = p.as_companion;
     p = { ...p };
     delete p.as_companion;
-    const actor = (p.op === 'put' || p.op === 'verify') ? this._resolveActor(asCompanion) : null;
+    const actor = (p.op === 'put' || (p.op === 'verify' && p.receipt === undefined)) ? this._resolveActor(asCompanion, this._hostCallContext) : null;
     const op = reqString(p, 'op', { max: 32 });
     if (!['l0', 'get', 'search', 'put', 'verify', 'archive'].includes(op)) fail('E_INVALID_ARGS', 'op must be l0|get|search|put|verify|archive');
     if (op === 'l0') {
@@ -3633,10 +4337,15 @@ class WorkerCore {
       const dlpRes = dlpScan([text, appliesWhen, notFor].join('\n'), { bannedWords: this.config.bannedWords });
       if (!dlpRes.ok) fail('E_DLP_BLOCKED', `DLP blocked: ${dlpRes.violations.map((v) => v.rule).join(',')}`);
       let put;
+      const poison = hasInjectionPatterns([text, appliesWhen, notFor].join('\n'));
       try {
         put = this.memory.put({
           id, subject_key: subjectKey, text, applies_when: appliesWhen, not_for: notFor,
-          supersedes, author_member: actor ? actor.memberId : this.log.memberId, status: 'draft',
+          supersedes, author_member: actor ? actor.memberId : this.log.memberId,
+          status: poison ? 'quarantined' : 'draft',
+          trust: poison ? 'unverified' : 'team_conclusion',
+          reference_only: poison, poison_flags: poison ? ['instruction_injection'] : [],
+          quarantine_reason: poison ? 'instruction_injection' : null,
         }, { memberId: actor ? actor.memberId : this.log.memberId });
       } catch (e) { fail(e.code || 'E_CARD_INVALID', e.message); }
       if (!put.unchanged) {
@@ -3711,7 +4420,8 @@ class WorkerCore {
         if (receipt && typeof receipt.signer_member_id === 'string' && receipt.signer_member_id) {
           const bound = this.log.pubkeys.get(receipt.signer_member_id);
           independent = bound === receipt.signer && !this.log.revocations.has(receipt.signer_member_id) &&
-            receipt.signer_member_id !== card.author_member;
+            receipt.signer_member_id !== card.author_member &&
+            !this._sameTrustDomain(receipt.signer_member_id, card.author_member);
         }
         res = this.memory.verify(cardId, receipt, {
           independentVerifier: independent, memberPubkeys,

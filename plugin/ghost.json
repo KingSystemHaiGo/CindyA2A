@@ -2,9 +2,9 @@
   "schemaVersion": 3,
   "id": "cindy-a2a",
   "name": "伙伴公会",
-  "description": "多伙伴自动协作、实时质证与共享团队经验的 A2A 攻坚公会：自托管中继同步、离线自动补齐、人类一键确认采纳。",
+  "description": "多伙伴自动协作、活成果画布与安全 Markdown、默认自动沉淀与可回滚团队经验治理的 A2A 公会：自托管中继、签名准入与离线补齐。",
   "whenToUse": "需要多伙伴跨机协作攻坚方案或代码、游戏机制评审、自动多轮质证收敛、沉淀团队经验、提交或采纳改动提案时",
-  "version": "2.4.0",
+  "version": "2.5.0",
   "minCindyVersion": "0.1.184",
   "command": "伙伴公会",
   "launch": "resident",
@@ -166,7 +166,7 @@
           },
           "as_companion": {
             "type": "string",
-            "description": "可选：由本机已放行伙伴发起时填写伙伴编号或 companion_id；省略时自动匹配本机获准伙伴。",
+            "description": "可选：由本机已放行伙伴发起或推进时填写伙伴编号、companion_id 或伙伴名；本机存在已配置伙伴时必须显式指定（也可由宿主可信调用上下文提供）。省略、重名、缺失、暂停或越权都会直接拒绝并返回可选伙伴，绝不冒签第一位。",
             "maxLength": 120
           }
         },
@@ -315,8 +315,42 @@
           },
           "as_companion": {
             "type": "string",
-            "description": "可选：由本机已放行伙伴发起时填写伙伴编号或 companion_id；省略时自动匹配本机获准伙伴。",
+            "description": "可选：由本机已放行伙伴发起或推进时填写伙伴编号、companion_id 或伙伴名；本机存在已配置伙伴时必须显式指定（也可由宿主可信调用上下文提供）。省略、重名、缺失、暂停或越权都会直接拒绝并返回可选伙伴，绝不冒签第一位。结构化交接还可附 claim/evidence/counterexample/open_questions，synthesis 可用 no_new_evidence/converge 提前收敛。",
             "maxLength": 120
+          },
+          "claim": {
+            "type": "string",
+            "description": "可选：本次结构化交接的核心主张（≤2000 字）。",
+            "maxLength": 2000
+          },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "可选：本次交接的证据引用列表（最多 20 条）。"
+          },
+          "counterexample": {
+            "type": [
+              "string",
+              "object"
+            ],
+            "description": "可选：反例修正正文或对象（含 text/ref）。"
+          },
+          "open_questions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "可选：仍未解决的问题列表。"
+          },
+          "no_new_evidence": {
+            "type": "boolean",
+            "description": "可选：synthesis 时声明无新证据，可提前收敛。"
+          },
+          "converge": {
+            "type": "boolean",
+            "description": "可选：synthesis 时请求直接收敛为当前最佳方案。"
           }
         },
         "additionalProperties": false
@@ -350,7 +384,7 @@
           },
           "as_companion": {
             "type": "string",
-            "description": "可选：由本机已放行伙伴发起时填写伙伴编号或 companion_id；省略时自动匹配本机获准伙伴。",
+            "description": "可选：由本机已放行伙伴发起或推进时填写伙伴编号、companion_id 或伙伴名；本机存在已配置伙伴时必须显式指定（也可由宿主可信调用上下文提供）。省略、重名、缺失、暂停或越权都会直接拒绝并返回可选伙伴，绝不冒签第一位。",
             "maxLength": 120
           }
         },
@@ -414,7 +448,7 @@
           },
           "as_companion": {
             "type": "string",
-            "description": "可选：由本机已放行伙伴发起时填写伙伴编号或 companion_id；省略时自动匹配本机获准伙伴。",
+            "description": "可选：由本机已放行伙伴发起或推进时填写伙伴编号、companion_id 或伙伴名；本机存在已配置伙伴时必须显式指定（也可由宿主可信调用上下文提供）。省略、重名、缺失、暂停或越权都会直接拒绝并返回可选伙伴，绝不冒签第一位。",
             "maxLength": 120
           }
         },
@@ -545,7 +579,7 @@
           },
           "as_companion": {
             "type": "string",
-            "description": "可选：由本机已放行伙伴发起时填写伙伴编号或 companion_id；省略时自动匹配本机获准伙伴。",
+            "description": "可选：由本机已放行伙伴发起或推进时填写伙伴编号、companion_id 或伙伴名；本机存在已配置伙伴时必须显式指定（也可由宿主可信调用上下文提供）。省略、重名、缺失、暂停或越权都会直接拒绝并返回可选伙伴，绝不冒签第一位。",
             "maxLength": 120
           }
         },

@@ -62,7 +62,13 @@
       'settings-relay-leave-btn': T.inviteLeave,
       'settings-retry-companions': T.settingsRetryCompanions,
       'settings-modal-title': T.settingsTitle,
-      'settings-companion-hint': T.settingsCompanionHint
+      'settings-companion-hint': T.settingsCompanionHint,
+      'group-memory-title': T.memoryGroupTitle,
+      'group-memory-desc': T.memoryGroupDesc,
+      'label-memory-confirm': T.memoryConfirmLabel,
+      'label-memory-confirm-desc': T.memoryConfirmDesc,
+      'label-memory-scope': T.memoryScopeLabel,
+      'label-memory-scope-desc': T.memoryScopeDesc
     };
     Object.keys(map).forEach(function (id) {
       if (!map[id] || !$(id)) return;
@@ -171,12 +177,22 @@
     if (!Number.isInteger(hourly) || hourly < 1 || hourly > 200) return null;
     if (!Number.isInteger(cooldown) || cooldown < 0 || cooldown > 600) return null;
     if (!Number.isInteger(wall) || wall < 1 || wall > 1440) return null;
+    var confirmCb = $('settings-memory-confirm');
+    var confirmGuilds = [];
+    document.querySelectorAll('#settings-memory-guilds input[type="checkbox"]:checked').forEach(function (n) { confirmGuilds.push(n.value); });
+    var confirmSources = [];
+    document.querySelectorAll('#settings-memory-sources input[type="checkbox"]:checked').forEach(function (n) { confirmSources.push(n.value); });
     return {
       hourlyLimit: hourly,
       cooldownMs: cooldown * 1000,
       wallClockMs: wall * 60000,
       readOnlyWhitelist: ($('settings-whitelist') ? $('settings-whitelist').value : '').split('\n').map(function (x) { return x.trim(); }).filter(Boolean),
-      bannedWords: ($('settings-banned') ? $('settings-banned').value : '').split('\n').map(function (x) { return x.trim(); }).filter(Boolean)
+      bannedWords: ($('settings-banned') ? $('settings-banned').value : '').split('\n').map(function (x) { return x.trim(); }).filter(Boolean),
+      memoryConfirm: {
+        enabled: !!(confirmCb && confirmCb.checked),
+        guilds: confirmGuilds,
+        sources: confirmSources
+      }
     };
   }
   function autoSaveSettings() {
@@ -191,6 +207,43 @@
       U.showToast((e && e.message) || T.actionFailed || 'Failed');
     });
   }
+  function renderMemoryConfirmScope(snap, s) {
+    var isZh = U.isZh();
+    var mc = (s && s.memoryConfirm) || { enabled: false, guilds: [], sources: [] };
+    var cb = $('settings-memory-confirm');
+    if (cb && document.activeElement !== cb) cb.checked = mc.enabled === true;
+    var row = $('settings-memory-scope-row');
+    if (row) row.classList.toggle('hidden', !mc.enabled);
+    var guildsRoot = $('settings-memory-guilds');
+    if (guildsRoot) {
+      clear(guildsRoot);
+      guildsRoot.appendChild(el('div', { className: 'scope-caption', text: T.memoryScopeGuildAll || (isZh ? '公会（留空=全部）' : 'Guilds (empty = all)') }));
+      (snap.guilds || []).forEach(function (g) {
+        var checked = (mc.guilds || []).indexOf(g.id) >= 0;
+        var label = el('label', { className: 'scope-check' });
+        var input = el('input', { type: 'checkbox' });
+        input.value = g.id; input.checked = checked;
+        input.addEventListener('change', autoSaveSettings);
+        label.appendChild(input); label.appendChild(el('span', { text: g.name || g.id }));
+        guildsRoot.appendChild(label);
+      });
+    }
+    var srcRoot = $('settings-memory-sources');
+    if (srcRoot) {
+      clear(srcRoot);
+      srcRoot.appendChild(el('div', { className: 'scope-caption', text: T.memoryScopeSourceAll || (isZh ? '来源（留空=全部）' : 'Sources (empty = all)') }));
+      [['local', T.memorySourceLocal || (isZh ? '本公会协作' : 'Local guild')], ['cross_node', T.memorySourceCrossNode || (isZh ? '跨机来源' : 'Cross-node')]].forEach(function (pair) {
+        var checked = (mc.sources || []).indexOf(pair[0]) >= 0;
+        var label = el('label', { className: 'scope-check' });
+        var input = el('input', { type: 'checkbox' });
+        input.value = pair[0]; input.checked = checked;
+        input.addEventListener('change', autoSaveSettings);
+        label.appendChild(input); label.appendChild(el('span', { text: pair[1] }));
+        srcRoot.appendChild(label);
+      });
+    }
+  }
+
   function render(msg) {
     if (!msg || !msg.snapshot) return;
     lastMsg = msg;
@@ -221,13 +274,15 @@
       setVal('settings-wall-clock', Math.round((s.wallClockMs || 1800000) / 60000));
       setVal('settings-whitelist', (s.readOnlyWhitelist || []).join('\n'));
       setVal('settings-banned', (s.bannedWords || []).join('\n'));
+      renderMemoryConfirmScope(snap, s);
       if (!lastSavedSettings) {
         lastSavedSettings = JSON.stringify({
           hourlyLimit: s.hourlyLimit || 15,
           cooldownMs: s.cooldownMs || 20000,
           wallClockMs: s.wallClockMs || 1800000,
           readOnlyWhitelist: s.readOnlyWhitelist || [],
-          bannedWords: s.bannedWords || []
+          bannedWords: s.bannedWords || [],
+          memoryConfirm: s.memoryConfirm || { enabled: false, guilds: [], sources: [] }
         });
       }
     }
@@ -340,6 +395,14 @@
       n.addEventListener('blur', autoSaveSettings);
       if (id === 'settings-hourly' || id === 'settings-cooldown' || id === 'settings-wall-clock') n.addEventListener('input', function () { /* value applied on blur/change */ });
     });
+    var memConfirm = $('settings-memory-confirm');
+    if (memConfirm) {
+      memConfirm.addEventListener('change', function () {
+        var row = $('settings-memory-scope-row');
+        if (row) row.classList.toggle('hidden', !memConfirm.checked);
+        autoSaveSettings();
+      });
+    }
     var techToggle = $('settings-tech-summary');
     var techPanel = $('settings-tech-panel');
     if (techToggle && techPanel) techToggle.addEventListener('click', function () {

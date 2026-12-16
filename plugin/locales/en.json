@@ -1,6 +1,6 @@
 {
   "name": "Partner Guild",
-  "description": "An A2A guild for partner collaboration, evidence-based critique and shared team experience: self-hosted relay sync, offline catch-up and human-gated adoption.",
+  "description": "A2A guild with live artifact canvas, safe Markdown and rollback-governed team memory.",
   "whenToUse": "When you need cross-machine partner collaboration on plans or code, game-mechanic review, automated critique convergence, shared team experience, or proposing/adopting guild changes",
   "mainView": {
     "title": "Partner Guild"

@@ -409,9 +409,15 @@ test('M4 B1 + same-machine multi-peer signing: as_companion independent keys, ca
       claims: [{ id: 'c_artifact_ref', text: '证据文件 A', level: 'VERIFIED', evidence_refs: [{ artifact_id: artA.artifact_id }] }]
     }, {});
     assert.equal(claimRes.claims_count, 1);
-    // Tool without as_companion defaults to first active local companion and is signed as that companion.
-    const askRes = await core.handle('tool/guild_ask_peer', { quest_id: 'q_multi', to_member_id: lcs[1].member_id, question: '请复核证据' }, {});
-    assert.equal(askRes.author_member, lcs[0].member_id);
+    // R5: never silently fall back to lcs[0]; missing/ambiguous/unauthorized must reject.
+    const missing = await core.handle('tool/guild_ask_peer', { quest_id: 'q_multi', to_member_id: lcs[1].member_id, question: '未指定伙伴' }, {}).then(() => null, (e) => e);
+    assert.ok(missing && missing.code === 'E_COMPANION_REQUIRED', 'missing as_companion is rejected, never mis-signed as lcs[0]');
+    const nameRes = await core.handle('tool/guild_ask_peer', { quest_id: 'q_multi', to_member_id: lcs[1].member_id, question: '按名称匹配', as_companion: '小栗' }, {});
+    assert.equal(nameRes.author_member, lcs[0].member_id);
+    assert.equal(nameRes.attribution_basis, 'explicit_as_companion');
+    const ctxRes = await core._resolveActor(null, { companion_id: 'comp_b' });
+    assert.equal(ctxRes.memberId, lcs[1].member_id);
+    assert.equal(ctxRes.attribution_basis, 'host_tool_context');
     // Agent Card strict binding and replay rejection (direct remote absorber checks).
     const meta = core._activeGuildMeta();
     const existingCard = meta.agent_cards[lcs[0].member_id];
@@ -595,17 +601,23 @@ test('M4 UI readiness lights, pending wake queue, passport preflight and panel l
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: BROWSER_BRIDGE_POLYFILL });
     const origin = `http://127.0.0.1:${port}`;
     await cdp.setViewport(1280, 900);
-    await cdp.navigate(`${origin}/main.html?demo=1&theme=light&wake=pending`);
-    await waitFor(async () => await cdp.evaluate(`document.querySelectorAll('.ready-light').length === 3`), 8000, 'three readiness lights');
+    await cdp.navigate(`${origin}/main.html?demo=1&theme=light`);
+    await waitFor(async () => await cdp.evaluate(`!!document.querySelector('#conclusion-summary') && document.querySelector('#conclusion-summary').textContent.length > 5`), 8000, 'main demo render');
     const info = await cdp.evaluate(`(() => {
-      const lights = Array.from(document.querySelectorAll('.ready-light')).map((el) => ({ id: el.id, cls: el.className, text: el.textContent.replace(/\\s+/g, ' ').trim() }));
+      const cards = document.querySelectorAll('.ready-light').length;
+      const anomaly = document.querySelector('#anomaly-bar');
       const body = document.body.textContent;
-      return { lights, bodyHasJargon: /blind|commit|reveal|VERIFIED|INFERRED|SPECULATION|round_budget|m_[0-9a-f]/.test(body) };
+      return { cards, anomalyHidden: anomaly.classList.contains('hidden'), bodyHasJargon: /blind|commit|reveal|VERIFIED|INFERRED|SPECULATION|round_budget|m_[0-9a-f]/.test(body) };
     })()`);
-    assert.equal(info.lights.length, 3);
-    assert.deepEqual(info.lights.map((l) => l.id), ['ready-passport', 'ready-autowake', 'ready-relay']);
-    assert.ok(info.lights.every((l) => /ok|warn|err/.test(l.cls)));
+    assert.equal(info.cards, 0, 'healthy first screen has zero readiness check cards');
+    assert.equal(info.anomalyHidden, true, 'healthy state hides single-line anomaly bar');
     assert.ok(info.bodyHasJargon === false, 'no raw technical jargon in main UI');
+    // Anomaly state: only a single-line hint bar appears, with pending queue in gate view.
+    await cdp.navigate(`${origin}/main.html?demo=1&theme=light&wake=pending`);
+    await waitFor(async () => await cdp.evaluate(`!!document.querySelector('#conclusion-summary') && document.querySelector('#conclusion-summary').textContent.length > 5`), 8000, 'anomaly demo render');
+    const anomalyInfo = await cdp.evaluate(`({ hidden: document.querySelector('#anomaly-bar').classList.contains('hidden'), text: document.querySelector('#anomaly-text').textContent, action: document.querySelector('#anomaly-action').textContent })`);
+    assert.equal(anomalyInfo.hidden, false, 'single-line anomaly bar appears when permission is missing');
+    assert.ok(anomalyInfo.text.length > 4 && anomalyInfo.action.length > 0);
     await cdp.evaluate(`document.querySelector('#tab-gate').click()`);
     await waitFor(async () => await cdp.evaluate(`document.querySelector('#view-gate').classList.contains('active')`), 4000, 'gate view');
     const gateInfo = await cdp.evaluate(`({ pending: document.querySelector('#gate-pending-list').textContent.trim(), gate: document.querySelector('#gate-wake-banner').className, hint: document.querySelector('#gate-wake-hint').textContent })`);
@@ -625,7 +637,7 @@ test('M4 UI readiness lights, pending wake queue, passport preflight and panel l
     await waitFor(async () => await cdp.evaluate(`!!document.querySelector('#panel-conclusion-summary')`), 8000, 'panel demo render');
     const panel = await cdp.evaluate(`({ diff: !!document.querySelector('#panel-conclusion-diff'), diffText: document.querySelector('#panel-conclusion-diff') ? document.querySelector('#panel-conclusion-diff').textContent : '', sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth })`);
     assert.equal(panel.diff, true);
-    assert.ok(panel.diffText.includes('shield.break_invuln') || panel.diffText.includes('reflect.cooldown'), 'panel prioritizes latest substantive diff preview');
+    assert.ok(panel.diffText.includes('过载护盾') || panel.diffText.includes('反伤') || panel.diffText.includes('shield.break_invuln'), 'panel prioritizes latest substantive artifact/diff preview');
     assert.ok(panel.sw <= panel.cw + 1, 'panel narrow sidebar has no horizontal overflow');
     const audit = await auditIconCentering(cdp);
     assert.ok(audit.items.length >= 2);

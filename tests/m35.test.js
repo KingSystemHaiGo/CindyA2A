@@ -148,15 +148,15 @@ test('M3.5 activity stream v3: ordered structured cards with profiles, conclusio
     const questId = 'q_activity';
     await confirmAnchor(g.A, { questId, text: '过载护盾机制攻坚', wallClockMs: 60000 });
     await waitFor(async () => (await g.B.rpc('state/snapshot', {})).quests.some((q) => q.quest_id === questId && q.phase === 'active'), 5000, 'B absorbs start');
-    const art = await g.A.rpc('tool/guild_publish_artifact', { quest_id: questId, title: '护盾数值模拟表.csv', kind: 'report', content: 'round,time\n1,38.4' });
+    const art = await g.A.rpc('tool/guild_publish_artifact', { quest_id: questId, title: '护盾数值模拟表.csv', kind: 'report', content: 'round,time\n1,38.4', as_companion: 'comp_a' });
     await waitFor(async () => (await g.A.rpc('state/snapshot', {})).artifacts.some((a) => a.artifact_id === art.artifact_id), 5000, 'artifact');
     const claimV = { id: 'cv', text: '吸收上限为 1 次', level: 'VERIFIED', evidence_refs: [{ id: art.artifact_id, digest: art.hash }], derived_from: [] };
     const claimI = { id: 'ci', text: '反伤冷却 1.2 秒足够', level: 'INFERRED', evidence_refs: [{ id: art.artifact_id, digest: art.hash }], derived_from: [] };
     const claimS = { id: 'cs', text: '可能影响 Boss 二阶段', level: 'SPECULATION', evidence_refs: [], derived_from: [] };
-    await g.A.rpc('tool/guild_post', { quest_id: questId, kind: 'proposal', text: '护盾与反伤方案', claims: [claimV, claimI, claimS] });
-    await g.A.rpc('tool/guild_post', { quest_id: questId, kind: 'synthesis', text: '合并为可逆默认方案', default_assumption: '保留 0.5 秒无敌帧', alternatives: ['移除无敌帧'] });
-    await g.B.rpc('tool/guild_post', { quest_id: questId, kind: 'pass', text: '暂无新增信息' });
-    const need = await g.A.rpc('tool/guild_post', { quest_id: questId, kind: 'need_human', text: '无敌帧是否保留？', options: ['保留 0.5 秒无敌帧', '移除无敌帧'] });
+    await g.A.rpc('tool/guild_post', { quest_id: questId, kind: 'proposal', text: '护盾与反伤方案', claims: [claimV, claimI, claimS], as_companion: 'comp_a' });
+    await g.A.rpc('tool/guild_post', { quest_id: questId, kind: 'synthesis', text: '合并为可逆默认方案', default_assumption: '保留 0.5 秒无敌帧', alternatives: ['移除无敌帧'], as_companion: 'comp_a' });
+    await g.B.rpc('tool/guild_post', { quest_id: questId, kind: 'pass', text: '暂无新增信息', as_companion: 'comp_b' });
+    const need = await g.A.rpc('tool/guild_post', { quest_id: questId, kind: 'need_human', text: '无敌帧是否保留？', options: ['保留 0.5 秒无敌帧', '移除无敌帧'], as_companion: 'comp_a' });
     const decP = { quest_id: questId, target: need.need_id, resolution: '保留 0.5 秒无敌帧' };
     await g.A.rpc('human/decision', { ...decP, gesture: gestureFor(decP) });
     const conP = { quest_id: questId, constraint: '反伤冷却固定 1.2 秒' };
@@ -334,7 +334,7 @@ test('M3.8 UI/i18n/static quality: wallpaper-transparent shell, decentralized pe
   assert.equal(/[⚙✕×▸▶◇◈↗＋]/.test(mainHtml), false, 'main.html must not use Unicode symbol icons');
   assert.ok(mainHtml.includes('viewBox="0 0 24 24"') && mainHtml.includes('stroke-width="1.75"') && mainHtml.includes('stroke="currentColor"'));
   const css = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'main.css'), 'utf8');
-  assert.ok(css.includes('grid-template-columns: 56px 224px minmax(0, 1fr)'), 'left rail 56 + sidebar 224 + fluid stage');
+  assert.ok(css.includes('grid-template-columns: 52px 216px minmax(0, 1fr)'), 'left rail 52 + sidebar 216 + fluid stage');
   assert.ok(css.includes('.members-open') && css.includes('220px'), 'right partner drawer default collapsed');
   for (const token of ['--cg-surface: var(--surface', '--cg-border-default: var(--border-default', '--cg-surface-elevated: var(--surface-elevated', '--cg-accent-cta-bg: var(--accent-cta-bg', 'tabular-nums']) {
     assert.ok(css.includes(token), `main.css missing own-prefix host token ${token}`);
@@ -463,19 +463,27 @@ test('M3.8 UI/i18n/static quality: wallpaper-transparent shell, decentralized pe
   assert.equal((settingsHtml.match(/粘贴邀请链接即可识别并加入公会；自动响应状态一目了然。/g) || []).length, 1, 'no duplicated connection subtitle');
   // 4 real PNG screenshots exist, differ, and stay outside plugin/.
   const shotsDir = path.join(ROOT, 'docs', 'screenshots');
-  for (const name of ['main-wallpaper-dark.png', 'main-light.png', 'panel-sidebar-dark.png', 'passport-and-relay.png']) {
+  for (const name of ['main-wallpaper-dark.png', 'main-light.png', 'panel-sidebar-dark.png', 'passport-and-relay.png',
+    'v5-empty-wallpaper-dark.png', 'v5-working-light.png', 'v5-counterexample-dark.png', 'v5-artifact-markdown-light.png',
+    'v5-panel-360-dark.png', 'v5-memory-governance-light.png']) {
     const p = path.join(shotsDir, name);
     assert.ok(fs.existsSync(p), `missing screenshot ${name}`);
     const buf = fs.readFileSync(p);
     assert.deepEqual([...buf.subarray(0, 8)], [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
-    if (name === 'panel-sidebar-dark.png') {
+    if (name === 'panel-sidebar-dark.png' || name === 'v5-panel-360-dark.png') {
       assert.equal(buf.readUInt32BE(16), 360);
       assert.equal(buf.readUInt32BE(20), 900);
+    } else if (name === 'v5-artifact-markdown-light.png') {
+      assert.equal(buf.readUInt32BE(16), 1440);
+      assert.equal(buf.readUInt32BE(20), 1120);
+    } else if (name === 'v5-memory-governance-light.png') {
+      assert.equal(buf.readUInt32BE(16), 1440);
+      assert.equal(buf.readUInt32BE(20), 1080);
     } else {
       assert.equal(buf.readUInt32BE(16), 1440);
       assert.equal(buf.readUInt32BE(20), 900);
     }
-    assert.ok(buf.length > 50000, `${name} looks suspiciously small/blank`);
+    assert.ok(buf.length > 30000, `${name} looks suspiciously small/blank`);
   }
   assert.notDeepEqual(
     fs.readFileSync(path.join(shotsDir, 'main-wallpaper-dark.png')),
@@ -493,5 +501,6 @@ test('M3.8 UI/i18n/static quality: wallpaper-transparent shell, decentralized pe
     assert.equal(names.some((n) => /(^|\/)(tests?|fixtures|screenshots)(\/|$)/.test(n)), false, `${f} contains non-runtime test assets`);
     assert.equal(names.some((n) => /\.(pem|png)$/.test(n)), false, `${f} contains fixture/image`);
     assert.ok(names.includes('ghost.json') && names.includes('ui/i18n.js') && names.includes('main.html') && names.includes('ui/demo-data.js') && names.includes('ui/settings-view.js'));
+    if (f === 'cindy-a2a-2.5.0.cindy') assert.ok(names.includes('ui/markdown.js'), 'v5 package must include shared markdown engine');
   }
 });

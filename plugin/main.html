@@ -25,7 +25,7 @@
         <div class="guild-title-row">
           <span class="guild-mark" id="active-guild-mark">公</span>
           <div class="guild-title-text">
-            <strong id="active-guild-name">伙伴公会</strong>
+            <button class="guild-name-btn" id="guild-name-btn" title="查看连接与同步详情"><strong id="active-guild-name">伙伴公会</strong></button>
             <span class="conn-label"><i class="conn-dot" id="connection-dot"></i><span id="connection-label">本机模式</span></span>
           </div>
         </div>
@@ -68,7 +68,7 @@
           <p id="channel-subtitle">让伙伴们自动协作，产出当前最佳方案</p>
         </div>
         <div class="topbar-actions">
-          <span class="topbar-connection" id="topbar-connection"><i class="conn-dot" id="topbar-connection-dot"></i><span id="topbar-connection-label">本机模式</span></span>
+          <button class="topbar-connection" id="topbar-connection" title="查看连接详情"><i class="conn-dot" id="topbar-connection-dot"></i><span id="topbar-connection-label">本机模式</span></button>
           <button class="topbar-btn" id="open-passport-topbar-btn" title="外出伙伴护照与外部联机">外出护照</button>
           <button class="topbar-btn" id="manage-partners-topbar-btn" title="管理当前公会伙伴">管理伙伴</button>
           <button class="members-toggle" id="members-toggle" title="查看成员与伙伴" aria-label="查看成员与伙伴">
@@ -78,29 +78,20 @@
         </div>
       </header>
 
+      <div class="anomaly-bar hidden" id="anomaly-bar" role="status" aria-live="polite">
+        <span class="anomaly-dot"></span>
+        <span class="anomaly-text" id="anomaly-text"></span>
+        <button class="text-btn" id="anomaly-action">处理</button>
+      </div>
+      <div class="connection-popover hidden" id="connection-detail-panel" role="dialog" aria-label="连接详情">
+        <div class="connection-popover-head"><strong id="connection-detail-title">连接与同步详情</strong><button class="icon-btn" id="connection-detail-close" title="关闭" aria-label="关闭"><svg class="icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button></div>
+        <div id="connection-detail-body" class="connection-detail-body"></div>
+        <div class="inline-actions"><button class="secondary-btn" id="connection-detail-open">打开联机与护照</button><button class="secondary-btn" id="connection-detail-probe">重新检测能力</button></div>
+      </div>
+
       <section class="stage-view active" id="view-main">
         <div class="main-scroll" id="main-scroll">
           <div class="main-inner">
-            <div class="readiness-strip" id="readiness-strip">
-              <div class="empty-outbound-title"><span id="readiness-title">协作就绪检查</span></div>
-              <div class="readiness-lights" id="readiness-lights">
-                <div class="ready-light" id="ready-passport">
-                  <span class="ready-dot" id="ready-passport-dot"></span>
-                  <div class="ready-text"><strong id="ready-passport-label">伙伴已放行</strong><span id="ready-passport-reason">尚未放行伙伴</span></div>
-                  <button class="text-btn" id="ready-passport-action" title="打开外出伙伴护照">打开护照</button>
-                </div>
-                <div class="ready-light" id="ready-autowake">
-                  <span class="ready-dot" id="ready-autowake-dot"></span>
-                  <div class="ready-text"><strong id="ready-autowake-label">自动响应可用</strong><span id="ready-autowake-reason">检测中</span></div>
-                  <button class="text-btn" id="ready-autowake-action" title="重新检测宿主能力">检测能力</button>
-                </div>
-                <div class="ready-light" id="ready-relay">
-                  <span class="ready-dot" id="ready-relay-dot"></span>
-                  <div class="ready-text"><strong id="ready-relay-label">外部联机可用</strong><span id="ready-relay-reason">本机模式 · 未联机</span></div>
-                  <button class="text-btn" id="ready-relay-action" title="配置外部联机">配置联机</button>
-                </div>
-              </div>
-            </div>
             <div class="empty-state hidden" id="welcome-empty">
               <h2 id="welcome-title">欢迎来到伙伴公会</h2>
               <p id="welcome-desc">创建一个公会，或加入伙伴的公会，然后输入一句话就能让伙伴们开始协作。</p>
@@ -111,15 +102,20 @@
             </div>
 
             <div class="empty-state hidden" id="empty-quest">
-              <h2 id="empty-quest-title">放行你的伙伴外出</h2>
-              <p id="empty-quest-desc">允许本机伙伴外出探索，选一个实战主题，就能看到活的对等协作跑起来。</p>
+              <h2 id="empty-quest-title">三步开始一次活的对等协作</h2>
+              <p id="empty-quest-desc">放行伙伴 → 选公会 → 一键试跑主题；全程不需要配置表单。</p>
+              <div class="empty-steps" id="empty-steps">
+                <button class="empty-step" id="empty-step-passport"><span class="step-num">1</span><span class="step-body"><strong id="empty-step-passport-title">放行伙伴</strong><span id="empty-step-passport-desc">允许本机伙伴外出并选择公会</span></span><span class="step-arrow" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></span></button>
+                <button class="empty-step" id="empty-step-guild"><span class="step-num">2</span><span class="step-body"><strong id="empty-step-guild-title">选公会</strong><span id="empty-step-guild-desc">使用当前公会或新建/加入一个</span></span><span class="step-arrow" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></span></button>
+                <button class="empty-step" id="empty-step-topic"><span class="step-num">3</span><span class="step-body"><strong id="empty-step-topic-title">一键试跑主题</strong><span id="empty-step-topic-desc">选下面一个实战主题立即开始</span></span></button>
+              </div>
               <div class="empty-outbound" id="empty-outbound">
                 <div class="empty-outbound-title"><span id="outbound-quick-title">本机伙伴</span><span class="count-text" id="outbound-quick-count">0 位已放行</span></div>
                 <div class="outbound-quick-list" id="outbound-quick-list"></div>
                 <div class="empty-outbound-title"><span id="topic-quick-title">一键试跑</span></div>
                 <div class="topic-grid" id="topic-grid">
-                  <button class="topic-card" id="topic-game" data-topic="game" title="发起游戏机制评审"><strong id="topic-game-title">游戏机制评审</strong><span id="topic-game-desc">护盾与反伤、容错区间和 Boss 节奏</span></button>
-                  <button class="topic-card" id="topic-bug" data-topic="bug" title="发起代码 Bug 联合排查"><strong id="topic-bug-title">代码 Bug 联合排查</strong><span id="topic-bug-desc">定位复现路径、边界条件与修复验证</span></button>
+                  <button class="topic-card" id="topic-game" data-topic="game" title="发起游戏机制评审"><strong id="topic-game-title">游戏机制评审</strong><span id="topic-game-desc">护盾与反伤、容错区间与 Boss 节奏</span></button>
+                  <button class="topic-card" id="topic-bug" data-topic="bug" title="发起代码问题联合排查"><strong id="topic-bug-title">代码问题联合排查</strong><span id="topic-bug-desc">定位复现路径、边界条件与修复验证</span></button>
                   <button class="topic-card" id="topic-memory" data-topic="memory" title="发起经验互通"><strong id="topic-memory-title">经验互通</strong><span id="topic-memory-desc">把已验证做法沉淀成可复用团队经验</span></button>
                 </div>
               </div>
@@ -129,13 +125,44 @@
             </div>
 
             <div id="quest-workspace" class="hidden">
-              <section class="conclusion-canvas" id="conclusion-canvas" aria-label="当前结论">
-                <div class="canvas-head">
-                  <h2 id="canvas-label">当前结论</h2>
-                  <span class="canvas-status" id="conclusion-status">协作中</span>
+              <header class="task-header" id="task-header">
+                <div class="task-header-line">
+                  <h2 class="task-goal" id="task-goal">—</h2>
+                  <span class="task-status-chip" id="task-status">执行中</span>
+                  <span class="task-activity-time" id="task-last-activity"></span>
                 </div>
-                <p class="canvas-summary" id="conclusion-summary"></p>
+                <div class="task-header-line task-who-line">
+                  <span class="task-who-label" id="task-who-label">谁在做什么</span>
+                  <div class="task-who-chips" id="task-who"></div>
+                  <button class="text-btn" id="task-who-toggle" title="展开全部参与者">展开</button>
+                </div>
+                <div class="task-who-all hidden" id="task-who-all"></div>
+                <div class="task-counterexample hidden" id="task-counterexample">
+                  <span class="counterexample-bar"></span>
+                  <div class="counterexample-body"><strong id="task-counterexample-title">反例改了方案</strong><span id="task-counterexample-text"></span></div>
+                  <button class="text-btn" id="task-counterexample-toggle">看依据</button>
+                </div>
+                <div class="task-counterexample-evidence hidden" id="task-counterexample-evidence"></div>
+              </header>
+
+              <section class="conclusion-canvas live-canvas" id="conclusion-canvas" aria-label="当前结论">
+                <div class="canvas-head">
+                  <div class="canvas-title-group">
+                    <h2 id="canvas-label">活成果画布</h2>
+                    <span class="canvas-provenance" id="canvas-provenance"></span>
+                  </div>
+                  <div class="canvas-version-tools">
+                    <span class="canvas-status" id="conclusion-status">协作中</span>
+                    <select id="artifact-version-select" class="artifact-version-select hidden" aria-label="版本"></select>
+                    <button class="text-btn hidden" id="artifact-compare-btn">对比</button>
+                    <button class="text-btn hidden" id="artifact-copy-btn">复制</button>
+                    <button class="text-btn hidden" id="artifact-restore-btn">恢复</button>
+                  </div>
+                </div>
+                <div class="canvas-meta-badges" id="artifact-meta-badges"></div>
+                <div class="canvas-summary md-content" id="conclusion-summary"></div>
                 <div class="canvas-artifact hidden" id="conclusion-artifact"></div>
+                <div class="artifact-diff-view hidden" id="artifact-diff-view"></div>
                 <div class="canvas-meta-row hidden" id="conclusion-default-row">
                   <span class="label" id="default-label">默认采用</span>
                   <span class="value" id="conclusion-default"></span>
@@ -155,10 +182,22 @@
                 </div>
               </section>
 
-              <section class="track-section" aria-label="伙伴协作记录">
-                <h2 class="track-heading" id="track-heading">伙伴协作记录</h2>
+              <section class="track-section" aria-label="协作轨迹">
+                <div class="track-head">
+                  <button class="track-toggle" id="track-toggle" aria-expanded="true"><span id="track-heading">协作轨迹</span><span class="track-count" id="track-count"></span></button>
+                  <div class="track-filters" id="track-filters">
+                    <button class="track-filter active" data-filter="substantive">实质动态</button>
+                    <button class="track-filter" data-filter="all">全部</button>
+                    <button class="track-filter" data-filter="counterexample">反例</button>
+                    <button class="track-filter" data-filter="artifact">产物</button>
+                    <button class="track-filter" data-filter="decision">决策</button>
+                  </div>
+                </div>
                 <div class="activity-feed" id="activity-feed"></div>
               </section>
+              <div class="memory-auto-hint hidden" id="memory-auto-hint">
+                <button class="text-btn" id="memory-auto-hint-btn">已自动记录 0 条团队经验 · 查看</button>
+              </div>
             </div>
           </div>
         </div>
@@ -177,9 +216,23 @@
           <div class="main-inner">
             <div class="view-head">
               <h2 id="memory-title">团队经验</h2>
-              <p id="memory-desc">经过验证的结论会自动沉淀在这里；完成协作后也可以手动存入经验。</p>
+              <p id="memory-desc">协作完成、反例修正会自动沉淀为待核实团队结论；进入高优索引仍需独立复跑或跨信任域复核。</p>
             </div>
-            <div class="memory-section-title"><h3 id="l0-title">经验目录</h3><span id="l0-meta">精简索引 · 自动保持最新</span></div>
+            <div class="memory-governance-bar">
+              <input id="memory-search" placeholder="搜索经验、主题或来源" autocomplete="off">
+              <select id="memory-filter-status" aria-label="按状态过滤"><option value="">全部状态</option><option value="draft">未核实</option><option value="verified">已独立验证</option><option value="disputed">有争议</option><option value="quarantined">隔离</option><option value="tombstone">已逻辑删除</option></select>
+              <select id="memory-filter-trust" aria-label="按可信度过滤"><option value="">全部可信度</option><option value="team_conclusion">团队结论</option><option value="unverified">仅作参考</option><option value="independently_verified">已独立验证</option><option value="disputed">有争议</option></select>
+              <select id="memory-filter-scope" aria-label="按范围过滤"><option value="">全部范围</option><option value="guild">公会</option><option value="project">项目</option><option value="personal">个人</option></select>
+              <label class="memory-quarantine-toggle"><input type="checkbox" id="memory-include-quarantined"><span id="memory-include-quarantined-label">显示隔离项</span></label>
+            </div>
+            <p class="field-hint" id="memory-honest-note">逻辑删除会立即从本机索引、检索与唤醒包移除并同步删除标记；不承诺物理销毁其他节点已有副本。</p>
+            <div class="memory-section-title"><h3 id="memory-pipelines-title">自动沉淀批次</h3><span id="memory-pipelines-count">0</span></div>
+            <div id="memory-pipelines" class="memory-pipelines"></div>
+            <div class="memory-section-title"><h3 id="memory-candidates-title">待确认候选</h3><span id="memory-candidates-count">0</span></div>
+            <div id="memory-candidates" class="memory-candidates"></div>
+            <div class="memory-section-title"><h3 id="memory-conflicts-title">同主题争议对比</h3><span id="memory-conflicts-count">0</span></div>
+            <div id="memory-conflicts" class="memory-conflicts"></div>
+            <div class="memory-section-title"><h3 id="l0-title">高优精简索引</h3><span id="l0-meta">精简索引 · 自动保持最新</span></div>
             <div id="l0-index" class="l0-list"></div>
             <div id="memory-cards" class="memory-grid"></div>
           </div>
@@ -415,6 +468,24 @@
 
           <div class="settings-group">
             <div class="settings-group-head">
+              <h3 id="group-memory-title">团队经验沉淀</h3>
+              <p id="group-memory-desc">默认自动沉淀为未核实团队结论；只有需要逐步确认时才打开。</p>
+            </div>
+            <div class="settings-row">
+              <div class="settings-row-label"><div class="title" id="label-memory-confirm">沉淀前需要我的确认</div><div class="desc" id="label-memory-confirm-desc">默认关闭。开启后可限定只对某些公会或来源生效；本地代码仓与个人经验仍需独立确认。</div></div>
+              <div class="settings-row-control"><input id="settings-memory-confirm" type="checkbox"></div>
+            </div>
+            <div class="settings-row hidden" id="settings-memory-scope-row">
+              <div class="settings-row-label"><div class="title" id="label-memory-scope">适用范围</div><div class="desc" id="label-memory-scope-desc">留空表示全部公会与全部来源。</div></div>
+              <div class="settings-row-control">
+                <div id="settings-memory-guilds" class="memory-scope-options"></div>
+                <div id="settings-memory-sources" class="memory-scope-options"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="settings-group">
+            <div class="settings-group-head">
               <h3 id="group-connection-title">联机与自动响应</h3>
               <p id="group-connection-desc">粘贴邀请链接即可识别并加入公会；自动响应状态一目了然。</p>
             </div>
@@ -486,7 +557,7 @@
             <div class="relay-form">
               <label><span id="relay-origin-label">中继地址</span><input id="relay-origin-input" placeholder="ws://127.0.0.1:8787 或 wss://relay.example.com" autocomplete="off"></label>
               <label><span id="relay-admin-label">中继管理口令</span><input id="relay-admin-input" type="password" placeholder="启动中继时打印的 admin_token" autocomplete="off"></label>
-              <label><span id="relay-spki-label">证书指纹（wss 必填）</span><input id="relay-spki-input" placeholder="仅自签证书填写 sha256/..."></label>
+              <label><span id="relay-spki-label">证书指纹（仅自签证书需要）</span><input id="relay-spki-input" placeholder="仅自签证书填写 sha256/..."></label>
               <div class="inline-actions">
                 <button class="primary-btn" id="relay-host-btn">创建联机并生成邀请</button>
                 <button id="relay-mint-invite-btn">再生成邀请链接</button>
@@ -546,10 +617,24 @@
     </div>
   </div>
 
+  <div class="modal-backdrop hidden" id="modal-memory-edit">
+    <div class="modal-card modal-small">
+      <div class="modal-head"><h2 id="memory-edit-title">编辑经验（生成新修订）</h2><button class="modal-close icon-btn" data-close="modal-memory-edit" title="关闭" aria-label="关闭"><svg class="icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button></div>
+      <div class="modal-body">
+        <input type="hidden" id="memory-edit-id">
+        <div class="field"><label class="field-label" for="memory-edit-text" id="memory-edit-text-label">结论正文</label><textarea id="memory-edit-text" rows="3"></textarea></div>
+        <div class="field"><label class="field-label" for="memory-edit-applies" id="memory-edit-applies-label">适用前提</label><input id="memory-edit-applies" maxlength="400"></div>
+        <div class="field"><label class="field-label" for="memory-edit-notfor" id="memory-edit-notfor-label">失效边界</label><input id="memory-edit-notfor" maxlength="400"></div>
+        <div class="modal-row"><button class="primary-btn" id="memory-edit-save">保存新修订</button><button data-close="modal-memory-edit">取消</button></div>
+      </div>
+    </div>
+  </div>
+
   <div id="settings-toast" class="save-toast" role="status" aria-live="polite"></div>
 
   <script src="/ui/i18n.js"></script>
   <script src="/ui/demo-data.js"></script>
+  <script src="/ui/markdown.js"></script>
   <script src="/ui/common.js"></script>
   <script src="/ui/settings-view.js"></script>
   <script src="/ui/main-ui.js"></script>

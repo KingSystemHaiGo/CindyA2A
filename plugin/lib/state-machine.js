@@ -134,6 +134,10 @@ function reduce(state, event) {
       const round = state.rounds_used + 1;
       let s = { ...state, rounds_used: round, round, stage: phaseForRound(Math.min(round, state.round_budget), state.round_budget) };
       s = maybeFinishRound(s, { ...p, summary: p.summary || p.text || null });
+      if (s.phase === 'active' && (p.converge === true || p.no_new_evidence === true)) {
+        effects.push({ type: 'auto_converged', reason: 'no_new_evidence' });
+        s = finish(s, { ...p, summary: p.summary || p.text || null, auto: true }, 'no_new_evidence');
+      }
       return { ok: true, state: advance(s), effects };
     }
     case 'pass': {
@@ -212,4 +216,21 @@ function reduce(state, event) {
   }
 }
 
-module.exports = { PHASES, reduce, initialState, phaseForRound, stageSegments, makeErr };
+const A2A_STATES = Object.freeze([
+  'unspecified', 'submitted', 'working', 'completed', 'failed', 'canceled',
+  'input_required', 'rejected', 'auth_required',
+]);
+
+/** Map internal v3 phase fields to the 9 A2A v1.0 TaskState values. */
+function a2aStateFor(state = {}, extras = {}) {
+  if (extras.unauthorized === true) return 'auth_required';
+  if (extras.failed === true) return 'failed';
+  const phase = state.phase || 'active';
+  if (phase === 'awaiting_human') return 'input_required';
+  if (phase === 'resolved') return extras.accepted === false ? 'rejected' : 'completed';
+  if (phase === 'aborted') return 'canceled';
+  if (phase === 'active') return (state.rounds_used || 0) === 0 && extras.submitted === true ? 'submitted' : 'working';
+  return 'unspecified';
+}
+
+module.exports = { PHASES, A2A_STATES, reduce, initialState, phaseForRound, stageSegments, a2aStateFor, makeErr };

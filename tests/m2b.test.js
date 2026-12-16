@@ -73,8 +73,18 @@ function spawnWorker(dataDir) {
   });
   child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
   child.stdin.on('error', () => { /* ignore EPIPE when a test closes the worker with async requests in flight */ });
+  let closed = false;
+  const exitPromise = new Promise((resolve) => {
+    child.once('exit', () => {
+      closed = true;
+      for (const [, p] of pending) { clearTimeout(p.timer); p.reject(Object.assign(new Error('worker exited'), { code: 'E_WORKER_EXIT' })); }
+      pending.clear();
+      resolve();
+    });
+  });
   function rpc(method, params = {}, extra = {}) {
     return new Promise((resolve, reject) => {
+      if (closed) { reject(Object.assign(new Error('worker is closed'), { code: 'E_WORKER_CLOSED' })); return; }
       const id = ++seq;
       const timer = setTimeout(() => {
         pending.delete(id);
@@ -82,7 +92,7 @@ function spawnWorker(dataDir) {
       }, 5000);
       pending.set(id, { resolve, reject, timer });
       const req = { jsonrpc: '2.0', id, method, params, ...extra };
-      child.stdin.write(JSON.stringify(req) + '\n');
+      try { child.stdin.write(JSON.stringify(req) + '\n'); } catch (e) { pending.delete(id); clearTimeout(timer); reject(e); }
     });
   }
   return {
@@ -91,8 +101,17 @@ function spawnWorker(dataDir) {
     onNotification(fn) { listeners.push(fn); },
     routineEvents() { return notifications.filter((n) => n.method === 'routine.event').map((n) => n.params.event); },
     async close() {
+      closed = true;
+      for (const [, p] of pending) { clearTimeout(p.timer); p.reject(Object.assign(new Error('worker closed'), { code: 'E_WORKER_CLOSED' })); }
+      pending.clear();
+      listeners.length = 0;
+      try { child.stdin.destroy(); } catch { /* ignore */ }
+      try { child.stdout.destroy(); } catch { /* ignore */ }
+      try { child.stderr.destroy(); } catch { /* ignore */ }
       try { child.kill(); } catch { /* ignore */ }
-      await wait(30);
+      await Promise.race([exitPromise, wait(600)]);
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      try { child.unref(); } catch { /* ignore */ }
     },
   };
 }
@@ -214,7 +233,7 @@ test('M2B manifest/locales/UI static compliance (schemaVersion 3, mainView, pane
   assert.equal(manifest.id, 'cindy-a2a');
   assert.equal(manifest.name, '伙伴公会');
   assert.equal(manifest.command, '伙伴公会');
-  assert.equal(manifest.version, '2.4.0');
+  assert.equal(manifest.version, '2.5.0');
   assert.match(manifest.minCindyVersion, /^0\.1\.\d+$/);
   assert.equal(manifest.launch, 'resident');
   assert.equal(manifest.entry, 'main.js');
@@ -434,20 +453,20 @@ test('worker tools: param validation, DLP before signing, artifacts, memory ops 
     assert.equal(roster.members[0].local_companion, true);
     assert.equal(roster.members[0].profile.display_name, '小栗');
     // memory put validation + ops
-    await assert.rejects(() => w.rpc('tool/guild_memory', { op: 'put', subject_key: 'k', text: 'x', applies_when: '', not_for: 'b' }), (e) => e.code === 'E_INVALID_ARGS');
-    await assert.rejects(() => w.rpc('tool/guild_memory', { op: 'put', subject_key: 'k', text: 'x'.repeat(401), applies_when: 'a', not_for: 'b' }), (e) => e.code === 'E_INVALID_ARGS');
-    const put = await w.rpc('tool/guild_memory', { op: 'put', subject_key: 'shield.rule', text: 'Overload shield absorbs one hit.', applies_when: 'boss burst', not_for: 'pvp' });
+    await assert.rejects(() => w.rpc('tool/guild_memory', { op: 'put', subject_key: 'k', text: 'x', applies_when: '', not_for: 'b', as_companion: 'comp_roster' }), (e) => e.code === 'E_INVALID_ARGS');
+    await assert.rejects(() => w.rpc('tool/guild_memory', { op: 'put', subject_key: 'k', text: 'x'.repeat(401), applies_when: 'a', not_for: 'b', as_companion: 'comp_roster' }), (e) => e.code === 'E_INVALID_ARGS');
+    const put = await w.rpc('tool/guild_memory', { op: 'put', subject_key: 'shield.rule', text: 'Overload shield absorbs one hit.', applies_when: 'boss burst', not_for: 'pvp', as_companion: 'comp_roster' });
     assert.equal(put.card.status, 'draft');
     assert.equal((await w.rpc('tool/guild_memory', { op: 'get', id: put.card.id })).id, put.card.id);
     assert.equal((await w.rpc('tool/guild_memory', { op: 'search', query: 'Overload' })).results.length, 1);
     assert.equal((await w.rpc('tool/guild_memory', { op: 'l0' })).entries.length, 0);
-    const ver = await w.rpc('tool/guild_memory', { op: 'verify', card_id: put.card.id, type: 'test_run', test_names: ['overload'], exit_code: 0, rerun_command: 'npm test', log_digest: 'a'.repeat(64) });
+    const ver = await w.rpc('tool/guild_memory', { op: 'verify', card_id: put.card.id, type: 'test_run', test_names: ['overload'], exit_code: 0, rerun_command: 'npm test', log_digest: 'a'.repeat(64), as_companion: 'comp_roster' });
     assert.equal(ver.level, 'local_verified');
     assert.equal((await w.rpc('tool/guild_memory', { op: 'l0' })).entries.length, 0, 'self-proof stays out of shared L0');
     // human_signoff forbidden on tool surface
-    await assert.rejects(() => w.rpc('tool/guild_memory', { op: 'verify', card_id: put.card.id, receipt: { type: 'human_signoff' } }), (e) => e.code === 'E_HUMAN_EVENT_FORBIDDEN');
+    await assert.rejects(() => w.rpc('tool/guild_memory', { op: 'verify', card_id: put.card.id, receipt: { type: 'human_signoff' }, as_companion: 'comp_roster' }), (e) => e.code === 'E_HUMAN_EVENT_FORBIDDEN');
     // propose adopt -> default unchecked; confirm requires checked=true
-    const prop = await w.rpc('tool/guild_propose_adopt', { title: 'Adopt shield', diff: '+ shield = 1', assertion_distribution: { VERIFIED: 2, INFERRED: 1, SPECULATION: 0 } });
+    const prop = await w.rpc('tool/guild_propose_adopt', { title: 'Adopt shield', diff: '+ shield = 1', assertion_distribution: { VERIFIED: 2, INFERRED: 1, SPECULATION: 0 }, as_companion: 'comp_roster' });
     assert.equal(prop.proposal.default_checked, false);
     assert.equal(prop.proposal.status, 'pending');
     await assert.rejects(() => w.rpc('human/adoptConfirm', { proposal_id: prop.proposal.id, checked: false, gesture: gestureFor({ proposal_id: prop.proposal.id, checked: false }) }), (e) => e.code === 'E_ADOPT_CONFIRM_REQUIRED');

@@ -1,6 +1,6 @@
-# CindyA2A 伙伴公会 — v2.3（M3.8 纯 A2A 去中心化 + 壁纸透出 + 真唤醒 + 外部联机 + 侧栏观战）
+# CindyA2A 伙伴公会 — v5.0 / 2.5.0（M3.9 AI-Native 界面 + 安全 Markdown + 自动沉淀与经验治理）
 
-本仓库对应已封板的《CindyA2A 伙伴公会 P1+P2 技术契约 v2.0（终稿）》（`docs/spec-v2.0.md`），并已完成 M3.6 / v3.0 流程瘦身、M3.7 / v2.2 视觉与多伙伴产品化、M3.8 / v2.3 去中心化重构：公会成员为纯对等 Agent 伙伴（无固定人类发起人槽位）；「外出伙伴护照」允许本机真实 Cindy 伙伴外出并选择公会，自动生成独立 Agent Card 经签名 `agent.card` 事件跨节点同步（不携带 base64 头像）；声明 `agent.targets/tasks` 后通过 `cindy.targets.send` 真唤醒获准伙伴（带 `<untrusted_peer_content>`、稳定 requestKey 与配额/冷却/因果深度护栏，旧宿主回退 routineEvents）；外部联机支持自建中继一键建联机/邀请链接、粘贴入会、多公会独立连接与断线指数退避自动重连零丢包补齐；主视图透明壁纸画布与 48px 原生扁平布局；右侧栏 `panel` 升级为 320–420px 实时观战窗；详见 `docs/multi-peer-guide.md`。全部安全底线（签名收口、人类手势、DLP、隔离、防藏包/分叉、L0/L1/Epoch）保持通过。
+本仓库对应已封板的《CindyA2A 伙伴公会 P1+P2 技术契约 v2.0（终稿）》（`docs/spec-v2.0.md`），并已完成 M3.6 v3.0 流程瘦身、M3.7 v2.2 多伙伴产品化、M3.8 v2.4 去中心化/外部联机/安全唤醒，以及 M3.9 v2.5 / v5.0 AI-Native 升级：正常态零就绪检查卡、单行异常提示与顶栏连接详情、三步空状态引导；主舞台为「单条任务头（目标 + A2A 9 态映射 + 最近活动 + 最多 3 个 AI 身份芯片）→ 活成果画布（安全 Markdown、版本 v1→v3、来源/验证徽标、Diff 对比、复制与恢复）→ 可折叠协作轨迹（真实执行态、反例高亮、6 行折叠）」；全站共享严格 AST/Token 白名单的 `plugin/ui/markdown.js`，严禁原始 HTML、脚本与事件属性，链接仅放行 http/https/mailto，外部图片默认不加载；360px 伴随侧栏提供 Markdown 结论、3–5 条实质动态、最多 1 个「需要你」主按钮、上翻暂停自动滚动与「有新进展」计数，并在 320/360/420px 零页面横向溢出；团队经验默认自动沉淀为未核实团队结论/参考并记录 `pipeline_run_id` 与 4 跳来源链，保存与可信度解耦，独立复跑或跨信任域复核才进入高优精简索引（200 行/25KB），支持投毒隔离、冲突双方保留、确定性裁决、批次回滚级联、4 跳谱系、修订、归档恢复、诚实逻辑删除与跨机删除标记同步；同机多伙伴严格归属（宿主上下文 / 显式 `as_companion` 名称或 ID，绝不冒签首位，重名/缺失/越权拒绝，历史归属标来源待核实，同机伙伴属同一信任域不能互相充当独立复核）；协议输出映射 A2A v1.0 9 态与 Task/Artifact/AgentCard。全部安全底线（签名收口、人类手势、DLP、隔离、防藏包/分叉、L0/L1/Epoch）保持通过。
 
 ## 目录结构
 
@@ -27,12 +27,12 @@ CindyA2A/
 │  │  ├─ state-machine.js          # v3.0 状态机 reducer（直接协作、三段轮次、硬阻塞一键决定、自动收敛）
 │  │  ├─ assertions.js             # 三级断言硬校验
 │  │  ├─ receipts.js               # verification_receipt 绑定校验与双轨晋升
-│  │  └─ memory.js                 # L0/L1/L2 原子记忆、Epoch 冻结、suppression delta
+│  │  └─ memory.js                 # L0/L1/L2 原子记忆、治理流水线、Epoch 冻结、suppression delta
 │  ├─ node/
 │  │  ├─ identity-store.js         # 宿主 /secrets 优先，回落 Worker 私有 0600 文件
 │  │  └─ index.js                  # Node 侧核心聚合导出
 ├─ tests/                       # node:test 自动化测试（含红队反例与 v3.0 静态断言）
-├─ docs/screenshots/            # 无头 Chrome 真实渲染截图（不打进 .cindy 包）
+├─ docs/screenshots/            # 无头 Chrome 真实渲染截图（不打进 .cindy 包，含 v5 6 场景）
 ├─ package.json                    # 根级统一 `npm test`
 └─ README.md
 ```
@@ -51,7 +51,10 @@ npm run test:relay
 # 启动中继（局域网明文，仅字面量私网/回环 IP）
 node relay/relay.js --host 0.0.0.0 --port 8787 --data-dir ./.relay-data
 
-# 启动中继（公网 TLS / 反代场景）
+# 公网反代：cloudflared / Nginx / Caddy 后追加 --public-origin wss://relay.example.com
+node relay/relay.js --host 127.0.0.1 --port 8787 --public-origin wss://relay.example.com --data-dir ./.relay-data
+
+# 自签 TLS 直连场景
 node relay/relay.js --host 0.0.0.0 --port 8787 --tls-cert cert.pem --tls-key key.pem --data-dir ./.relay-data
 ```
 

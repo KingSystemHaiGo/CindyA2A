@@ -9,14 +9,16 @@
 <body class="panel-view">
   <div class="panel-card">
     <div class="panel-topbar">
-      <div class="panel-guild-select-wrap">
+      <div class="panel-switch-group">
         <select id="panel-guild-select" class="panel-guild-select" aria-label="切换公会"></select>
+        <select id="panel-topic-select" class="panel-topic-select" aria-label="切换主题"></select>
       </div>
       <button class="icon-btn panel-icon-btn" id="panel-open-main" title="打开伙伴公会" aria-label="打开伙伴公会"><svg class="icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 7h10v10"/><path d="M7 17 17 7"/></svg></button>
     </div>
     <div class="panel-connection-row">
       <i class="conn-dot" id="panel-conn-dot"></i>
       <span id="panel-connection">本机模式</span>
+      <span class="panel-status-chip" id="panel-conclusion-status">协作中</span>
     </div>
 
     <div class="panel-section" id="panel-who-section">
@@ -30,16 +32,17 @@
     <div class="panel-section" id="panel-canvas-section">
       <div class="panel-section-head">
         <span class="panel-section-title" id="panel-canvas-title">当前结论</span>
-        <span class="count-text" id="panel-conclusion-status">协作中</span>
+        <span class="count-text" id="panel-canvas-updated"></span>
       </div>
       <div class="panel-canvas" id="panel-conclusion">
-        <p class="panel-canvas-summary" id="panel-conclusion-summary"></p>
+        <div class="panel-canvas-summary md-content" id="panel-conclusion-summary"></div>
         <div class="panel-canvas-meta" id="panel-conclusion-meta"></div>
-        <pre class="panel-canvas-diff hidden" id="panel-conclusion-diff"></pre>
+        <div class="panel-canvas-diff hidden" id="panel-conclusion-diff"></div>
         <div class="panel-decision hidden" id="panel-decision">
           <div class="panel-decision-question" id="panel-decision-question"></div>
           <div class="panel-decision-options" id="panel-decision-options"></div>
         </div>
+        <div class="panel-need-you hidden" id="panel-need-you"></div>
         <div class="panel-canvas-actions hidden" id="panel-actions">
           <button class="primary-btn" id="panel-accept-local">采纳到本地</button>
           <button id="panel-save-experience">存入团队经验</button>
@@ -58,14 +61,20 @@
 
     <div class="panel-section" id="panel-feed-section">
       <div class="panel-section-head">
-        <span class="panel-section-title" id="panel-feed-title">伙伴协作流</span>
+        <span class="panel-section-title" id="panel-feed-title">最近实质动态</span>
+        <button class="text-btn panel-new-progress hidden" id="panel-new-progress">有新进展 <span id="panel-new-progress-count">0</span></button>
         <span class="count-text" id="panel-feed-count"></span>
       </div>
       <div class="panel-feed" id="panel-feed"></div>
     </div>
+
+    <div class="panel-footer-line" id="panel-auto-memory-line">
+      <button class="text-btn" id="panel-auto-memory-btn"><span id="panel-auto-memory-text">已自动记录 0 条团队经验</span></button>
+    </div>
   </div>
   <script src="/ui/i18n.js"></script>
   <script src="/ui/demo-data.js"></script>
+  <script src="/ui/markdown.js"></script>
   <script src="/ui/common.js"></script>
   <script src="/ui/panel-ui.js"></script>
 </body>
