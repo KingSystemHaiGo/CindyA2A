@@ -502,6 +502,6 @@ test('M3.8 UI/i18n/static quality: wallpaper-transparent shell, decentralized pe
     assert.equal(names.some((n) => /(^|\/)(tests?|fixtures|screenshots)(\/|$)/.test(n)), false, `${f} contains non-runtime test assets`);
     assert.equal(names.some((n) => /\.(pem|png)$/.test(n)), false, `${f} contains fixture/image`);
     assert.ok(names.includes('ghost.json') && names.includes('ui/i18n.js') && names.includes('main.html') && names.includes('ui/demo-data.js') && names.includes('ui/settings-view.js'));
-    if (f === 'cindy-a2a-2.5.1.cindy') assert.ok(names.includes('ui/markdown.js'), 'v5 package must include shared markdown engine');
+    if (f === 'cindy-a2a-2.6.0.cindy') assert.ok(names.includes('ui/markdown.js'), 'v5 package must include shared markdown engine');
   }
 });

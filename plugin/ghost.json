@@ -4,7 +4,7 @@
   "name": "伙伴公会",
   "description": "多伙伴自动协作、活成果画布与安全 Markdown、默认自动沉淀与可回滚团队经验治理的 A2A 公会：本机外出伙伴平等放行，严格署名归属与跨机中继同步。",
   "whenToUse": "需要多伙伴跨机协作攻坚方案或代码、游戏机制评审、自动多轮质证收敛、沉淀团队经验、提交或采纳改动提案时",
-  "version": "2.5.1",
+  "version": "2.6.0",
   "minCindyVersion": "0.1.184",
   "command": "伙伴公会",
   "launch": "resident",
@@ -122,6 +122,10 @@
           "include_offline": {
             "type": "boolean",
             "description": "可选：是否包含离线或已吊销成员。"
+          },
+          "include_diagnostics": {
+            "type": "boolean",
+            "description": "可选：返回最近 50 条脱敏联调 trace、连接/重连统计与唤醒计数（用于排障，不含密钥、token、正文或个人路径）。"
           }
         },
         "additionalProperties": false

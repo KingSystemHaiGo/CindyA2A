@@ -70,6 +70,7 @@ class SyncEngine {
       this.onChange?.('equivocation', ev);
     } else {
       this.stats.rejected++;
+      this.onChange?.('event-rejected', { code: res.code || 'E_INGEST_REJECTED', status: res.status || 'rejected', event_type: ev && ev.type });
     }
   }
 
@@ -127,6 +128,7 @@ class SyncEngine {
             this.stats.equivocations = this.log.equivocations.length;
           } else {
             this.stats.rejected++;
+            this.onChange?.('event-rejected', { code: r.code || 'E_INGEST_REJECTED', status: r.status || 'rejected', event_type: ev && ev.type });
           }
           if (Number.isInteger(ev.seq) && ev.seq > maxSeen) maxSeen = ev.seq;
         }

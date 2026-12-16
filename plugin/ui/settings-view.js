@@ -67,7 +67,8 @@
       'label-memory-confirm': T.memoryConfirmLabel,
       'label-memory-confirm-desc': T.memoryConfirmDesc,
       'label-memory-scope': T.memoryScopeLabel,
-      'label-memory-scope-desc': T.memoryScopeDesc
+      'label-memory-scope-desc': T.memoryScopeDesc,
+      'settings-copy-diag-btn': T.settingsCopyDiag || ''
     };
     Object.keys(map).forEach(function (id) {
       if (!map[id] || !$(id)) return;
@@ -388,6 +389,28 @@
       var open = techToggle.classList.toggle('open');
       techPanel.classList.toggle('hidden', !open);
       techToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    });
+    var diagBtn = $('settings-copy-diag-btn');
+    if (diagBtn) diagBtn.addEventListener('click', function () {
+      var preview = $('settings-diag-preview');
+      var copyText = function (text) {
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(text).catch(function () { /* fallback below */ }); return; }
+        } catch (e) { /* fallback */ }
+        try {
+          var ta = document.createElement('textarea'); ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+          document.body.appendChild(ta); ta.select(); try { document.execCommand('copy'); } catch (e2) { /* ignore */ }
+          document.body.removeChild(ta);
+        } catch (e3) { /* ignore */ }
+      };
+      U.request('diag/export', {}).then(function (res) {
+        var text = JSON.stringify(res, null, 2);
+        if (preview) { preview.textContent = text; preview.classList.remove('hidden'); }
+        copyText(text);
+        U.showToast(T.settingsDiagCopied || 'Redacted diagnostics copied');
+      }).catch(function (e) {
+        U.showToast((e && e.message) || T.settingsDiagFailed || 'Diagnostics export failed');
+      });
     });
     var passportBtn = $('open-passport-from-settings');
     if (passportBtn) passportBtn.addEventListener('click', function () {

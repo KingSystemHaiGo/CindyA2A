@@ -31,6 +31,62 @@ const { validateVerificationReceipt } = require('../lib/receipts');
 const { AtomicMemoryStore, normalizeText, normalizeKey, hasInjectionPatterns } = require('../lib/memory');
 const { loadOrCreateIdentity } = require('./identity-store');
 
+// ---------- M4-Prep: redacted diagnostics trace ring (never secrets/body/personal paths) ----------
+const DIAG_MAX_FILE_BYTES = 2 * 1024 * 1024;
+const DIAG_RING_LIMIT = 200;
+const DIAG_SENSITIVE_KEY_RE = /(private|secret|token|password|passphrase|authorization|cookie|credential|api[_-]?key|join[_-]?token|admin[_-]?token)/i;
+const DIAG_BODY_KEY_RE = /^(text|content|body|message|topic|question|summary|diff|context|prompt|command|args|payload|raw|note|constraint|resolution|title|description|card|proof|sig|signature|pubkey|private_key|privateKey|identity_key|key)$/i;
+const DIAG_PATH_KEY_RE = /(^|_)(path|dir|directory|file|cwd|home)$/i;
+
+function sanitizeDiagString(input, extra = {}) {
+  let s = String(input == null ? '' : input);
+  if (s.length > 500) s = s.slice(0, 500) + '…';
+  const paths = [extra.dataDir, extra.home].filter((x) => typeof x === 'string' && x.length >= 3);
+  for (const p of paths) {
+    try {
+      s = s.split(p).join('<path>');
+      const norm = p.replace(/\\/g, '/');
+      if (norm !== p) s = s.split(norm).join('<path>');
+    } catch { /* ignore */ }
+  }
+  s = s.replace(/-----BEGIN [^-]+-----[\s\S]*?-----END [^-]+-----/g, '<redacted-secret>');
+  s = s.replace(/data:[a-z]+\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, '<redacted-data>');
+  s = s.replace(/(Bearer\s+)[A-Za-z0-9._~+\/-]+=*/gi, '$1<redacted>');
+  s = s.replace(/(admin[_-]?token|join[_-]?token|invite[_-]?token|session[_-]?token|token|secret|password|passphrase)(\s*[:=]\s*)(["']?)[^\s"',;}]+/gi, '$1$2<redacted>');
+  s = s.replace(/([?&#](?:token|key|secret|sig|in|invite)[=])[^&\s"']+/gi, '$1<redacted>');
+  s = s.replace(/#[A-Za-z0-9_-]{16,}/g, '#<redacted>');
+  // Absolute / user-specific paths (Windows drive, UNC, POSIX home/temp/data dirs).
+  s = s.replace(/[A-Za-z]:[\\\/][^\s"'`<>|]+/g, '<path>');
+  s = s.replace(/\\\\[^\s"'`<>|]+/g, '<path>');
+  s = s.replace(/\/(?:Users|home|root|tmp|var|etc|private\/var|opt|mnt)\/[^\s"'`<>|]+/g, '<path>');
+  // Long opaque IDs/tokens/hashes are not needed for diagnostics.
+  s = s.replace(/\b[a-f0-9]{64}\b/gi, '<hash>');
+  s = s.replace(/\b[A-Za-z0-9_-]{28,}={0,2}\b/g, '<id>');
+  s = s.replace(/[\r\n\t]+/g, ' ').trim();
+  return s;
+}
+
+function sanitizeDiagFields(value, extra = {}, depth = 0) {
+  if (value === null || value === undefined) return value;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'string') return sanitizeDiagString(value, extra);
+  if (depth > 3) return '<nested>';
+  if (Array.isArray(value)) return value.slice(0, 20).map((v) => sanitizeDiagFields(v, extra, depth + 1));
+  if (typeof value === 'object') {
+    const out = {};
+    for (const k of Object.keys(value).slice(0, 40)) {
+      if (DIAG_SENSITIVE_KEY_RE.test(k)) continue;
+      if (DIAG_BODY_KEY_RE.test(k)) continue;
+      if (DIAG_PATH_KEY_RE.test(k)) { out[k] = '<path>'; continue; }
+      out[k] = sanitizeDiagFields(value[k], extra, depth + 1);
+    }
+    return out;
+  }
+  return '<redacted>';
+}
+
+
 const ROUTINE_TYPES = Object.freeze({
   'quest.created': ['guild_id', 'quest_id', 'to_member_id'],
   'round.advanced': ['guild_id', 'quest_id', 'round', 'phase', 'next_member', 'to_member_id'],
@@ -220,10 +276,20 @@ class WorkerCore {
     try { fs.chmodSync(this.dataDir, 0o700); } catch { /* best effort on Windows */ }
     this.statePath = path.join(this.dataDir, 'state.json');
     this.identityFile = path.join(this.dataDir, 'identity_key');
+    this.debugLogPath = path.join(this.dataDir, 'debug.log.jsonl');
+    this.diagRing = [];
+    this._loadDiagTail();
     this.now = options.now || (() => Date.now());
     this.emitNotification = options.emitNotification || (() => {});
     this.collectedNotifications = [];
     this.state = readJsonFile(this.statePath, {}) || {};
+    this.diagStats = Object.assign({
+      connect_ok: 0, connect_fail: 0, disconnect: 0, reconnect_scheduled: 0, reconnect_attempts: 0,
+      reconnect_ok: 0, reconnect_fail: 0, catchup_runs: 0, outbox_flushes: 0,
+      events_verified: 0, events_rejected: 0, wake_reserved: 0, wake_sent: 0, wake_skipped: 0,
+      wake_cooldown: 0, wake_quota: 0, wake_circuit: 0, wake_permission: 0, wake_busy: 0,
+      tool_calls: 0, tool_errors: 0, total_traces: 0,
+    }, (this.state && this.state.diagStats && typeof this.state.diagStats === 'object') ? this.state.diagStats : {});
     this.config = { ...DEFAULT_CONFIG, ...(this.state.config || {}) };
     if (!this.config.memoryConfirm || typeof this.config.memoryConfirm !== 'object') this.config.memoryConfirm = { enabled: false, guilds: [], sources: [] };
     this.config.memoryConfirm = {
@@ -292,6 +358,124 @@ class WorkerCore {
     this._notificationSeq = 0;
     this._ensureGuildRegistry();
     this._migratePassport();
+  }
+
+  _loadDiagTail() {
+    try {
+      if (!fs.existsSync(this.debugLogPath)) return;
+      const st = fs.statSync(this.debugLogPath);
+      if (st.size > DIAG_MAX_FILE_BYTES + 65536) return;
+      const lines = fs.readFileSync(this.debugLogPath, 'utf8').split('\n').filter(Boolean);
+      const out = [];
+      for (const line of lines.slice(-DIAG_RING_LIMIT)) {
+        try { const rec = JSON.parse(line); if (rec && typeof rec === 'object') out.push(rec); } catch { /* ignore malformed line */ }
+      }
+      this.diagRing = out.slice(-DIAG_RING_LIMIT);
+    } catch { this.diagRing = []; }
+  }
+
+  _diagStatsBump(component, event, fields = {}) {
+    const st = this.diagStats;
+    const inc = (k, n = 1) => { st[k] = (st[k] || 0) + n; };
+    inc('total_traces');
+    if (component === 'relay') {
+      if (event === 'connected') inc('connect_ok');
+      else if (event === 'disconnected') inc('disconnect');
+      else if (event === 'reconnect_scheduled') inc('reconnect_scheduled');
+      else if (event === 'reconnect_attempt') inc('reconnect_attempts');
+      else if (event === 'restore_ok') inc('reconnect_ok');
+      else if (event === 'restore_failed' || event === 'join_failed' || event === 'connect_failed') { inc('connect_fail'); inc('reconnect_fail'); }
+    } else if (component === 'sync') {
+      if (event === 'event_verified') inc('events_verified');
+      else if (event === 'event_rejected') inc('events_rejected');
+      else if (event === 'cursor_catchup') inc('catchup_runs');
+      else if (event === 'outbox_flush') inc('outbox_flushes');
+    } else if (component === 'wake') {
+      if (event === 'reserve_ok') inc('wake_reserved');
+      else if (event === 'dispatch_ok') inc('wake_sent');
+      else if (event === 'reserve_denied' || event === 'dispatch_skipped') {
+        inc('wake_skipped');
+        const reason = String((fields && fields.reason) || '');
+        if (reason === 'cooldown') inc('wake_cooldown');
+        else if (reason.startsWith('quota')) inc('wake_quota');
+        else if (reason === 'circuit_open') inc('wake_circuit');
+        else if (reason === 'busy') inc('wake_busy');
+      }
+      if (fields && (fields.error_code === 'PERMISSION_DENIED' || fields.error_code === 'CONFIRMATION_REQUIRED' || fields.error_code === 'UNSUPPORTED_CAPABILITY')) inc('wake_permission');
+      if (event === 'dispatch_failed' && fields && (fields.error_code === 'PERMISSION_DENIED' || fields.error_code === 'CONFIRMATION_REQUIRED')) inc('wake_permission');
+    } else if (component === 'tool') {
+      if (event === 'tool_call') { inc('tool_calls'); if (fields && fields.ok === false) inc('tool_errors'); }
+    }
+  }
+
+  _diag(component, event, fields = {}) {
+    try {
+      const extra = { dataDir: this.dataDir, home: (() => { try { return os.homedir(); } catch { return null; } })() };
+      const rec = { ts: this.now(), component: String(component || 'app').slice(0, 32), event: String(event || 'event').slice(0, 80) };
+      const clean = sanitizeDiagFields(fields && typeof fields === 'object' ? fields : {}, extra);
+      if (clean && typeof clean === 'object' && !Array.isArray(clean)) Object.assign(rec, clean);
+      this.diagRing.push(rec);
+      if (this.diagRing.length > DIAG_RING_LIMIT) this.diagRing = this.diagRing.slice(-DIAG_RING_LIMIT);
+      this._diagStatsBump(rec.component, rec.event, clean || {});
+      let line = '';
+      try { line = JSON.stringify(rec) + '\n'; } catch { return rec; }
+      try {
+        fs.mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
+        let size = 0;
+        try { size = fs.statSync(this.debugLogPath).size; } catch { size = 0; }
+        if (size > 0 && size + Buffer.byteLength(line, 'utf8') > DIAG_MAX_FILE_BYTES) {
+          const rotated = this.debugLogPath + '.1';
+          try { if (fs.existsSync(rotated)) fs.unlinkSync(rotated); } catch { /* ignore */ }
+          try { fs.renameSync(this.debugLogPath, rotated); } catch { /* ignore */ }
+        }
+        fs.appendFileSync(this.debugLogPath, line, { encoding: 'utf8', mode: 0o600 });
+      } catch { /* diagnostics must never break runtime */ }
+      return rec;
+    } catch { return null; }
+  }
+
+  _diagExport(limit = 50) {
+    let version = '2.6.0';
+    try { version = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'ghost.json'), 'utf8')).version || version; } catch { /* keep fallback */ }
+    const conn = this.engine ? (this.engine.connected ? 'connected' : (this.transport?.state || 'disconnected')) : 'disconnected';
+    const reconnecting = !!this._reconnectTimer || (this._reconnectAttempts > 0 && conn !== 'connected' && !!this.config.relay);
+    const now = this.now();
+    const topicCounts = {};
+    for (const [qid, arr] of Object.entries(this.wakeBudget.topicCalls || {})) {
+      if (Array.isArray(arr)) topicCounts[qid] = arr.filter((t) => now - t < 600000).length;
+    }
+    return {
+      ok: true,
+      generated_at: now,
+      instance_version: version,
+      guild_id: this.config.guildId,
+      diagnostics: {
+        version,
+        connection: {
+          state: reconnecting ? 'reconnecting' : conn,
+          reconnecting,
+          relay_origin: this.config.relay?.origin || null,
+          relay_configured: !!this.config.relay,
+          reconnect_attempt: this._reconnectAttempts || 0,
+          next_retry_at: this._reconnectNextAt || null,
+          last_reconnect_error: this._lastReconnectError || null,
+          validation_errors: this.validationErrors.slice(-10).map((e) => ({ code: e.code, at: e.at })),
+        },
+        stats: { ...this.diagStats },
+        wake: {
+          ready: !!(this.wakeStatus && this.wakeStatus.ready),
+          needs_permission_confirm: !!(this.wakeStatus && this.wakeStatus.needs_permission_confirm),
+          last_channel: this.wakeStatus?.last_channel || null,
+          last_error_code: this.wakeStatus?.last_error_code || null,
+          pending_count: Object.values(this.pendingWakes || {}).filter((x) => x && x.status === 'pending').length,
+          circuit_open: (this.wakeBudget.circuitOpenUntil || 0) > now,
+          companion_hour_max: Math.max(0, ...Object.values(this.wakeBudget.perCompanion || {}).map((arr) => Array.isArray(arr) ? arr.filter((t) => now - t < 3600000).length : 0)),
+          device_hour: (this.wakeBudget.deviceHour || []).filter((t) => now - t < 3600000).length,
+          topic_counts: topicCounts,
+        },
+        recent_traces: this.diagRing.slice(-Math.max(1, Math.min(200, Number(limit) || 50))),
+      },
+    };
   }
 
   _ensureGuildRegistry() {
@@ -1231,6 +1415,7 @@ class WorkerCore {
       wakeBudget: this.wakeBudget,
       memoryCandidates: this.memoryCandidates,
       pipelineRuns: this.pipelineRuns,
+      diagStats: this.diagStats,
     };
     writeJsonAtomic(this.statePath, data, 0o600);
   }
@@ -1319,8 +1504,11 @@ class WorkerCore {
       onChange: (kind, ev) => {
         if (kind === 'event' && ev) {
           this._absorbRemoteEvent(ev).catch((e) => this._recordValidationError(e.code || 'E_REMOTE', e.message));
+        } else if (kind === 'event-rejected' && ev) {
+          this._diag('sync', 'event_rejected', { error_code: ev.code || 'E_INGEST_REJECTED', reason: ev.status || 'rejected', event_type: ev.event_type || null });
         } else if (kind === 'connection-state') {
           const st = ev && ev.state;
+          this._diag('relay', st === 'connected' ? 'connected' : (st === 'disconnected' ? 'disconnected' : 'state'), { state: st || 'unknown', attempt: this._reconnectAttempts || 0, error_code: ev && ev.code || null });
           if (st === 'connected') {
             this._cancelReconnect();
             this._reconnectAttempts = 0;
@@ -1329,6 +1517,18 @@ class WorkerCore {
           } else if (st === 'disconnected') {
             if (this.config.relay && this.config.relay.sessionToken && !this._relayLeaving) this._scheduleReconnect();
           }
+        } else if (kind === 'catchup') {
+          let cursorStreams = 0; let gaps = 0;
+          try { cursorStreams = Object.keys(this.log ? this.log.cursor() : {}).length; gaps = this.log ? this.log.gaps().length : 0; } catch { /* ignore */ }
+          this._diag('sync', 'cursor_catchup', { cursor_streams: cursorStreams, gaps: gaps, accepted: this.engine && this.engine.stats ? this.engine.stats.accepted : null, duplicates: this.engine && this.engine.stats ? this.engine.stats.duplicates : null });
+        } else if (kind === 'outbox') {
+          this._diag('sync', 'outbox_flush', { flushed: this.engine && this.engine.stats ? this.engine.stats.outboxFlushed : null, remaining: this.engine && this.engine.outbox ? this.engine.outbox.size : null });
+        } else if (kind === 'equivocation') {
+          this._diag('sync', 'equivocation_detected', { event_type: ev && ev.type || null });
+        } else if (kind === 'queued' && ev) {
+          this._diag('sync', 'event_queued', { event_type: ev.type || null });
+        } else if (kind === 'connect') {
+          this._diag('relay', 'connect_complete', { attempt: this._reconnectAttempts || 0 });
         }
         this._saveState();
         this._emitStateChanged();
@@ -1355,6 +1555,7 @@ class WorkerCore {
     this._reconnectAttempts = attempt;
     const delay = Math.min(cap, Math.max(50, base) * Math.pow(2, Math.min(attempt - 1, 5)));
     this._reconnectNextAt = this.now() + delay;
+    this._diag('relay', 'reconnect_scheduled', { attempt: attempt, delay_ms: delay, error_code: this._lastReconnectError || null });
     this._reconnectTimer = setTimeout(() => {
       this._reconnectTimer = null;
       this._attemptReconnect().catch(() => {});
@@ -1366,15 +1567,18 @@ class WorkerCore {
     if (this._relayLeaving) return;
     const rl = this.config.relay;
     if (!rl || !rl.origin || !rl.sessionToken) { this._cancelReconnect(); return; }
+    this._diag('relay', 'reconnect_attempt', { attempt: this._reconnectAttempts || 0 });
     const res = await this._relayRestore();
     if (res && res.restored) {
       this._cancelReconnect();
       this._lastReconnectError = null;
+      this._diag('relay', 'restore_ok', { attempt: this._reconnectAttempts || 0 });
       this._saveState();
       this._emitStateChanged();
       return;
     }
     this._lastReconnectError = (res && res.reason) || 'E_RECONNECT_FAILED';
+    this._diag('relay', 'restore_failed', { attempt: this._reconnectAttempts || 0, error_code: this._lastReconnectError });
     this._emitStateChanged();
     if (this.config.relay && this.config.relay.sessionToken && !this._relayLeaving) this._scheduleReconnect();
   }
@@ -1391,6 +1595,7 @@ class WorkerCore {
   }
 
   _recordValidationError(code, message) {
+    this._diag('sync', 'event_rejected', { error_code: code || 'E_VALIDATION', detail: message });
     this.validationErrors.push({ code, message: clampStr(message, 300), at: this.now() });
     if (this.validationErrors.length > 50) this.validationErrors = this.validationErrors.slice(-50);
     this._saveState();
@@ -1627,6 +1832,7 @@ class WorkerCore {
   async _absorbRemoteEvent(ev) {
     if (!ev || typeof ev !== 'object' || !ev.type) return;
     if (!this.log) this._ensureReady();
+    this._diag('sync', 'event_verified', { event_type: String(ev.type).slice(0, 64), seq: Number.isInteger(ev.seq) ? ev.seq : null });
     // Never treat locally authored events as remote wake triggers.
     const isOwn = ev.member_id === this.log.memberId;
     const signerPubkey = this.log.pubkeys.get(ev.member_id) || null;
@@ -2058,15 +2264,20 @@ class WorkerCore {
     this._ensureReady();
     const dlpBannedWords = this.config.bannedWords || [];
     let ev;
-    if (this.engine) {
-      const res = await this.engine.publish(type, payload, { ...opts, dlpBannedWords });
-      ev = res.event;
-    } else {
-      ev = this.log.appendLocal(type, payload, {
-        ...opts, seenHeads: this.log.seenHeads(), dlpBannedWords,
-      });
-      this._saveState();
-      this._emitStateChanged();
+    try {
+      if (this.engine) {
+        const res = await this.engine.publish(type, payload, { ...opts, dlpBannedWords });
+        ev = res.event;
+      } else {
+        ev = this.log.appendLocal(type, payload, {
+          ...opts, seenHeads: this.log.seenHeads(), dlpBannedWords,
+        });
+        this._saveState();
+        this._emitStateChanged();
+      }
+    } catch (e) {
+      this._diag('protocol', 'event_rejected', { error_code: e.code || 'E_EVENT_SIGN', reason: e.message || 'sign_or_publish_failed', event_type: String(type).slice(0, 64) });
+      throw e;
     }
     this._notifyWakeEvent(ev, false);
     return ev;
@@ -2377,6 +2588,19 @@ class WorkerCore {
   // ---------- RPC dispatch ----------
 
   async handle(method, params = {}, request = {}) {
+    const isTool = typeof method === 'string' && method.startsWith('tool/');
+    const t0 = this.now();
+    try {
+      const res = await this._handleInner(method, params, request);
+      if (isTool) this._diag('tool', 'tool_call', { tool: String(method).slice(5), ok: true, duration_ms: Math.max(0, this.now() - t0) });
+      return res;
+    } catch (e) {
+      if (isTool) this._diag('tool', 'tool_call', { tool: String(method).slice(5), ok: false, error_code: e.code || 'E_TOOL_FAILED', duration_ms: Math.max(0, this.now() - t0) });
+      throw e;
+    }
+  }
+
+  async _handleInner(method, params = {}, request = {}) {
     let p = params && typeof params === 'object' ? params : {};
     if (typeof method === 'string' && method.startsWith('tool/')) {
       const hc = p && Object.prototype.hasOwnProperty.call(p, '__host_context') ? p.__host_context : null;
@@ -2425,6 +2649,18 @@ class WorkerCore {
         if (!this.identity) this._loadLocalIdentity();
         if (!this.log) this._initLogFromState();
         return this._snapshot();
+      }
+      case 'diag/log': {
+        checkKeys(p, ['component', 'event', 'fields'], 'params');
+        const comp = reqString(p, 'component', { max: 32 });
+        const ev = reqString(p, 'event', { max: 80 });
+        const fields = p.fields && typeof p.fields === 'object' && !Array.isArray(p.fields) ? p.fields : {};
+        this._diag(comp, ev, fields);
+        return { ok: true };
+      }
+      case 'diag/export': {
+        checkKeys(p, ['limit'], 'params');
+        return this._diagExport(p.limit === undefined ? 50 : p.limit);
       }
       case 'ui/markRead': {
         this.readState = { last_read_at: this.now() };
@@ -3359,33 +3595,34 @@ class WorkerCore {
         const questId = (p.quest_id === null || p.quest_id === undefined) ? null : (optString(p, 'quest_id', { max: 120 }) || null);
         const companionId = reqString(p, 'companion_id', { max: 160 });
         const now = this.now();
-        if (guildId !== this.config.guildId) return { ok: false, reason: 'guild_inactive', code: 'E_GUILD_INACTIVE' };
+        const deny = (reason, code, extra = {}) => { this._diag('wake', 'reserve_denied', { reason, error_code: code, companion_id: companionId, ...extra }); return { ok: false, reason, code, ...extra }; };
+        if (guildId !== this.config.guildId) return deny('guild_inactive', 'E_GUILD_INACTIVE');
         const meta = this._activeGuildMeta();
         const lc = (meta.local_companions || []).find((c) => c && (c.companion_id === companionId || c.id === companionId));
-        if (!lc || lc.status !== 'active') return { ok: false, reason: 'companion_closed', code: 'E_PASSPORT_CLOSED' };
-        if (lc.source !== 'cindy') return { ok: false, reason: 'no_host_target', code: 'E_NO_HOST_TARGET' };
+        if (!lc || lc.status !== 'active') return deny('companion_closed', 'E_PASSPORT_CLOSED');
+        if (lc.source !== 'cindy') return deny('no_host_target', 'E_NO_HOST_TARGET');
         let childPub = null;
         try { childPub = this._companionIdentity(lc).publicKeyBase64; } catch { childPub = null; }
-        if (this._isBlockedPubkey(childPub)) return { ok: false, reason: 'blocked', code: 'E_AUTHOR_BLOCKED' };
+        if (this._isBlockedPubkey(childPub)) return deny('blocked', 'E_AUTHOR_BLOCKED');
         if (questId) {
           const q = this.quests.get(questId);
-          if (!q) return { ok: false, reason: 'quest_missing', code: 'E_QUEST_NOT_FOUND' };
-          if (q.state.phase !== 'active') return { ok: false, reason: 'quest_not_active', code: 'E_QUEST_STATE' };
+          if (!q) return deny('quest_missing', 'E_QUEST_NOT_FOUND');
+          if (q.state.phase !== 'active') return deny('quest_not_active', 'E_QUEST_STATE');
         }
-        if ((this.wakeBudget.circuitOpenUntil || 0) > now) return { ok: false, reason: 'circuit_open', code: 'E_CIRCUIT_OPEN', retry_at: this.wakeBudget.circuitOpenUntil };
-        if (this.wakeBudget.inFlight && this.wakeBudget.inFlight[companionId]) return { ok: false, reason: 'busy', code: 'E_COMPANION_BUSY' };
+        if ((this.wakeBudget.circuitOpenUntil || 0) > now) return deny('circuit_open', 'E_CIRCUIT_OPEN', { retry_at: this.wakeBudget.circuitOpenUntil });
+        if (this.wakeBudget.inFlight && this.wakeBudget.inFlight[companionId]) return deny('busy', 'E_COMPANION_BUSY');
         const prune = (arr, windowMs) => (Array.isArray(arr) ? arr : []).filter((t) => now - t < windowMs);
         const cooldownMs = typeof this.config.cooldownMs === 'number' ? this.config.cooldownMs : 20000;
         const lastWake = this.wakeBudget.lastWake && this.wakeBudget.lastWake[companionId];
-        if (lastWake && now - lastWake < cooldownMs) return { ok: false, reason: 'cooldown', code: 'E_WAKE_COOLDOWN', retry_at: lastWake + cooldownMs };
+        if (lastWake && now - lastWake < cooldownMs) return deny('cooldown', 'E_WAKE_COOLDOWN', { retry_at: lastWake + cooldownMs });
         const perComp = prune(this.wakeBudget.perCompanion[companionId], 3600000);
         const compLimit = typeof this.config.hourlyLimit === 'number' ? this.config.hourlyLimit : 15;
-        if (perComp.length >= compLimit) return { ok: false, reason: 'quota_companion', code: 'E_WAKE_QUOTA_COMPANION' };
+        if (perComp.length >= compLimit) return deny('quota_companion', 'E_WAKE_QUOTA_COMPANION');
         const deviceHour = prune(this.wakeBudget.deviceHour, 3600000);
-        if (deviceHour.length >= 30) return { ok: false, reason: 'quota_device', code: 'E_WAKE_QUOTA_DEVICE' };
+        if (deviceHour.length >= 30) return deny('quota_device', 'E_WAKE_QUOTA_DEVICE');
         const topicKey = questId || 'none';
         const topicCalls = prune((this.wakeBudget.topicCalls && this.wakeBudget.topicCalls[topicKey]) || [], 600000);
-        if (topicCalls.length >= 6) return { ok: false, reason: 'quota_topic', code: 'E_WAKE_QUOTA_TOPIC' };
+        if (topicCalls.length >= 6) return deny('quota_topic', 'E_WAKE_QUOTA_TOPIC');
         const reservationId = `wr_${crypto.randomBytes(8).toString('hex')}`;
         const gen = (this.wakeBudget.generation && this.wakeBudget.generation[companionId]) || 0;
         perComp.push(now); deviceHour.push(now); topicCalls.push(now);
@@ -3402,6 +3639,7 @@ class WorkerCore {
           generation: gen, created_at: now,
         };
         this._saveState();
+        this._diag('wake', 'reserve_ok', { companion_id: companionId, quest_id: questId || null });
         return { ok: true, reservation_id: reservationId, generation: gen };
       }
       case 'wake/complete': {
@@ -3436,6 +3674,7 @@ class WorkerCore {
         }
         this._saveState();
         this._emitStateChanged();
+        this._diag('wake', 'complete', { ok: ok, channel: p.channel || null, error_code: p.error_code || null, companion_id: res.companion_id || null });
         return { ok: true };
       }
       case 'wake/enqueuePending': {
@@ -3489,6 +3728,7 @@ class WorkerCore {
         }
         this._saveState();
         this._emitStateChanged();
+        this._diag('wake', 'cancelled', { companion_id: cid, reason: reason, cancelled_reservations: cancelled.length, cancelled_pending: pendingCancelled.length });
         return { ok: true, cancelled_reservations: cancelled, cancelled_pending: pendingCancelled, generation: this.wakeBudget.generation[cid] };
       }
       case 'wake/updateStatus': {
@@ -3593,6 +3833,7 @@ class WorkerCore {
     if (p.createGuild === true) {
       bootEv = log.bootstrapFounder();
     }
+    const joinStarted = this.now();
     const { transport, engine } = this._makeEngine(inv);
     const inviteObj = {
       origin: inv.origin, guildId: inv.guildId, guildFingerprint: inv.guildFingerprint,
@@ -3627,10 +3868,12 @@ class WorkerCore {
       }
       await this._flushPendingCards().catch(() => {});
     } catch (e) {
+      this._diag('relay', 'join_failed', { duration_ms: Math.max(0, this.now() - joinStarted), error_code: e.code || 'E_RELAY_CONNECT' });
       try { await engine.disconnect(); } catch { /* ignore */ }
       this.engine = null; this.transport = null;
       fail(e.code || 'E_RELAY_CONNECT', e.message);
     }
+    this._diag('relay', 'join_ok', { duration_ms: Math.max(0, this.now() - joinStarted) });
     this.config.relay = {
       origin: inv.origin, guildId: inv.guildId, spkiFingerprint: inv.spkiFingerprint || null,
       warning: inv.warning || null, sessionToken: transport.sessionToken || null, memberId: log.memberId,
@@ -3910,6 +4153,7 @@ class WorkerCore {
   }
 
   async _relayRestore() {
+    const restoreStarted = this.now();
     const rl = this.config.relay;
     if (!rl || !rl.origin || !rl.sessionToken) return { restored: false, reason: 'no_pinned_relay' };
     this._loadLocalIdentity();
@@ -3933,11 +4177,13 @@ class WorkerCore {
       if (transport.sessionToken) rl.sessionToken = transport.sessionToken;
       await this._flushPendingCards().catch(() => {});
       this._cancelReconnect();
+      this._diag('relay', 'restore_ok', { duration_ms: Math.max(0, this.now() - restoreStarted) });
       this._saveState();
       this._emitStateChanged();
       return { restored: true, connected: true, snapshot: this._snapshot() };
     } catch (e) {
       this._lastReconnectError = e.code || e.message;
+      this._diag('relay', 'restore_failed', { duration_ms: Math.max(0, this.now() - restoreStarted), error_code: e.code || 'E_RESTORE_FAILED' });
       // Keep the same engine/transport while retrying so its local-first outbox survives.
       return { restored: false, reason: e.code || e.message };
     }
@@ -3947,9 +4193,9 @@ class WorkerCore {
 
   async _toolRoster(p) {
     this._ensureReady();
-    checkKeys(p, ['quest_id', 'include_offline'], 'params');
+    checkKeys(p, ['quest_id', 'include_offline', 'include_diagnostics'], 'params');
     const snap = this._snapshot();
-    return {
+    const out = {
       guild_id: this.config.guildId,
       members: snap.guild.members,
       active_count: snap.guild.active_count,
@@ -3966,6 +4212,8 @@ class WorkerCore {
       security: snap.security,
       identity: { member_id: snap.identity.member_id, fingerprint: snap.identity.fingerprint },
     };
+    if (p.include_diagnostics === true) out.diagnostics = this._diagExport(50).diagnostics;
+    return out;
   }
 
   async _toolPublishArtifact(p) {

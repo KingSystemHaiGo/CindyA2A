@@ -268,6 +268,7 @@ function createRelay(options = {}) {
     tlsKey: options.tlsKey || null,
     streamVisible: options.streamVisible || (() => true),
     now: options.now || (() => Date.now()),
+    debug: options.debug === true,
     ...options,
   };
   if (opts.publicOrigin) {
@@ -292,6 +293,72 @@ function createRelay(options = {}) {
   const clients = new Set();
   const connections = new Set();
   const startedAt = opts.now();
+  const diagRecent = [];
+  const debugLogPath = path.join(opts.dataDir, 'relay-debug.log.jsonl');
+
+  function relaySanitizeString(input, extra = {}) {
+    let s = String(input == null ? '' : input);
+    if (s.length > 400) s = s.slice(0, 400) + '…';
+    const paths = [opts.dataDir, opts.homeDir].filter((x) => typeof x === 'string' && x.length >= 3);
+    for (const p of paths) { try { s = s.split(p).join('<path>'); } catch { /* ignore */ } }
+    s = s.replace(/-----BEGIN [^-]+-----[\s\S]*?-----END [^-]+-----/g, '<redacted-secret>');
+    s = s.replace(/data:[a-z]+\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, '<redacted-data>');
+    s = s.replace(/(Bearer\s+)[A-Za-z0-9._~+\/-]+=*/gi, '$1<redacted>');
+    s = s.replace(/(admin[_-]?token|join[_-]?token|invite[_-]?token|session[_-]?token|token|secret|password|passphrase)(\s*[:=]\s*)(["']?)[^\s"',;}]+/gi, '$1$2<redacted>');
+    s = s.replace(/([?&#](?:token|key|secret|sig|in|invite)[=])[^&\s"']+/gi, '$1<redacted>');
+    s = s.replace(/#[A-Za-z0-9_-]{16,}/g, '#<redacted>');
+    s = s.replace(/[A-Za-z]:[\\\/][^\s"'`<>|]+/g, '<path>');
+    s = s.replace(/\\\\[^\s"'`<>|]+/g, '<path>');
+    s = s.replace(/\/(?:Users|home|root|tmp|var|etc|private\/var|opt|mnt)\/[^\s"'`<>|]+/g, '<path>');
+    s = s.replace(/\b[a-f0-9]{64}\b/gi, '<hash>');
+    s = s.replace(/\b[A-Za-z0-9_-]{28,}={0,2}\b/g, '<id>');
+    return s.replace(/[\r\n\t]+/g, ' ').trim();
+  }
+  function relaySanitizeFields(value, depth = 0) {
+    if (value === null || value === undefined) return value;
+    if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+    if (typeof value === 'boolean') return value;
+    if (typeof value === 'string') return relaySanitizeString(value);
+    if (depth > 3) return '<nested>';
+    if (Array.isArray(value)) return value.slice(0, 20).map((v) => relaySanitizeFields(v, depth + 1));
+    if (typeof value === 'object') {
+      const out = {};
+      for (const k of Object.keys(value).slice(0, 30)) {
+        if (/(private|secret|token|password|passphrase|authorization|cookie|credential|api[_-]?key|pubkey)/i.test(k)) continue;
+        if (/^(text|content|body|message|topic|question|summary|diff|context|payload|raw|note|card|sig|signature)$/i.test(k)) continue;
+        out[k] = relaySanitizeFields(value[k], depth + 1);
+      }
+      return out;
+    }
+    return '<redacted>';
+  }
+  function relayMemberRef(memberId) {
+    if (typeof memberId !== 'string' || !memberId) return null;
+    return 'm_' + sha256Hex('relay-member/' + memberId).slice(0, 10);
+  }
+  function debugLog(event, fields = {}) {
+    if (!opts.debug) return null;
+    try {
+      const rec = { ts: opts.now(), component: 'relay', event: String(event || 'event').slice(0, 80), ...relaySanitizeFields(fields || {}) };
+      const line = JSON.stringify(rec);
+      try { console.error('[relay-debug] ' + line); } catch { /* ignore */ }
+      try {
+        let size = 0; try { size = fs.statSync(debugLogPath).size; } catch { size = 0; }
+        if (size > 2 * 1024 * 1024) { try { fs.unlinkSync(debugLogPath); } catch { /* ignore */ } size = 0; }
+        fs.appendFileSync(debugLogPath, line + '\n', { encoding: 'utf8', mode: 0o600 });
+      } catch { /* diagnostics must never break relay */ }
+      return rec;
+    } catch { return null; }
+  }
+  function recordDiag(kind, code, extra = {}) {
+    try {
+      const rec = { ts: opts.now(), kind: String(kind || 'event').slice(0, 32), code: code ? String(code).slice(0, 64) : null, ...relaySanitizeFields(extra || {}) };
+      diagRecent.push(rec);
+      if (diagRecent.length > 200) diagRecent.shift();
+      debugLog('diag', rec);
+      return rec;
+    } catch { return null; }
+  }
 
   function appendWal(record) {
     fs.appendFileSync(walPath, JSON.stringify(record) + '\n', 'utf8');
@@ -388,6 +455,27 @@ function createRelay(options = {}) {
     if (!auth || auth !== opts.adminToken) {
       res.writeHead(403, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ ok: false, error: 'E_ADMIN_FORBIDDEN' }));
+      return;
+    }
+    if (req.method === 'GET' && req.url === '/admin/diag') {
+      const streamList = [...streams.entries()].map(([memberId, stream]) => ({
+        member_ref: relayMemberRef(memberId),
+        head_seq: streamHead(memberId),
+        seq_count: stream.size,
+      })).sort((a, b) => a.member_ref.localeCompare(b.member_ref));
+      const snapshot = {
+        ok: true,
+        guild_id: opts.guildId,
+        online_members: [...clients].filter((c) => c.authed).length,
+        stream_count: streams.size,
+        streams: streamList,
+        recent_rejections: diagRecent.slice(-50),
+        debug: opts.debug === true,
+        generated_at: opts.now(),
+      };
+      debugLog('admin_diag', { online_members: snapshot.online_members, streams: snapshot.stream_count, recent: snapshot.recent_rejections.length });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(snapshot));
       return;
     }
     let payload = {};
@@ -491,16 +579,19 @@ function createRelay(options = {}) {
         clients.delete(conn);
         connections.delete(conn);
         clearTimeout(conn.authTimer);
+        debugLog('connection_closed', { member_ref: relayMemberRef(conn.memberId), online_members: [...clients].filter((c) => c.authed).length });
       },
       onError: () => { /* closed in _onData */ },
     });
     conn.ws = ws;
     connections.add(conn);
+    debugLog('connection_opened', { connections: connections.size });
     conn.authTimer = setTimeout(() => { if (!conn.authed) ws.close(1008); }, 10_000);
     ws.sendJson({ type: 'challenge', nonce: conn.nonce });
   };
 
   function sendError(conn, code, { retryable = false, detail } = {}) {
+    recordDiag('error', code, { member_ref: relayMemberRef(conn && conn.memberId), retryable: !!retryable });
     conn.ws.sendJson({ type: 'error', code, retryable, ...(detail ? { detail } : {}) });
   }
 
@@ -560,6 +651,7 @@ function createRelay(options = {}) {
       session_token: sessionToken, // null on session-token reconnect
       acked_cursor: acks.get(msg.member_id) || null,
     });
+    debugLog('hello_authed', { member_ref: relayMemberRef(msg.member_id), resumed: !sessionToken, clients: [...clients].filter((c) => c.authed).length });
     if (sessionToken) {
       for (const c of clients) {
         if (c === conn || !c.authed) continue;
@@ -623,6 +715,7 @@ function createRelay(options = {}) {
     const existing = stream.get(ev.seq) || [];
     const same = existing.find((e) => e.event_id === ev.event_id && e.content_hash === ev.content_hash);
     if (same) {
+      debugLog('publish_duplicate', { event_type: ev.type, seq: ev.seq, member_ref: relayMemberRef(ev.member_id) });
       return conn.ws.sendJson({ type: 'ack', event_id: ev.event_id, status: 'duplicate', seq: ev.seq });
     }
     if (existing.length > 0) {
@@ -631,6 +724,7 @@ function createRelay(options = {}) {
       if (!existing.some((e) => e.event_id === ev.event_id)) existing.push(ev);
       stream.set(ev.seq, existing);
       appendWal({ t: 'event', event: ev, conflict: true, ts: opts.now() });
+      recordDiag('conflict', 'E_EVENT_CONFLICT', { seq: ev.seq, member_ref: relayMemberRef(ev.member_id), event_type: ev.type });
       conn.ws.sendJson({ type: 'ack', event_id: ev.event_id, status: 'conflict', seq: ev.seq });
       broadcast(conn, { type: 'event', event: ev, conflict: true });
       return;
@@ -647,6 +741,7 @@ function createRelay(options = {}) {
         else break;
       }
     }
+    debugLog('publish_accepted', { event_type: ev.type, seq: ev.seq, member_ref: relayMemberRef(ev.member_id), size_bytes: size });
     conn.ws.sendJson({ type: 'ack', event_id: ev.event_id, status: 'accepted', seq: ev.seq });
     broadcast(conn, { type: 'event', event: ev });
   }
@@ -668,6 +763,7 @@ function createRelay(options = {}) {
         }
       }
     }
+    debugLog('pull_replay', { member_ref: relayMemberRef(conn.memberId), stream_ref: relayMemberRef(streamMember), from_seq: fromSeq, count: events.length });
     conn.ws.sendJson({
       type: 'replay', stream_member: streamMember, from_seq: fromSeq, events,
       head: isStreamVisible(conn.memberId, streamMember) ? streamHead(streamMember) : 0,
@@ -740,6 +836,7 @@ function createRelay(options = {}) {
     issueToken, revokeToken, listen, close,
     get walAppendCount() { return fs.existsSync(walPath) ? fs.readFileSync(walPath, 'utf8').split('\n').filter(Boolean).length : 0; },
     health() { return { ok: true, guild_id: opts.guildId, streams: streams.size, clients: [...clients].filter((c) => c.authed).length }; },
+    diagSnapshot() { return { ok: true, guild_id: opts.guildId, online_members: [...clients].filter((c) => c.authed).length, stream_count: streams.size, streams: [...streams.entries()].map(([memberId, stream]) => ({ member_ref: relayMemberRef(memberId), head_seq: streamHead(memberId), seq_count: stream.size })), recent_rejections: diagRecent.slice(-50), debug: opts.debug === true, generated_at: opts.now() }; },
     streamsSnapshot() { return streams; },
   };
 }
@@ -759,6 +856,7 @@ if (require.main === module) {
     tlsKey: get('--tls-key', null),
     adminToken: get('--admin-token', process.env.RELAY_ADMIN_TOKEN || crypto.randomBytes(18).toString('base64url')),
     publicOrigin: get('--public-origin', null),
+    debug: args.includes('--debug'),
   });
   relay.listen().then(({ origin }) => {
     const scheme = origin.startsWith('https') ? 'wss' : 'ws';
@@ -766,7 +864,8 @@ if (require.main === module) {
       relay: 'cindy-a2a', guild_id: relay.opts.guildId, http: origin,
       ws: origin.replace(/^http/, 'ws'), healthz: `${origin}/healthz`,
       admin_token: relay.opts.adminToken, data_dir: relay.opts.dataDir,
-      public_origin: relay.opts.publicOrigin || null,
+      public_origin: relay.opts.publicOrigin || null, debug: relay.opts.debug === true,
+      admin_diag: `${origin}/admin/diag`,
     }, null, 2));
   }).catch((e) => { console.error(e); process.exit(1); });
 }

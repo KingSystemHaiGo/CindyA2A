@@ -846,3 +846,5 @@ body.main-view ::-webkit-scrollbar-corner, body.settings-view ::-webkit-scrollba
 .outbound-summary-line { color: var(--cg-text-primary); }
 .outbound-summary-chips { display: flex; flex-wrap: wrap; gap: 4px; }
 .outbound-chip { display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px; background: var(--cg-surface-chip); font-size: 11px; color: var(--cg-text-secondary); }
+
+.diag-preview { margin: 6px 0 0; padding: 8px 10px; border: 1px solid var(--cg-border-default); border-radius: var(--cg-radius-sm); background: color-mix(in srgb, var(--cg-surface) 82%, transparent); color: var(--cg-text-secondary); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10px; line-height: 1.45; max-height: 180px; overflow: auto; white-space: pre-wrap; word-break: break-word; }

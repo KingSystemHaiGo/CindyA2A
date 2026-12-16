@@ -395,7 +395,11 @@
       markdownExpand: '展开',
       markdownImageBlocked: '外部图片已禁用（防跟踪）',
       preflightCertificateError: '证书异常',
-      commonCancel: '取消'
+      commonCancel: '取消',
+      settingsCopyDiag: '一键复制脱敏联调诊断包',
+      settingsDiagCopied: '脱敏联调诊断包已复制',
+      settingsDiagPreview: '最近脱敏联调诊断包',
+      settingsDiagFailed: '诊断包导出失败'
     },
     en: {
       appTitle: 'Partner Guild',
@@ -791,7 +795,11 @@
       markdownExpand: 'Expand',
       markdownImageBlocked: 'External image blocked',
       preflightCertificateError: 'Certificate error',
-      commonCancel: 'Cancel'
+      commonCancel: 'Cancel',
+      settingsCopyDiag: 'Copy redacted diagnostics pack',
+      settingsDiagCopied: 'Redacted diagnostics pack copied',
+      settingsDiagPreview: 'Latest redacted diagnostics pack',
+      settingsDiagFailed: 'Diagnostics export failed'
     }
   };
 })();

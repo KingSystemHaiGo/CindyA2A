@@ -7,6 +7,7 @@
 // - Publishes 7 routineEvents with reference-only flat fields.
 // - Never exposes human_* event types or gesture nonces on the tool surface.
 (function () {
+  var PLUGIN_VERSION = '2.6.0';
   var CHANNEL_NAME = 'cindy-a2a-ui';
   var GESTURE_TTL_MS = 30000;
   var TOOL_METHODS = {
@@ -125,6 +126,18 @@
     var m = /^(E_[A-Z0-9_]+)/.exec(String(message || ''));
     return m ? m[1] : fallback;
   }
+  var mainDiagRing = [];
+  function diagLog(component, event, fields) {
+    try {
+      var rec = { ts: Date.now(), component: String(component || 'main'), event: String(event || 'event'), fields: fields || {} };
+      mainDiagRing.push(rec);
+      if (mainDiagRing.length > 80) mainDiagRing.shift();
+      if (typeof cindy !== 'undefined' && cindy && cindy.node && typeof cindy.node.request === 'function') {
+        workerRequest('diag/log', { component: rec.component, event: rec.event, fields: rec.fields }).catch(function () {});
+      }
+    } catch (e) { /* diagnostics must never affect runtime */ }
+  }
+
   async function workerRequest(method, params, extra) {
     var req = { method: method, params: params || {} };
     if (extra) for (var k in extra) if (Object.prototype.hasOwnProperty.call(extra, k)) req[k] = extra[k];
@@ -279,6 +292,7 @@
   async function probeHostCapabilities() {
     if (probeInFlight) return targetState;
     probeInFlight = true;
+    var probeStarted = Date.now();
     detectTargets();
     var caps = null;
     if (cindy.tasks && typeof cindy.tasks.capabilities === 'function') {
@@ -354,6 +368,7 @@
       needs_permission_confirm: targetState.needs_permission_confirm
     };
     probeInFlight = false;
+    diagLog('host', 'capability_probe', { ok: !targetState.probe_error_code && !targetState.targets_error_code, error_code: targetState.probe_error_code || targetState.targets_error_code || null, companion_im_lanes: targetState.companion_im_lanes === true, ensure_lane_api: targetState.ensure_lane_available === true, tasks_create_api: targetState.tasks_create === true, targets_send: targetState.targets_send === true, needs_permission_confirm: targetState.needs_permission_confirm === true, duration_ms: Math.max(0, Date.now() - probeStarted) });
     persistWakeStatus(true);
     scheduleBroadcast();
     return targetState;
@@ -423,6 +438,7 @@
       var meta = wakeState.inFlight[cid];
       delete wakeState.inFlight[cid];
       delete wakeState.followQueue[cid];
+      diagLog('wake', 'dispatch_cancelled', { companion_id: cid, reason: 'passport_closed' });
       cancelRequestForCompanion(cid, meta, 'passport_closed');
       workerRequest('wake/cancelCompanion', { companion_id: cid, reason: 'passport_closed' }).catch(function () {});
     }
@@ -607,7 +623,7 @@
     }
     var resId = reserve.reservation_id;
     var gen = reserve.generation || 0;
-    var meta = { reservation_id: resId, generation: gen, event_id: mergedEv.event_id, guild_id: guildId, channel: null, requestKey: null, taskId: null, lane: null };
+    var meta = { reservation_id: resId, generation: gen, event_id: mergedEv.event_id, guild_id: guildId, channel: null, requestKey: null, taskId: null, lane: null, started_at: Date.now(), from_remote: fromRemote };
     wakeState.inFlight[cid] = meta;
     var mergedKey = 'a2a:merge:' + String(guildId || '') + ':' + String(mergedEv.event_id) + ':' + cid;
     var ctx = mergedContextFor(originalEvents, lc, guildName);
@@ -658,10 +674,12 @@
     if (wakeState.inFlight[cid] === meta) delete wakeState.inFlight[cid];
     if (resId) await completeReservation(resId, ok && !cancelled, channel, cancelled ? 'E_CANCELLED' : code);
     if (cancelled) {
+      diagLog('wake', 'dispatch_cancelled', { companion_id: cid, duration_ms: meta && meta.started_at ? Math.max(0, Date.now() - meta.started_at) : null });
       await workerRequest('wake/record', { guild_id: guildId, event_id: normalizeEventId(ev.event_id), channel: 'cancelled', status: 'cancelled', error_code: 'E_CANCELLED' }).catch(function () {});
       return;
     }
     if (ok) {
+      diagLog('wake', 'dispatch_ok', { channel: channel, companion_id: cid, from_remote: !!(meta && meta.from_remote), duration_ms: meta && meta.started_at ? Math.max(0, Date.now() - meta.started_at) : null });
       targetState.lastSentAt = Date.now();
       targetState.lastError = null;
       targetState.lastErrorCode = null;
@@ -678,6 +696,7 @@
       scheduleBroadcast();
       setTimeout(function () { processFollowQueue(cid).catch(function () {}); }, 0);
     } else {
+      diagLog('wake', 'dispatch_failed', { channel: channel, error_code: code, companion_id: cid, from_remote: !!(meta && meta.from_remote), duration_ms: meta && meta.started_at ? Math.max(0, Date.now() - meta.started_at) : null });
       if (isPermissionErrorCode(code)) {
         targetState.needs_permission_confirm = true;
         targetState.permission_hint = '需在插件详情重新确认权限';
@@ -712,12 +731,14 @@
     }
     if (!reserve || !reserve.ok) {
       if (reserve && reserve.reason === 'busy') {
+        diagLog('wake', 'dispatch_queued', { reason: 'busy', companion_id: cid, from_remote: !!ev.from_remote });
         enqueueFollowEvent(cid, ev, lc, snap, guildId);
         await workerRequest('wake/record', { guild_id: guildId, event_id: baseEventId, channel: 'queued', status: 'queued', companions: [cid] }).catch(function () {});
         return;
       }
       var reason = reserve && reserve.reason || 'skipped';
       var code = reserve && reserve.code || 'E_WAKE_SKIPPED';
+      diagLog('wake', 'dispatch_skipped', { reason: reason, error_code: code, companion_id: cid, from_remote: !!ev.from_remote });
       wakeState.totalSkipped++;
       targetState.skipped = wakeState.totalSkipped;
       await workerRequest('wake/record', { guild_id: guildId, event_id: baseEventId, channel: 'skipped', status: 'skipped', error_code: code, error: reason }).catch(function () {});
@@ -728,7 +749,7 @@
     }
     var resId = reserve.reservation_id;
     var gen = reserve.generation || 0;
-    var meta = { reservation_id: resId, generation: gen, event_id: baseEventId, guild_id: guildId, channel: null, requestKey: null, taskId: null, lane: null };
+    var meta = { reservation_id: resId, generation: gen, event_id: baseEventId, guild_id: guildId, channel: null, requestKey: null, taskId: null, lane: null, started_at: Date.now(), from_remote: !!ev.from_remote };
     wakeState.inFlight[cid] = meta;
     var context = wakeContextFor(ev, lc, guildName);
     var requestKey = makeRequestKey(ev.from_remote ? 'isolated' : 'targets', guildId, baseEventId, cid);
@@ -798,7 +819,7 @@
           companions: localComps.map(function (c) { return c.companion_id || c.id; })
         });
       } catch (e) { return; }
-      if (!claim || !claim.claimed) return;
+      if (!claim || !claim.claimed) { diagLog('wake', 'dedup_claim_denied', { channel: 'resolved' }); return; }
       for (var i = 0; i < localComps.length; i++) {
         var lc = localComps[i];
         if (!lc || lc.source !== 'cindy') continue;
@@ -889,6 +910,7 @@
 
   async function deliverRoutineEvent(event) {
     if (!event || typeof event.id !== 'string' || ROUTINE_TYPES.indexOf(event.type) === -1) return;
+    var routineStarted = Date.now();
     var guildId = (event.data && event.data.guild_id) || (latestSnapshot && latestSnapshot.connection && latestSnapshot.connection.guild_id) || '';
     var baseEventId = normalizeEventId(event.id);
     var claim = null;
@@ -909,6 +931,7 @@
         event_id: event.id, ok: ok, accepted: accepted, duplicate: duplicate, error: errMsg
       });
     } catch (e) { /* inbox failure is non-fatal */ }
+    diagLog('routine', 'publish_result', { ok: ok, error_code: ok ? null : 'E_ROUTINE_PUBLISH', accepted: accepted || 0, duplicate: duplicate === true, duration_ms: routineStarted });
     try {
       await workerRequest('wake/record', {
         guild_id: guildId, event_id: baseEventId, channel: 'routine',
@@ -926,8 +949,10 @@
 
   // ---- Tool-call surface: ONLY the 7 tools, never human_* / gestures ----
   async function handleToolCall(msg) {
+    var toolStarted = Date.now();
     var method = TOOL_METHODS[msg.tool];
     if (!method) {
+      diagLog('tool', 'tool_route', { tool: String(msg.tool || '').slice(0, 64), ok: false, error_code: 'E_UNKNOWN_TOOL', duration_ms: Math.max(0, Date.now() - toolStarted) });
       cindy.send({
         type: 'tool-result', callId: msg.callId, ok: false, errorCode: 'E_UNKNOWN_TOOL',
         message: '未知工具 / unknown tool: ' + String(msg.tool) + '；可用工具: ' + Object.keys(TOOL_METHODS).join(', ')
@@ -950,10 +975,12 @@
       }
       if (hostCtx) cleanArgs.__host_context = hostCtx;
       var result = await workerRequest(method, cleanArgs);
+      diagLog('tool', 'tool_route', { tool: String(msg.tool || '').slice(0, 64), ok: true, duration_ms: Math.max(0, Date.now() - toolStarted) });
       cindy.send({ type: 'tool-result', callId: msg.callId, ok: true, result: result });
       scheduleBroadcast();
     } catch (e) {
       var code = parseErrCode(e.message, 'E_TOOL_FAILED');
+      diagLog('tool', 'tool_route', { tool: String(msg.tool || '').slice(0, 64), ok: false, error_code: code, duration_ms: Math.max(0, Date.now() - toolStarted) });
       cindy.send({
         type: 'tool-result', callId: msg.callId, ok: false, errorCode: code,
         message: e.message || code
@@ -990,6 +1017,30 @@
       }
       case 'wake/dismissPending': {
         return workerRequest('wake/dismissPending', { id: p.id });
+      }
+      case 'diag/export': {
+        var diagRes = await workerRequest('diag/export', {});
+        var pack = (diagRes && diagRes.diagnostics) ? diagRes.diagnostics : diagRes;
+        var out = Object.assign({ app_version: PLUGIN_VERSION, generated_at: Date.now() }, pack || {});
+        out.host = {
+          probe: targetState.probe || null,
+          capabilities: {
+            targets_available: targetState.targets_available === true,
+            targets_authorized: targetState.targets_authorized === true,
+            tasks_available: targetState.tasks_available === true,
+            tasks_create: targetState.tasks_create === true,
+            ensure_lane_available: targetState.ensure_lane_available === true,
+            companion_im_lanes: targetState.companion_im_lanes === true,
+            create_permission_mode: targetState.create_permission_mode === true,
+            message_context: targetState.message_context === true,
+            message_relay: targetState.message_relay === true,
+            needs_permission_confirm: targetState.needs_permission_confirm === true,
+            last_channel: targetState.lastChannel || null,
+            last_error_code: targetState.lastErrorCode || null
+          }
+        };
+        out.main_recent = mainDiagRing.slice(-25);
+        return out;
       }
       case 'quest/start': {
         var sp = { text: p.text };
@@ -1189,6 +1240,7 @@
   async function boot() {
     if (booted) return;
     booted = true;
+    diagLog('app', 'boot', { version: PLUGIN_VERSION });
     initChannel();
     try {
       var hostLoaded = false;
