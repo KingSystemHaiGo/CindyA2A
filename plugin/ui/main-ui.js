@@ -195,10 +195,21 @@
   function allCompanions(snap) {
     var map = {};
     var out = [];
+    var isConfirmedLocality = function (v) { return v === 'local' || v === 'remote'; };
     var push = function (c, extra) {
       if (!c || !c.id) return;
-      if (map[c.id]) { map[c.id] = Object.assign({}, map[c.id], extra || {}); return; }
-      var next = Object.assign({}, c, extra || {});
+      var ex = extra || {};
+      if (map[c.id]) {
+        var cur = map[c.id];
+        var patch = Object.assign({}, ex);
+        // Never downgrade a host-confirmed locality/device name with unsynced/empty local fields.
+        if (patch.locality === 'unverified' && isConfirmedLocality(cur.locality)) delete patch.locality;
+        if (Object.prototype.hasOwnProperty.call(patch, 'device_name') && !patch.device_name && cur.device_name) delete patch.device_name;
+        if (Object.prototype.hasOwnProperty.call(patch, 'wrong_device')) patch.wrong_device = cur.wrong_device === true || patch.wrong_device === true;
+        Object.assign(cur, patch);
+        return;
+      }
+      var next = Object.assign({}, c, ex);
       if (!next.locality && next.home && typeof next.home.isSelf === 'boolean') next.locality = next.home.isSelf ? 'local' : 'remote';
       map[c.id] = next;
       out.push(next);
@@ -206,26 +217,43 @@
     hostCompanions().forEach(function (c) { push(c, { source: c.source || 'cindy' }); });
     passportEntries(snap).forEach(function (e) {
       if (!e || !e.companion_id) return;
+      var ploc = e.locality || (e.source === 'custom' ? 'local' : 'unverified');
+      var passportExtra = { passport: e, wrong_device: e.wrong_device === true || e.device_unverified === true };
+      if (isConfirmedLocality(ploc)) passportExtra.locality = ploc;
+      if (e.device_name) passportExtra.device_name = e.device_name;
       push({
         id: e.companion_id, companion_id: e.companion_id, name: e.name || '伙伴',
         description: e.description || '', role: 'member', source: e.source || 'cindy',
         avatar: { src: null, fallback: e.avatar_glyph || Array.from(String(e.name || '伴'))[0] || '伴' },
         online: true, status: 'idle', passport: e,
-        locality: e.locality || (e.source === 'custom' ? 'local' : 'unverified'),
+        locality: ploc,
         device_name: e.device_name || null,
         wrong_device: e.wrong_device === true || e.device_unverified === true
-      });
+      }, passportExtra);
     });
     localCompanions(snap).forEach(function (c) {
+      var existing = map[c.id];
+      var lloc = c.locality || (c.source === 'custom' ? 'local' : 'unverified');
+      var localExtra = {
+        local: c,
+        paused: c.status === 'paused',
+        wrong_device: (existing && existing.wrong_device === true) || c.wrong_device === true || c.device_unverified === true
+      };
+      if (isConfirmedLocality(lloc)) localExtra.locality = lloc;
+      if (c.device_name) localExtra.device_name = c.device_name;
+      if (!existing) {
+        localExtra.locality = lloc;
+        localExtra.device_name = c.device_name || null;
+      }
       push({
         id: c.id, companion_id: c.companion_id || c.id, name: c.name, description: c.description || '',
         role: c.role || 'member', source: c.source || 'custom', avatar: c.avatar || { src: null, fallback: '伴' },
         online: c.online !== false, status: c.host_status || (c.status === 'paused' ? 'paused' : 'idle'),
         paused: c.status === 'paused', local: c,
-        locality: c.locality || (c.source === 'custom' ? 'local' : 'unverified'),
+        locality: lloc,
         device_name: c.device_name || null,
         wrong_device: c.wrong_device === true || c.device_unverified === true
-      }, { local: c, paused: c.status === 'paused', locality: c.locality || (c.source === 'custom' ? 'local' : 'unverified'), device_name: c.device_name || null, wrong_device: c.wrong_device === true || c.device_unverified === true });
+      }, localExtra);
     });
     return out;
   }

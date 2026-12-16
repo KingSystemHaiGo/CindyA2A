@@ -8,6 +8,7 @@ const vm = require('node:vm');
 const { tmpDir } = require('./helpers');
 const { spawnWorker, wait, waitFor, setupDualGuild } = require('./worker-harness');
 const { WorkerCore } = require('../plugin/node/worker.cjs');
+const { launchChrome, BROWSER_BRIDGE_POLYFILL, createBridgeServer } = require('./browser-harness');
 
 const ROOT = path.resolve(__dirname, '..');
 const PLUGIN_DIR = path.join(ROOT, 'plugin');
@@ -350,5 +351,76 @@ test('v2.6.1 Agent Card/roster/context device labels + redacted diagnostics pers
   } finally {
     await worker.close().catch(() => {});
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test('v2.6.1 review fixes: allCompanions merges in place and preserves host-confirmed device fields; sanitizeDeviceLabel keeps CJK/spaces and strips unsafe chars', { timeout: 60000 }, async () => {
+  // sanitizeDeviceLabel: macOS-style Chinese device name with spaces must survive; path/quote/control chars removed and spaces collapsed.
+  const dir = tmpDir('cindy-m312-label-');
+  const core = new WorkerCore({ dataDir: dir });
+  try {
+    await core.handle('identity/bootstrapLocal', {}, {});
+    await core.handle('ui/syncCompanions', {
+      observedAt: Date.now(),
+      companions: [
+        { id: 'comp_cn', name: '中文设备伙伴', status: 'idle', home: { isSelf: false, online: true, deviceName: 'XX的 MacBook\tPro / \\ <bad> "q": z' }, avatar: { fallback: '中' } },
+        { id: 'comp_long', name: '长设备', status: 'idle', home: { isSelf: false, online: true, deviceName: '设备设备设备设备设备设备设备设备设备设备设备设备设备设备设备设备设备设备设备设备设备设备设备设备设备' }, avatar: { fallback: '长' } }
+      ]
+    }, {});
+    const snap = await core.handle('state/snapshot', {}, {});
+    const cn = snap.companions.find((c) => c.id === 'comp_cn');
+    assert.equal(cn.device_name, 'XX的 MacBook Pro bad q z');
+    assert.equal(cn.home.deviceName, 'XX的 MacBook Pro bad q z');
+    assert.equal(/[\/\\:<>"']/.test(cn.device_name), false);
+    const long = snap.companions.find((c) => c.id === 'comp_long');
+    assert.equal(Array.from(long.device_name).length, 40);
+  } finally {
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+
+  // allCompanions(): in-place merge keeps `out` references in sync and host-confirmed locality/device name wins over unsynced local fields.
+  const bridge = createBridgeServer();
+  const port = await bridge.start();
+  let cdp = null;
+  try {
+    cdp = await launchChrome();
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+    await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: BROWSER_BRIDGE_POLYFILL });
+    await cdp.navigate(`http://127.0.0.1:${port}/main.html?theme=light`);
+    await waitFor(async () => await cdp.evaluate(`typeof window.GuildDemoMessage === 'function' && !!document.querySelector('#open-partners-btn')`), 6000, 'main page ready');
+    await wait(250);
+    const demoMsg = await cdp.evaluate(`window.GuildDemoMessage()`);
+    const host = { id: 'comp_r', companion_id: 'comp_r', name: '远端乙', description: 'cross', status: 'idle', activity: { phase: 'idle' }, locality: 'remote', device_name: 'MAC-HOST', home: { isSelf: false, online: true, deviceName: 'MAC-HOST' }, avatar: { src: null, fallback: '乙' }, interactions: [] };
+    demoMsg.companions = { available: true, loading: false, companions: [host], observedAt: Date.now(), reason: null };
+    demoMsg.snapshot.device_env = { device_label: 'DESKTOP-FQR4HCG', platform: 'windows' };
+    demoMsg.snapshot.companions = [host];
+    demoMsg.snapshot.guild.local_companions = [{ id: 'comp_r', companion_id: 'comp_r', member_id: 'lc_r', name: '远端乙', description: 'cross', role: 'member', status: 'active', source: 'cindy', locality: 'unverified', device_name: null, wrong_device: true, online: false, avatar: { src: null, fallback: '乙' } }];
+    demoMsg.snapshot.local_companions = demoMsg.snapshot.guild.local_companions;
+    demoMsg.snapshot.passport = [{ companion_id: 'comp_r', allowed: false, guild_ids: [], name: '远端乙', description: 'cross', avatar_glyph: '乙', source: 'cindy', locality: 'remote', wrong_device: true, device_name: 'MAC-HOST', updated_at: Date.now(), agent_card: null }];
+    bridge.broadcastSse({ type: 'state', snapshot: demoMsg.snapshot, routine: demoMsg.routine, companions: demoMsg.companions, targets: demoMsg.targets });
+    await waitFor(async () => await cdp.evaluate(`document.querySelector('#active-guild-name') && document.querySelector('#active-guild-name').textContent.length > 0`), 4000, 'state applied');
+    await cdp.evaluate(`document.querySelector('#open-partners-btn').click()`);
+    await waitFor(async () => await cdp.evaluate(`!!document.querySelector('.remote-device-section .device-row[data-companion-id="comp_r"]')`), 5000, 'remote row rendered');
+    const info = await cdp.evaluate(`(() => {
+      var row = document.querySelector('.remote-device-section .device-row[data-companion-id="comp_r"]');
+      return {
+        wrong: !!row && row.classList.contains('wrong-device'),
+        removeBtn: !!row && !!row.querySelector('.device-remove-btn'),
+        meta: row && row.querySelector('.device-row-meta') ? row.querySelector('.device-row-meta').textContent : '',
+        hint: row && row.querySelector('.device-row-hint') ? row.querySelector('.device-row-hint').textContent : '',
+        toggles: row ? row.querySelectorAll('.partner-toggle').length : -1
+      };
+    })()`);
+    assert.equal(info.wrong, true, 'wrong_device merged from localCompanions into the existing host companion object');
+    assert.equal(info.removeBtn, true, 'one-click remove visible for quarantined remote companion');
+    assert.ok(info.meta.includes('MAC-HOST'), 'host-confirmed device name must not be overwritten: ' + info.meta);
+    assert.equal(info.meta.includes('unverified'), false);
+    assert.ok(info.hint.includes('MAC-HOST'));
+    assert.equal(info.toggles, 0, 'remote section is read-only with no passport toggle');
+  } finally {
+    try { if (cdp) await cdp.close(); } catch {}
+    try { await bridge.close(); } catch {}
   }
 });

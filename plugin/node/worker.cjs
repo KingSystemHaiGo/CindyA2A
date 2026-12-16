@@ -89,8 +89,13 @@ function sanitizeDiagFields(value, extra = {}, depth = 0) {
 
 function sanitizeDeviceLabel(v) {
   if (typeof v !== 'string') return null;
-  const cleaned = v.trim().replace(/[^A-Za-z0-9._-]/g, '').slice(0, 40);
-  return cleaned || null;
+  let s = v.replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/[/\\:<>"']/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!s) return null;
+  const chars = Array.from(s);
+  return (chars.length > 40 ? chars.slice(0, 40).join('') : s).trim() || null;
 }
 
 function hostDeviceEnv() {
