@@ -370,7 +370,7 @@ test('M2B manifest/locales/UI static compliance (schemaVersion 3, mainView, pane
   const mainUiJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'main-ui.js'), 'utf8');
   assert.ok(mainUiJs.includes("ui/markRead") && mainUiJs.includes("quest/start") && mainUiJs.includes('acceptConclusion') && mainUiJs.includes('rememberConclusion'));
   assert.ok(mainUiJs.includes('partners/addLocal') && mainUiJs.includes('partners/removeLocal') && mainUiJs.includes('partners/setLocalStatus'));
-  assert.ok(mainUiJs.includes('passport/set') && mainUiJs.includes('relay/host') && mainUiJs.includes('relay/mintInvite') && mainUiJs.includes('demo-wallpaper'));
+  assert.ok(mainUiJs.includes('passport/set') && mainUiJs.includes('relayHostManaged') && mainUiJs.includes('relay/mintInvite') && mainUiJs.includes('demo-wallpaper'));
   assert.equal(/blind_commit|blind_reveal|blind\.unlocked|confirmAnchor/.test(mainHtml + mainJs + mainUiJs), false, 'no blind-review residue in frontend or main.js');
   assert.equal(/method:\s*['"]human\//.test(mainJs.replace(/humanAction\('human\//g, '')), false, 'human methods only reachable via humanAction');
 });

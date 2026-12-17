@@ -356,6 +356,7 @@ class WorkerCore {
     this.routineStatus = this.state.routineStatus || { listening: false, status: 'disconnected' };
     this.guilds = this.state.guilds && typeof this.state.guilds === 'object' ? this.state.guilds : {};
     this.passport = this.state.passport && typeof this.state.passport === 'object' && !Array.isArray(this.state.passport) ? this.state.passport : {};
+    this.customCompanions = this.state.customCompanions && typeof this.state.customCompanions === 'object' && !Array.isArray(this.state.customCompanions) ? { ...this.state.customCompanions } : {};
     this.invites = this.state.invites && typeof this.state.invites === 'object' && !Array.isArray(this.state.invites) ? this.state.invites : {};
     this.blockedPubkeys = this.state.blockedPubkeys && typeof this.state.blockedPubkeys === 'object' && !Array.isArray(this.state.blockedPubkeys) ? this.state.blockedPubkeys : {};
     this.securityBans = this.state.securityBans && typeof this.state.securityBans === 'object' && !Array.isArray(this.state.securityBans) ? this.state.securityBans : {};
@@ -400,6 +401,7 @@ class WorkerCore {
     this._notificationSeq = 0;
     this._ensureGuildRegistry();
     this._migratePassport();
+    this._migrateCustomCompanions();
   }
 
   _loadDiagTail() {
@@ -477,7 +479,7 @@ class WorkerCore {
   }
 
   _diagExport(limit = 50) {
-    let version = '2.6.1';
+    let version = '2.7.0';
     try { version = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'ghost.json'), 'utf8')).version || version; } catch { /* keep fallback */ }
     const conn = this.engine ? (this.engine.connected ? 'connected' : (this.transport?.state || 'disconnected')) : 'disconnected';
     const reconnecting = !!this._reconnectTimer || (this._reconnectAttempts > 0 && conn !== 'connected' && !!this.config.relay);
@@ -630,34 +632,93 @@ class WorkerCore {
     return { locality: 'unverified', source: 'unverified', home };
   }
 
+  _migrateCustomCompanions() {
+    for (const g of Object.values(this.guilds || {})) {
+      for (const lc of (g.local_companions || [])) {
+        if (lc && lc.source === 'custom' && lc.id) {
+          const reg = this.companionLocality[lc.id];
+          if (reg && (reg.locality === 'remote' || reg.locality === 'unverified')) continue;
+          this.customCompanions[lc.id] = { id: lc.id, name: lc.name || '伙伴', added_at: lc.added_at || this.now() };
+        }
+      }
+    }
+    for (const pe of Object.values(this.passport || {})) {
+      if (!pe || !pe.companion_id || pe.source !== 'custom') continue;
+      const reg = this.companionLocality[pe.companion_id];
+      if (reg && (reg.locality === 'remote' || reg.locality === 'unverified')) continue;
+      if (pe.locality === 'remote' || pe.locality === 'unverified') continue;
+      if (!this.customCompanions[pe.companion_id]) {
+        this.customCompanions[pe.companion_id] = { id: pe.companion_id, name: pe.name || '伙伴', added_at: pe.updated_at || this.now() };
+      }
+    }
+  }
+
+  _registerCustomCompanion(id, info = {}) {
+    if (!id) return null;
+    const prev = this.customCompanions[id] || {};
+    this.customCompanions[id] = {
+      id,
+      name: typeof info.name === 'string' && info.name.trim() ? clampStr(info.name.trim(), 80) : (prev.name || '伙伴'),
+      description: typeof info.description === 'string' ? clampStr(info.description, 300) : (prev.description || ''),
+      added_at: prev.added_at || this.now(),
+      updated_at: this.now(),
+    };
+    return this.customCompanions[id];
+  }
+
   _companionLocalityOf(cid, payload = null) {
     const id = String(cid || '');
-    if (payload && (payload.source === 'custom')) return { locality: 'local', source: 'custom', home: null };
     const reg = this.companionLocality[id];
     if (reg && (reg.locality === 'local' || reg.locality === 'remote' || reg.locality === 'unverified')) {
-      return { locality: reg.locality, source: reg.source || reg.locality_source || 'registry', home: normalizeCompanionHome(reg.home || (reg.isSelf === null ? null : { isSelf: reg.isSelf, online: reg.online !== false, deviceName: reg.deviceName })) };
+      return {
+        locality: reg.locality,
+        source: reg.source || reg.locality_source || 'registry',
+        home: normalizeCompanionHome(reg.home || (reg.isSelf === null ? null : { isSelf: reg.isSelf, online: reg.online !== false, deviceName: reg.deviceName })),
+      };
     }
+    const custom = this.customCompanions && this.customCompanions[id];
+    if (custom) return { locality: 'local', source: 'custom', home: null };
     if (payload && payload.home && typeof payload.home === 'object' && typeof payload.home.isSelf === 'boolean') {
       return this._resolveCompanionLocality(payload);
-    }
-    if (payload && (payload.locality === 'local' || payload.locality === 'remote' || payload.locality === 'unverified')) {
-      return { locality: payload.locality, source: typeof payload.locality_source === 'string' ? clampStr(payload.locality_source, 32) : 'targets_list', home: normalizeCompanionHome(payload.home) };
     }
     return { locality: 'unverified', source: 'unverified', home: null };
   }
 
-  _validateCompanionLocal(cid, payload = null) {
+  _validateCompanionLocal(cid, payload = null, opts = {}) {
+    const id = String(cid || '');
+    if (!id) fail('E_INVALID_ARGS', 'companion id required');
     const info = payload && typeof payload === 'object' ? payload : {};
-    const source = info.source === 'custom' ? 'custom' : (info.source === 'cindy' ? 'cindy' : null);
-    if (source === 'custom') return { locality: 'local', source: 'custom', home: null };
-    const loc = this._companionLocalityOf(cid, { ...info, source: source || 'cindy' });
-    if (loc.locality === 'remote') {
-      fail('E_REMOTE_COMPANION_NOT_LOCAL', `伙伴 ${cid} 运行在其他设备上，不能在本机放行、入会或唤醒；请前往对应设备操作`);
+    // 1) companionLocality registry is authoritative and checked before ANY caller-supplied source/locality.
+    const reg = this.companionLocality[id];
+    if (reg && (reg.locality === 'remote' || reg.locality === 'unverified' || reg.locality === 'local')) {
+      if (reg.locality === 'remote') {
+        fail('E_REMOTE_COMPANION_NOT_LOCAL', `伙伴 ${id} 运行在其他设备上，不能在本机放行、入会或唤醒；请前往对应设备操作`);
+      }
+      if (reg.locality !== 'local') {
+        fail('E_COMPANION_DEVICE_UNVERIFIED', `尚未确认伙伴 ${id} 是否为本机伙伴，已拒绝放行与唤醒；请刷新伙伴列表后重试`);
+      }
+      return {
+        locality: 'local',
+        source: (this.customCompanions && this.customCompanions[id]) ? 'custom' : (reg.source === 'custom' ? 'custom' : 'cindy'),
+        home: normalizeCompanionHome(reg.home || (reg.isSelf === null ? null : { isSelf: reg.isSelf, online: reg.online !== false, deviceName: reg.deviceName })),
+      };
     }
-    if (loc.locality !== 'local') {
-      fail('E_COMPANION_DEVICE_UNVERIFIED', `尚未确认伙伴 ${cid} 是否为本机伙伴，已拒绝放行与唤醒；请刷新伙伴列表后重试`);
+    // 2) No registry entry: only trusted internal custom whitelist OR explicit local home evidence counts.
+    if (this.customCompanions && this.customCompanions[id]) {
+      return { locality: 'local', source: 'custom', home: null };
     }
-    return loc;
+    if (info.home && typeof info.home === 'object' && typeof info.home.isSelf === 'boolean') {
+      const loc = this._resolveCompanionLocality(info);
+      if (loc.locality === 'remote') fail('E_REMOTE_COMPANION_NOT_LOCAL', `伙伴 ${id} 运行在其他设备上，不能在本机放行、入会或唤醒；请前往对应设备操作`);
+      if (loc.locality === 'local') return { locality: 'local', source: 'cindy', home: loc.home };
+      fail('E_COMPANION_DEVICE_UNVERIFIED', `尚未确认伙伴 ${id} 是否为本机伙伴，已拒绝放行与唤醒；请刷新伙伴列表后重试`);
+    }
+    // 3) Caller-supplied source:'custom' is NOT trusted unless this id was internally registered (or explicitly allowed at creation time).
+    if (info.source === 'custom' && opts.allowNewCustom === true) {
+      this._registerCustomCompanion(id, info);
+      return { locality: 'local', source: 'custom', home: null };
+    }
+    fail('E_COMPANION_DEVICE_UNVERIFIED', `尚未确认伙伴 ${id} 是否为本机伙伴，已拒绝放行与唤醒；请刷新伙伴列表后重试`);
   }
 
   _passportKey(companionId) { return String(companionId || ''); }
@@ -745,8 +806,12 @@ class WorkerCore {
     const why = [];
     if (s.needs_permission_confirm === true) why.push('needs_permission_confirm');
     if (s.probe_error_code) why.push('probe_error:' + String(s.probe_error_code));
+    const PERM_CODES = ['PERMISSION_DENIED', 'CONFIRMATION_REQUIRED', 'UNSUPPORTED_CAPABILITY', 'UNAUTHORIZED'];
+    const targetsPermDenied = PERM_CODES.includes(String(s.targets_error_code || '')) || PERM_CODES.includes(String(s.targets_error_message || ''));
+    if (targetsPermDenied) why.push('targets_permission_denied');
     const targetsUsable = s.targets_available === true && s.targets_probe_ok !== false && !s.targets_error_code;
-    const otherUsable = s.ensure_lane_available === true || s.tasks_available === true;
+    const tasksUsable = s.tasks_available === true && s.tasks_capabilities_ok !== false;
+    const otherUsable = s.ensure_lane_available === true || tasksUsable;
     const anyChannel = s.targets_available === true || s.ensure_lane_available === true || s.tasks_available === true;
     if (!anyChannel) why.push('no_channel');
     if (s.targets_available === true && !targetsUsable && !otherUsable) why.push('targets_probe_unavailable');
@@ -1560,6 +1625,7 @@ class WorkerCore {
       wakeStatus: this.wakeStatus,
       wakeBudget: this.wakeBudget,
       companionLocality: this.companionLocality,
+      customCompanions: this.customCompanions,
       memoryCandidates: this.memoryCandidates,
       pipelineRuns: this.pipelineRuns,
       diagStats: this.diagStats,
@@ -3004,7 +3070,8 @@ class WorkerCore {
         if (typeof raw.name !== 'string' || !raw.name.trim()) fail('E_INVALID_ARGS', 'companion.name is required');
         const existing = meta.local_companions.find((c) => c.id === rid);
         const source = raw.source === 'cindy' ? 'cindy' : (raw.source === 'custom' ? 'custom' : (existing ? existing.source : 'custom'));
-        const loc = this._validateCompanionLocal(rid, { ...raw, source });
+        const loc = this._validateCompanionLocal(rid, { ...raw, source }, { allowNewCustom: source === 'custom' });
+        if (source === 'custom') this._registerCustomCompanion(rid, raw);
         const candidate = {
           ...(existing || {}),
           ...raw,
@@ -3099,7 +3166,12 @@ class WorkerCore {
         if (p.allowed && guildIds.length === 0) guildIds = [this.config.guildId];
         const info = p.companion && typeof p.companion === 'object' ? p.companion : {};
         const prevEntry = this._passportFor(cid) || {};
-        const source = info.source === 'custom' ? 'custom' : (info.source === 'cindy' ? 'cindy' : (prevEntry.source || 'cindy'));
+        const regEntry = this.companionLocality[cid];
+        const existingCustom = (this.customCompanions && this.customCompanions[cid])
+          || prevEntry.source === 'custom'
+          || Object.values(this.guilds || {}).some((g) => (g.local_companions || []).some((c) => (c.id === cid || c.companion_id === cid) && c.source === 'custom'))
+          || (regEntry && regEntry.source === 'custom');
+        const source = existingCustom ? 'custom' : 'cindy';
         const allowed = p.allowed === true && guildIds.length > 0;
         let loc = null;
         if (allowed) loc = this._validateCompanionLocal(cid, { ...info, source });
@@ -4095,7 +4167,7 @@ class WorkerCore {
       if (!Array.isArray(p.release_companions) || p.release_companions.length > 20) fail('E_INVALID_ARGS', 'release_companions must be an array');
       for (const rc of p.release_companions) {
         if (!rc || typeof rc !== 'object' || typeof rc.id !== 'string' || !rc.id) fail('E_INVALID_ARGS', 'release_companions entries need id');
-        const src = rc.source === 'custom' ? 'custom' : 'cindy';
+        const src = (this.customCompanions && this.customCompanions[rc.id]) ? 'custom' : 'cindy';
         const loc = this._validateCompanionLocal(rc.id, { ...rc, source: src });
         releaseCompanions.push({ ...rc, source: src, locality: loc.locality });
       }
@@ -4660,12 +4732,16 @@ class WorkerCore {
     for (const lc of (this._activeGuildMeta().local_companions || [])) {
       if (lc && lc.status === 'paused') pausedIds.add(lc.companion_id || lc.id);
     }
+    // Latest host discovery list is authoritative for locality.
     for (const c of (Array.isArray(this.companions) ? this.companions : [])) {
       if (!c || !c.id) continue;
-      const loc = c.locality || (c.home && typeof c.home.isSelf === 'boolean' ? (c.home.isSelf ? 'local' : 'remote') : 'unverified');
+      const reg = this.companionLocality[c.id];
+      const hostLoc = c.locality || (c.home && typeof c.home.isSelf === 'boolean' ? (c.home.isSelf ? 'local' : 'remote') : 'unverified');
+      const loc = (reg && (reg.locality === 'remote' || reg.locality === 'unverified')) ? reg.locality : hostLoc;
       out.set(c.id, {
         id: c.id, companion_id: c.id, name: c.name || '伙伴', description: c.description || '',
-        source: 'cindy', avatar: c.avatar || { src: null, fallback: Array.from(String(c.name || '伴'))[0] || '伴' },
+        source: (this.customCompanions && this.customCompanions[c.id]) ? 'custom' : 'cindy',
+        avatar: c.avatar || { src: null, fallback: Array.from(String(c.name || '伴'))[0] || '伴' },
         home: c.home || null, locality: loc, locality_source: c.locality_source || 'home',
         device_name: c.device_name || (c.home && c.home.deviceName) || null,
         allowed: false, guild_ids: [],
@@ -4675,22 +4751,35 @@ class WorkerCore {
     for (const pe of Object.values(this.passport || {})) {
       if (!pe || !pe.companion_id) continue;
       const id = pe.companion_id;
-      const loc = pe.locality || (pe.source === 'custom' ? 'local' : 'unverified');
       const prev = out.get(id);
+      const reg = this.companionLocality[id];
+      const trustedCustom = !!(this.customCompanions && this.customCompanions[id]);
+      let loc;
+      if (prev) {
+        // NEVER let stale passport.locality override the latest host discovery remote/unverified verdict.
+        loc = prev.locality;
+        if (reg && (reg.locality === 'remote' || reg.locality === 'unverified') && loc === 'local') loc = reg.locality;
+      } else {
+        if (reg && (reg.locality === 'remote' || reg.locality === 'unverified' || reg.locality === 'local')) loc = reg.locality;
+        else if (pe.locality === 'remote' || pe.locality === 'unverified') loc = pe.locality;
+        else if (trustedCustom) loc = 'local';
+        else loc = 'unverified';
+      }
       if (prev) {
         prev.allowed = pe.allowed === true;
         prev.guild_ids = Array.isArray(pe.guild_ids) ? pe.guild_ids.slice() : [];
         prev.name = pe.name || prev.name;
         prev.description = pe.description || prev.description;
-        prev.source = pe.source || prev.source;
-        prev.locality = loc;
-        if (pe.device_name) prev.device_name = pe.device_name;
+        // Do not let passport source override host-derived cindy source; only trusted custom registration can.
+        if (trustedCustom) prev.source = 'custom';
+        if (pe.device_name && !prev.device_name) prev.device_name = pe.device_name;
         if (!prev.avatar || !prev.avatar.fallback) prev.avatar = { src: null, fallback: pe.avatar_glyph || Array.from(String(prev.name || '伴'))[0] || '伴' };
         prev.paused = prev.paused || pausedIds.has(id) || pe.paused === true;
       } else {
         out.set(id, {
           id, companion_id: id, name: pe.name || '伙伴', description: pe.description || '',
-          source: pe.source || 'custom', avatar: { src: null, fallback: pe.avatar_glyph || Array.from(String(pe.name || '伴'))[0] || '伴' },
+          source: trustedCustom ? 'custom' : 'cindy',
+          avatar: { src: null, fallback: pe.avatar_glyph || Array.from(String(pe.name || '伴'))[0] || '伴' },
           home: null, locality: loc, locality_source: 'passport',
           device_name: pe.device_name || null,
           allowed: pe.allowed === true, guild_ids: Array.isArray(pe.guild_ids) ? pe.guild_ids.slice() : [],
@@ -4738,7 +4827,7 @@ class WorkerCore {
     const released = [];
     for (const c of (candidates || [])) {
       if (!c || !c.id) continue;
-      const source = c.source === 'custom' ? 'custom' : 'cindy';
+      const source = (this.customCompanions && this.customCompanions[c.id]) ? 'custom' : 'cindy';
       const loc = this._validateCompanionLocal(c.id, { ...c, source });
       const glyph = (c.avatar && c.avatar.fallback) || c.avatar_glyph || Array.from(String(c.name || '伴'))[0] || '伴';
       const normalized = this._normalizeLocalCompanion({
@@ -4885,29 +4974,68 @@ class WorkerCore {
 
   async _hostingPlan(p) {
     this._ensureReady();
-    checkKeys(p, ['guild_name', 'mode', 'ttl_ms', 'as_companion', 'release_companions'], 'params');
+    checkKeys(p, ['guild_name', 'mode', 'ttl_ms', 'as_companion', 'release_companions', 'origin', 'adminToken', 'spkiFingerprint', 'guild_id'], 'params');
     const mode = optString(p, 'mode', { max: 16 }) || 'auto';
-    if (!['auto', 'lan', 'tunnel'].includes(mode)) fail('E_INVALID_ARGS', 'mode must be auto|lan|tunnel');
+    if (!['auto', 'lan', 'tunnel', 'custom'].includes(mode)) fail('E_INVALID_ARGS', 'mode must be auto|lan|tunnel|custom');
     const ttlMs = p.ttl_ms === undefined ? 24 * 3600 * 1000 : p.ttl_ms;
     if (!Number.isInteger(ttlMs) || ttlMs < 1000 || ttlMs > 30 * 24 * 3600 * 1000) fail('E_INVALID_ARGS', 'ttl_ms must be 1000..2592000000');
-    const mgr = this._hostedRelayManager();
-    const planned = mgr.planMode(mode);
-    if (planned.missing) fail('E_CLOUDFLARED_MISSING', planned.guidance || '未检测到 cloudflared', { guidance: planned.guidance });
-    const guildName = optString(p, 'guild_name', { max: 60 }) || '联机公会';
-    const selected = this._resolveHostCompanions(p);
-    const effective = planned.effective_mode;
-    let guidance = planned.guidance || null;
-    if (effective === 'lan') {
-      guidance = planned.cloudflared
-        ? '将使用局域网明文 ws:// 模式；如要自动公网穿透请改用 auto/tunnel 模式。'
-        : '未检测到 cloudflared：采用局域网一键模式（ws:// 明文，红字提示）。外网访问可安装 cloudflared（macOS: brew install cloudflared；Windows: winget install Cloudflare.cloudflared），或在外部联机面板填写已有 wss:// 中继地址。';
+    let guildName;
+    let selected;
+    let effective;
+    let guidance;
+    let transport;
+    let plaintextLan;
+    let warning;
+    let planExtra = {};
+    if (mode === 'custom') {
+      const originRaw = reqString(p, 'origin', { max: 500 });
+      const adminToken = reqString(p, 'adminToken', { max: 500 });
+      const spkiRaw = optString(p, 'spkiFingerprint', { max: 200 });
+      const origin = this._normalizeRelayWsInput(originRaw);
+      const check = validateRelayOrigin(origin, { spkiFingerprint: spkiRaw || null });
+      if (!check.ok) fail(check.code, check.reason);
+      const reqGuildId = optString(p, 'guild_id', { max: 120 });
+      if (reqGuildId && reqGuildId !== this.config.guildId) fail('E_GUILD_MISMATCH', 'relay guild id must match current guild id for hosting');
+      guildName = optString(p, 'guild_name', { max: 60 }) || this._activeGuildMeta().name;
+      selected = this._resolveHostCompanions(p);
+      effective = 'custom';
+      plaintextLan = check.origin.startsWith('ws://');
+      warning = plaintextLan ? 'PLAINTEXT_LAN_ONLY' : null;
+      transport = plaintextLan ? '自定义中继 ws:// 明文' : '自定义中继 wss:// 加密';
+      guidance = '将连接手工配置的自定义中继；管理口令不会展示在确认弹窗中。';
+      planExtra = {
+        origin: check.origin,
+        adminToken,
+        spki_fingerprint: check.spki ? check.spki.canonical : this._normalizeSpkiValue(spkiRaw || null),
+        guild_id: this.config.guildId,
+      };
+    } else {
+      if (p.origin !== undefined || p.adminToken !== undefined || p.spkiFingerprint !== undefined || p.guild_id !== undefined) {
+        fail('E_INVALID_ARGS', '自定义中继参数需要 mode: "custom"');
+      }
+      const mgr = this._hostedRelayManager();
+      const planned = mgr.planMode(mode);
+      if (planned.missing) fail('E_CLOUDFLARED_MISSING', planned.guidance || '未检测到 cloudflared', { guidance: planned.guidance });
+      guildName = optString(p, 'guild_name', { max: 60 }) || '联机公会';
+      selected = this._resolveHostCompanions(p);
+      effective = planned.effective_mode;
+      guidance = planned.guidance || null;
+      if (effective === 'lan') {
+        guidance = planned.cloudflared
+          ? '将使用局域网明文 ws:// 模式；如要自动公网穿透请改用 auto/tunnel 模式。'
+          : '未检测到 cloudflared：采用局域网一键模式（ws:// 明文，红字提示）。外网访问可安装 cloudflared（macOS: brew install cloudflared；Windows: winget install Cloudflare.cloudflared），或在外部联机面板填写已有 wss:// 中继地址。';
+      }
+      transport = effective === 'tunnel' ? 'wss:// 公网隧道（cloudflared 自动）' : 'ws:// 局域网明文';
+      plaintextLan = effective === 'lan';
+      warning = plaintextLan ? 'PLAINTEXT_LAN_ONLY' : null;
+      planExtra = { cloudflared_detected: !!planned.cloudflared };
     }
     this._pruneHostPlans();
     const planToken = `hp_${crypto.randomBytes(16).toString('base64url')}`;
     const expiresAt = this.now() + 120000;
     const snapshotCandidates = selected.map((c) => ({
       id: c.id, companion_id: c.companion_id || c.id, name: c.name || '伙伴', description: c.description || '',
-      source: c.source === 'custom' ? 'custom' : 'cindy',
+      source: (this.customCompanions && this.customCompanions[c.id]) ? 'custom' : 'cindy',
       avatar: c.avatar && c.avatar.src ? c.avatar : { src: null, fallback: (c.avatar && c.avatar.fallback) || Array.from(String(c.name || '伴'))[0] || '伴' },
       home: c.home || null, locality: 'local', locality_source: c.locality_source || 'local',
       device_name: c.device_name || (c.home && c.home.deviceName) || null,
@@ -4919,6 +5047,7 @@ class WorkerCore {
       as_companion: p.as_companion !== undefined ? p.as_companion : null,
       release_companions: p.release_companions !== undefined ? p.release_companions.slice() : null,
       companions: snapshotCandidates,
+      ...planExtra,
     });
     return {
       ok: true,
@@ -4928,10 +5057,12 @@ class WorkerCore {
       requested_mode: mode,
       mode: effective,
       ttl_ms: ttlMs,
-      cloudflared_detected: !!planned.cloudflared,
-      transport: effective === 'tunnel' ? 'wss:// 公网隧道（cloudflared 自动）' : 'ws:// 局域网明文',
-      plaintext_lan: effective === 'lan',
-      warning: effective === 'lan' ? 'PLAINTEXT_LAN_ONLY' : null,
+      cloudflared_detected: !!planExtra.cloudflared_detected,
+      transport,
+      relay_origin: planExtra.origin || null,
+      spki_fingerprint: planExtra.spki_fingerprint || null,
+      plaintext_lan: plaintextLan,
+      warning,
       companions: snapshotCandidates.map((c) => ({ id: c.id, companion_id: c.companion_id, name: c.name })),
       companion_count: snapshotCandidates.length,
       guidance,
@@ -4940,7 +5071,7 @@ class WorkerCore {
 
   async _toolHostInvite(p) {
     this._ensureReady();
-    checkKeys(p, ['plan_token', 'guild_name', 'mode', 'ttl_ms', 'as_companion', 'release_companions'], 'params');
+    checkKeys(p, ['plan_token', 'guild_name', 'mode', 'ttl_ms', 'as_companion', 'release_companions', 'origin', 'adminToken', 'spkiFingerprint', 'guild_id'], 'params');
     const token = optString(p, 'plan_token', { max: 200 });
     if (!token) fail('E_HOST_PLAN_REQUIRED', '缺少联机审批方案 plan_token；请先调用 hosting/plan 并完成本机确认弹窗');
     this._pruneHostPlans();
@@ -4954,14 +5085,56 @@ class WorkerCore {
     if (p.ttl_ms !== undefined && p.ttl_ms !== planned.ttl_ms) fail('E_PLAN_MISMATCH', 'ttl_ms 与已确认方案不一致');
     if (p.as_companion !== undefined && planned.as_companion !== null && p.as_companion !== planned.as_companion) fail('E_PLAN_MISMATCH', 'as_companion 与已确认方案不一致');
     if (p.release_companions !== undefined && planned.release_companions !== null && JSON.stringify(p.release_companions) !== JSON.stringify(planned.release_companions)) fail('E_PLAN_MISMATCH', 'release_companions 与已确认方案不一致');
+    if (planned.mode === 'custom') {
+      if (p.origin !== undefined && this._normalizeRelayWsInput(p.origin) !== planned.origin) fail('E_PLAN_MISMATCH', 'origin 与已确认方案不一致');
+      if (p.adminToken !== undefined && p.adminToken !== planned.adminToken) fail('E_PLAN_MISMATCH', 'adminToken 与已确认方案不一致');
+      if (p.spkiFingerprint !== undefined && this._normalizeSpkiValue(p.spkiFingerprint) !== planned.spki_fingerprint) fail('E_PLAN_MISMATCH', 'spkiFingerprint 与已确认方案不一致');
+      if (p.guild_id !== undefined && p.guild_id !== planned.guild_id) fail('E_PLAN_MISMATCH', 'guild_id 与已确认方案不一致');
+    } else if (p.origin !== undefined || p.adminToken !== undefined || p.spkiFingerprint !== undefined || p.guild_id !== undefined) {
+      fail('E_PLAN_MISMATCH', '方案不包含自定义中继参数');
+    }
 
     const mode = planned.mode;
     const ttlMs = planned.ttl_ms;
     const guildName = planned.guild_name;
     const candidates = planned.companions;
-    const mgr = this._hostedRelayManager();
     this._loadLocalIdentity();
     this._ensureReady();
+
+    if (mode === 'custom') {
+      const snap = this._snapshotForRollback([]);
+      try {
+        const hosted = await this._relayHost({
+          origin: planned.origin,
+          adminToken: planned.adminToken,
+          ...(planned.spki_fingerprint ? { spkiFingerprint: planned.spki_fingerprint } : {}),
+          ...(planned.guild_id ? { guild_id: planned.guild_id } : {}),
+          ttl_ms: ttlMs,
+          guild_name: guildName,
+        });
+        // Release approved companions only after custom relay authentication succeeded.
+        const released = this._admitCompanionsIntoActiveGuild(candidates);
+        await this._flushPendingCards().catch(() => {});
+        this._saveState();
+        this._emitStateChanged();
+        return {
+          ...hosted,
+          hosted: true,
+          managed: true,
+          approved_mode: 'custom',
+          mode: 'custom',
+          transport: planned.origin.startsWith('ws://') ? '自定义中继 ws:// 明文' : '自定义中继 wss:// 加密',
+          public_origin: planned.origin,
+          released_companions: released,
+          guidance: null,
+        };
+      } catch (e) {
+        await this._rollbackToSnapshot(snap).catch(() => {});
+        fail(e.code || 'E_RELAY_HOST', e.message);
+      }
+    }
+
+    const mgr = this._hostedRelayManager();
     const newId = `g_${crypto.randomBytes(5).toString('hex')}`;
     const snap = this._snapshotForRollback([newId]);
     try {
@@ -5130,6 +5303,13 @@ class WorkerCore {
       if (!current || current.locality !== 'local' || current.paused) {
         fail('E_PLAN_MISMATCH', '本机伙伴列表或设备归属已变化，请重新确认入网方案');
       }
+      const peNow = this.passport[this._passportKey(planned.companion_id)];
+      const needsNow = !(peNow && peNow.allowed === true && Array.isArray(peNow.guild_ids) && peNow.guild_ids.includes(planned.guild_id));
+      if (needsNow !== (planned.requires_companion_release === true)) {
+        fail('E_PLAN_MISMATCH', 'requires_companion_release 与已确认方案不一致，请重新确认入网方案');
+      }
+    } else if (planned.requires_companion_release === true) {
+      fail('E_PLAN_MISMATCH', 'requires_companion_release 与已确认方案不一致');
     }
     let calc = '';
     try { calc = sha256Hex(Buffer.from(inv.hostPubkey, 'base64')); } catch { calc = ''; }

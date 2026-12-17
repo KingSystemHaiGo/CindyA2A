@@ -503,6 +503,11 @@ function createRelay(options = {}) {
     res.end(JSON.stringify({ ok: false, error: 'NOT_FOUND' }));
   }
 
+  function isLoopbackAddress(addr) {
+    const a = String(addr || '').toLowerCase();
+    return a === '127.0.0.1' || a === '::1' || a === '::ffff:127.0.0.1';
+  }
+
   function handleHttp(req, res) {
     if (req.method === 'GET' && req.url === '/healthz') {
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -550,6 +555,12 @@ function createRelay(options = {}) {
       return;
     }
     if (req.url.startsWith('/admin/')) {
+      const remote = req.socket && req.socket.remoteAddress;
+      if (!isLoopbackAddress(remote)) {
+        res.writeHead(403, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'E_ADMIN_LOOPBACK_ONLY' }));
+        return;
+      }
       let body = '';
       req.on('data', (c) => {
         body += c;

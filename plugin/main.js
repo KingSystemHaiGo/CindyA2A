@@ -188,6 +188,7 @@
   // ---- Native confirm popups (cindy.confirm §4.18, strictly fail-closed) ----
   function sanitizeConfirmLabel(value, maxLen) {
     var s = String(value == null ? '' : value)
+      .replace(/[\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '')
       .replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
@@ -265,6 +266,10 @@
     if (rawArgs && rawArgs.ttl_ms !== undefined) args.ttl_ms = rawArgs.ttl_ms;
     if (rawArgs && rawArgs.as_companion !== undefined) args.as_companion = rawArgs.as_companion;
     if (rawArgs && Array.isArray(rawArgs.release_companions)) args.release_companions = rawArgs.release_companions.slice();
+    if (rawArgs && rawArgs.origin !== undefined) args.origin = rawArgs.origin;
+    if (rawArgs && rawArgs.adminToken !== undefined) args.adminToken = rawArgs.adminToken;
+    if (rawArgs && rawArgs.spkiFingerprint !== undefined) args.spkiFingerprint = rawArgs.spkiFingerprint;
+    if (rawArgs && rawArgs.guild_id !== undefined) args.guild_id = rawArgs.guild_id;
     return args;
   }
   function pickJoinArgs(rawArgs) {
@@ -282,6 +287,8 @@
         mode: plan.mode || '',
         ttl_ms: plan.ttl_ms || 0,
         plaintext_lan: !!plan.plaintext_lan,
+        relay_origin: plan.relay_origin || '',
+        spki_fingerprint: plan.spki_fingerprint || null,
         companions: (plan.companions || []).map(function (c) { return String(c.id || c.companion_id || ''); }).sort()
       });
     }
@@ -300,7 +307,10 @@
   }
   function hostSummary(plan) {
     var names = (plan.companions || []).map(function (c) { return sanitizeConfirmLabel(c.name, 24); }).filter(Boolean);
-    return sanitizeConfirmLabel('开启联机：' + plan.guild_name + '（' + (plan.mode === 'tunnel' ? 'wss 隧道' : 'ws 局域网明文') +
+    var modeLabel = plan.mode === 'custom'
+      ? (plan.plaintext_lan ? '自定义中继 ws 明文' : '自定义中继 wss 加密')
+      : (plan.mode === 'tunnel' ? 'wss 隧道' : 'ws 局域网明文');
+    return sanitizeConfirmLabel('开启联机：' + plan.guild_name + '（' + modeLabel +
       '；放行 ' + (names.length ? names.join('、') : '无') + '）', 200);
   }
   function joinSummary(plan) {
@@ -309,7 +319,13 @@
   }
   function hostConfirmBody(plan) {
     var names = (plan.companions || []).map(function (c) { return sanitizeConfirmLabel(c.name, 24); }).filter(Boolean);
-    var modeText = plan.mode === 'tunnel' ? 'wss:// 公网隧道（cloudflared 自动）' : 'ws:// 局域网明文';
+    var modeText;
+    if (plan.mode === 'custom') {
+      modeText = (plan.plaintext_lan ? '自定义中继 ws:// 明文' : '自定义中继 wss:// 加密') +
+        (plan.relay_origin ? ('（' + sanitizeConfirmLabel(plan.relay_origin, 80) + '）') : '');
+    } else {
+      modeText = plan.mode === 'tunnel' ? 'wss:// 公网隧道（cloudflared 自动）' : 'ws:// 局域网明文';
+    }
     return '开启跨机联机并创建公会「' + sanitizeConfirmLabel(plan.guild_name, 40) + '」？托管方式：' + modeText +
       '；将放行本机伙伴：' + (names.length ? names.join('、') : '无') + '。';
   }
@@ -359,6 +375,26 @@
       return { ok: false, errorCode: 'E_CONFIRM_' + String(c.errorCode || 'UNAVAILABLE').toUpperCase(), message: '未能完成本机确认（' + (c.errorCode || 'UNAVAILABLE') + '），已停止，未做任何更改；可在主界面「待审批」中一键批准或拒绝。' };
     }
     return workerRequest('tool/guild_join_invite', Object.assign(joinApplyArgs(args, hostCtx), { plan_token: plan.plan_token }));
+  }
+  async function runConfirmedMintInvite(p) {
+    var origin = p && typeof p.origin === 'string' ? p.origin : '';
+    var adminToken = p && typeof p.adminToken === 'string' ? p.adminToken : '';
+    if (!origin || !adminToken) {
+      throw Object.assign(new Error('E_INVALID_ARGS: origin and adminToken are required'), { code: 'E_INVALID_ARGS' });
+    }
+    var guildName = (p && p.guild_name) || (latestSnapshot && latestSnapshot.guild && latestSnapshot.guild.name) || '';
+    var body = '在自定义中继「' + sanitizeConfirmLabel(origin, 80) + '」上为公会「' + sanitizeConfirmLabel(guildName || '当前公会', 40) + '」生成一次性邀请链接？';
+    var c = await nativeConfirm(body, { confirmText: '生成邀请', cancelText: '暂不' });
+    if (!c.confirmed) {
+      if (c.declined) return { ok: false, declined: true, errorCode: 'E_CONFIRM_DECLINED', message: '用户已取消，未生成邀请。' };
+      return { ok: false, errorCode: 'E_CONFIRM_' + String(c.errorCode || 'UNAVAILABLE').toUpperCase(), message: '未能完成本机确认（' + (c.errorCode || 'UNAVAILABLE') + '），已停止，未做任何更改。' };
+    }
+    var mip = { adminToken: adminToken, origin: origin };
+    if (p.spkiFingerprint !== undefined && p.spkiFingerprint !== '') mip.spkiFingerprint = p.spkiFingerprint;
+    if (p.ttl_ms !== undefined) mip.ttl_ms = p.ttl_ms;
+    if (p.guild_id !== undefined && p.guild_id !== '') mip.guild_id = p.guild_id;
+    if (p.guild_name !== undefined && p.guild_name !== '') mip.guild_name = p.guild_name;
+    return workerRequest('relay/mintInvite', mip);
   }
   async function approvePendingApproval(id) {
     var rec = null;
@@ -545,7 +581,6 @@
   function wakeStatusPayload() {
     return {
       targets_probe_count: targetState.targets_probe_count || 0,
-      targets_probe_ok: targetState.targets_probe_ok === true,
       targets_probe_retries: targetState.targets_probe_retries || 0,
       targets_local_ids: Array.isArray(targetState.targets_local_ids) ? targetState.targets_local_ids.slice() : [],
       companions_home_summary: Array.isArray(companionsHomeSummary) ? companionsHomeSummary.slice() : [],
@@ -606,6 +641,7 @@
     var probeStarted = Date.now();
     detectTargets();
     var caps = null;
+    var probePermissionIssue = false;
     if (cindy.tasks && typeof cindy.tasks.capabilities === 'function') {
       try {
         caps = await cindy.tasks.capabilities();
@@ -618,6 +654,7 @@
         targetState.probe_error = (e && e.message) || String(e);
         targetState.probe_error_code = code;
         if (isPermissionErrorCode(code)) {
+          probePermissionIssue = true;
           targetState.needs_permission_confirm = true;
           targetState.permission_hint = '需在插件详情重新确认权限';
           targetState.lastError = targetState.probe_error;
@@ -681,6 +718,7 @@
         targetState.targets_error = (lastProbeErr && lastProbeErr.message) || String(lastProbeErr || tcode);
         targetState.targets_error_code = tcode;
         if (isPermissionErrorCode(tcode)) {
+          probePermissionIssue = true;
           targetState.needs_permission_confirm = true;
           targetState.permission_hint = '需在插件详情重新确认权限';
           targetState.lastError = targetState.targets_error;
@@ -691,7 +729,12 @@
         setTimeout(function () { refreshCompanions().catch(function () {}); }, 0);
       }
     }
-    if (targetState.tasks_capabilities_ok && !targetState.probe_error_code) targetState.needs_permission_confirm = targetState.needs_permission_confirm && !targetState.tasks_capabilities_ok;
+    if (probePermissionIssue) {
+      targetState.needs_permission_confirm = true;
+    } else if (targetState.tasks_capabilities_ok && !targetState.probe_error_code && targetState.targets_probe_ok === true && !targetState.targets_error_code) {
+      // Only clear stale probe permission flag when both tasks and targets probes are healthy.
+      targetState.needs_permission_confirm = false;
+    }
     targetState.detectedAt = Date.now();
     targetState.probe = {
       at: targetState.detectedAt,
@@ -1636,31 +1679,26 @@
         return workerRequest('passport/set', psp);
       }
       case 'relay/host': {
-        var hp = { adminToken: p.adminToken };
-        if (p.origin !== undefined && p.origin !== '') hp.origin = p.origin;
-        if (p.spkiFingerprint !== undefined && p.spkiFingerprint !== '') hp.spkiFingerprint = p.spkiFingerprint;
-        if (p.ttl_ms !== undefined) hp.ttl_ms = p.ttl_ms;
-        if (p.guild_id !== undefined && p.guild_id !== '') hp.guild_id = p.guild_id;
-        if (p.guild_name !== undefined && p.guild_name !== '') hp.guild_name = p.guild_name;
-        return workerRequest('relay/host', hp);
+        // Legacy UI action must not bypass native confirmation: route through managed host with custom relay plan.
+        var legacyHost = { guild_name: p.guild_name, ttl_ms: p.ttl_ms, mode: (p.origin && p.adminToken) ? 'custom' : (p.mode || 'auto') };
+        if (p.origin !== undefined && p.origin !== '') legacyHost.origin = p.origin;
+        if (p.adminToken !== undefined && p.adminToken !== '') legacyHost.adminToken = p.adminToken;
+        if (p.spkiFingerprint !== undefined && p.spkiFingerprint !== '') legacyHost.spkiFingerprint = p.spkiFingerprint;
+        if (p.guild_id !== undefined && p.guild_id !== '') legacyHost.guild_id = p.guild_id;
+        if (p.as_companion !== undefined) legacyHost.as_companion = p.as_companion;
+        if (Array.isArray(p.release_companions)) legacyHost.release_companions = p.release_companions.slice();
+        return runManagedHost(legacyHost);
       }
       case 'relayHostManaged':
-        return runManagedHost({ guild_name: p.guild_name, mode: p.mode, ttl_ms: p.ttl_ms, as_companion: p.as_companion, release_companions: p.release_companions });
+        return runManagedHost({ guild_name: p.guild_name, mode: p.mode, ttl_ms: p.ttl_ms, as_companion: p.as_companion, release_companions: p.release_companions, origin: p.origin, adminToken: p.adminToken, spkiFingerprint: p.spkiFingerprint, guild_id: p.guild_id });
       case 'relayJoinManaged':
         return runManagedJoin({ link: p.link, spkiFingerprint: p.spkiFingerprint, as_companion: p.as_companion }, null);
       case 'relayHostStatus':
         return workerRequest('relay/hostStatus', {});
       case 'relayHostStop':
         return workerRequest('relay/hostStop', {});
-      case 'relay/mintInvite': {
-        var mip = { adminToken: p.adminToken };
-        if (p.origin !== undefined && p.origin !== '') mip.origin = p.origin;
-        if (p.spkiFingerprint !== undefined && p.spkiFingerprint !== '') mip.spkiFingerprint = p.spkiFingerprint;
-        if (p.ttl_ms !== undefined) mip.ttl_ms = p.ttl_ms;
-        if (p.guild_id !== undefined && p.guild_id !== '') mip.guild_id = p.guild_id;
-        if (p.guild_name !== undefined && p.guild_name !== '') mip.guild_name = p.guild_name;
-        return workerRequest('relay/mintInvite', mip);
-      }
+      case 'relay/mintInvite':
+        return runConfirmedMintInvite(p);
       case 'partners/addLocal': {
         if (!p.companion || typeof p.companion !== 'object') throw Object.assign(new Error('E_INVALID_ARGS: companion required'), { code: 'E_INVALID_ARGS' });
         var addHost = (companionState.companions || []).find(function (c) { return c.id === p.companion.id; });
@@ -1692,14 +1730,9 @@
         if (p.spkiFingerprint !== undefined && p.spkiFingerprint !== '') rp.spkiFingerprint = p.spkiFingerprint;
         return workerRequest('relay/parseInvite', rp);
       }
-      case 'relay/join': {
-        var jp = { link: p.link, confirmedOrigin: p.confirmedOrigin };
-        if (p.spkiFingerprint !== undefined && p.spkiFingerprint !== '') jp.spkiFingerprint = p.spkiFingerprint;
-        if (p.memberId !== undefined && p.memberId !== '') jp.memberId = p.memberId;
-        if (p.createGuild === true) jp.createGuild = true;
-        if (p.guildName !== undefined && p.guildName !== '') jp.guildName = p.guildName;
-        return workerRequest('relay/join', jp);
-      }
+      case 'relay/join':
+        // Legacy UI action must not bypass preflight + native confirmation: route through managed join.
+        return runManagedJoin({ link: p.link, spkiFingerprint: p.spkiFingerprint, as_companion: p.as_companion }, null);
       case 'relay/leave':
         return workerRequest('relay/leave', {});
       default:

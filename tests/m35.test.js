@@ -359,7 +359,7 @@ test('M3.8 UI/i18n/static quality: wallpaper-transparent shell, decentralized pe
   assert.ok(mainUi.includes("params.get('demo') === '1'") && mainUi.includes("params.get('theme')") && mainUi.includes("params.get('partners')"));
   assert.ok(mainUi.includes("quest/start") && mainUi.includes('acceptConclusion') && mainUi.includes('rememberConclusion'));
   assert.ok(mainUi.includes('partners/addLocal') && mainUi.includes('partners/removeLocal') && mainUi.includes('partners/setLocalStatus'));
-  assert.ok(mainUi.includes('passport/set') && mainUi.includes('relay/host') && mainUi.includes('relay/mintInvite'));
+  assert.ok(mainUi.includes('passport/set') && mainUi.includes('relayHostManaged') && mainUi.includes('relay/mintInvite'));
   assert.ok(mainUi.includes('startQuickTopic') && mainUi.includes('demo-wallpaper') && mainUi.includes('renderOutboundQuick'));
   assert.equal(/我·发起人|profile-avatar|presence-toggle/.test(mainUi), false, 'no human founder slot bindings');
   assert.equal(/[⚙✕×▸▶◇◈↗＋]|<details|<summary/.test(mainUi), false, 'main-ui must not use Unicode symbol icons or native details');

@@ -1836,10 +1836,12 @@
     if (!origin && snap.connection && snap.connection.relay_origin) origin = snap.connection.relay_origin;
     if (!origin) { showError(new Error(T.relayMissingOrigin || T.inputRequired)); return; }
     if (!admin) { showError(new Error(T.relayMissingAdmin || T.inputRequired)); return; }
-    var action = mode === 'mint' ? 'relay/mintInvite' : 'relay/host';
+    var action = mode === 'mint' ? 'relay/mintInvite' : 'relayHostManaged';
     var payload = { origin: origin, adminToken: admin };
+    if (mode !== 'mint') payload.mode = 'custom';
     if (spki) payload.spkiFingerprint = spki;
     U.request(action, payload).then(function (res) {
+      if (!res || res.ok === false) { showError(new Error((res && res.message) || (res && res.errorCode) || T.actionFailed || '')); return; }
       relayInviteResult = res;
       renderRelayResult(res);
       updateRelayWarning();

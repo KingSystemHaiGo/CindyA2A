@@ -7,7 +7,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const vm = require('node:vm');
 const { EventEmitter } = require('node:events');
-const { tmpDir } = require('./helpers');
+const { tmpDir, createRelay } = require('./helpers');
 const { wait, waitFor, spawnWorker } = require('./worker-harness');
 const { WorkerCore } = require('../plugin/node/worker.cjs');
 const { HostedRelayManager, findCloudflared, detectLanAddress } = require('../plugin/lib/hosted-relay');
@@ -35,20 +35,38 @@ function memoryFs(existing) {
 }
 
 function createMainHarness(opts = {}) {
-  const calls = { rpc: [], confirm: [], toolResults: [] };
+  const calls = { rpc: [], confirm: [], toolResults: [], uiResponses: [] };
   let hostHandler = null;
+  const channels = [];
+  const uiPending = new Map();
+  let uiSeq = 0;
+  class MockBC {
+    constructor(name) { this.name = name; this.onmessage = null; channels.push(this); }
+    postMessage(data) {
+      calls.uiResponses.push(data);
+      if (data && data.type === 'ui/response' && data.reqId && uiPending.has(data.reqId)) {
+        const p = uiPending.get(data.reqId);
+        uiPending.delete(data.reqId);
+        clearTimeout(p.timer);
+        if (data.ok) p.resolve(data.result);
+        else { const e = new Error(data.error || 'UI action failed'); e.code = data.code; p.reject(e); }
+      }
+    }
+  }
   const confirmImpl = opts.confirm;
   const sandbox = {
     console,
     setTimeout: (fn, ms) => setTimeout(fn, Math.min(Number(ms) || 0, 10)),
     clearTimeout, TextEncoder, Date, Math, JSON, Object, Array, String, Number, Boolean, Error,
     Map, Set, Uint8Array, Uint32Array, DataView, Buffer,
-    BroadcastChannel: undefined,
+    BroadcastChannel: MockBC,
     crypto: { getRandomValues: (a) => crypto.randomFillSync(a) },
     cindy: {
       onHostMessage(fn) { hostHandler = fn; },
       async send(msg) { if (msg.type === 'tool-result') calls.toolResults.push(msg); return { ok: true, accepted: 1 }; },
       companions: { async list() { return { observedAt: Date.now(), companions: [] }; }, async watch() { return { subscriptionId: 's' }; } },
+      ...(opts.targets ? { targets: opts.targets } : {}),
+      ...(opts.tasks ? { tasks: typeof opts.tasks === 'function' ? opts.tasks() : opts.tasks } : {}),
       node: {
         async request(req) {
           calls.rpc.push(req);
@@ -78,7 +96,17 @@ function createMainHarness(opts = {}) {
     sandbox.cindy.confirm = async (payload) => { calls.confirm.push(payload); return confirmImpl(payload); };
   }
   vm.runInNewContext(fs.readFileSync(path.join(PLUGIN_DIR, 'main.js'), 'utf8'), sandbox, { filename: 'main.js' });
-  return { sandbox, calls, internals: () => sandbox.__cindyA2aInternals, getHostHandler: () => hostHandler };
+  function sendUi(action, payload, timeoutMs = 2500) {
+    const ch = channels.find((c) => c.name === 'cindy-a2a-ui') || channels[0];
+    if (!ch) return Promise.reject(new Error('UI BroadcastChannel unavailable'));
+    const reqId = 'ui_t_' + (++uiSeq);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { uiPending.delete(reqId); reject(new Error('UI action timeout: ' + action)); }, timeoutMs);
+      uiPending.set(reqId, { resolve, reject, timer });
+      ch.onmessage({ data: { type: 'ui/request', reqId, action, payload: payload || {} } });
+    });
+  }
+  return { sandbox, calls, internals: () => sandbox.__cindyA2aInternals, getHostHandler: () => hostHandler, sendUi };
 }
 
 async function toolCall(harness, tool, args) {
@@ -834,6 +862,233 @@ test('v2.7 P2-6 onboarding_hint excludes paused partners and clearly separates p
   }
 });
 
+test('v2.7 P1-A legacy UI actions relay/join, relay/host and relay/mintInvite cannot bypass native confirmation', { timeout: 30000 }, async () => {
+  const joinPlan = {
+    ok: true, plan_token: 'jp_ui_1', guild_id: 'g_ui', guild_name: '联调公会', host_fingerprint: 'aabbccdd11223344', host_fingerprint_short: 'aabbccdd',
+    relay_origin: 'wss://relay.example.com:443', relay_host: 'relay.example.com:443', encrypted: true, plaintext_lan: false, spki_fingerprint: null,
+    companion: { id: 'c_mac', name: 'mac同学', locality: 'local' }, requires_companion_release: true,
+  };
+  const hostPlan = {
+    ok: true, plan_token: 'hp_ui_1', guild_name: '手动联机公会', mode: 'custom', ttl_ms: 86400000, plaintext_lan: false,
+    relay_origin: 'wss://relay.example.com:443', spki_fingerprint: null, transport: '自定义中继 wss:// 加密',
+    companions: [{ id: 'c_local', name: '本机伙伴' }], companion_count: 1,
+  };
+  // Declined confirmation -> zero worker apply calls for all legacy UI action names.
+  const counters = { joinApply: 0, hostApply: 0, mintApply: 0, legacyJoin: 0, legacyHost: 0 };
+  const h = createMainHarness({
+    confirm: async () => ({ ok: true, confirmed: false }),
+    rpc: {
+      'join/plan': async () => joinPlan,
+      'hosting/plan': async () => hostPlan,
+      'tool/guild_join_invite': async () => { counters.joinApply++; return { ok: true }; },
+      'tool/guild_host_invite': async () => { counters.hostApply++; return { ok: true }; },
+      'relay/mintInvite': async () => { counters.mintApply++; return { ok: true }; },
+      'relay/join': async () => { counters.legacyJoin++; return { ok: true }; },
+      'relay/host': async () => { counters.legacyHost++; return { ok: true }; },
+    },
+  });
+  const rJoin = await h.sendUi('relay/join', { link: 'https://relay.example.com/j/g#tok', confirmedOrigin: 'wss://relay.example.com' });
+  assert.equal(rJoin.ok, false);
+  assert.equal(rJoin.errorCode, 'E_CONFIRM_DECLINED');
+  assert.equal(counters.joinApply, 0);
+  assert.equal(counters.legacyJoin, 0, 'legacy relay/join must not call worker directly');
+  assert.equal(h.calls.confirm.length, 1);
+
+  const rHost = await h.sendUi('relay/host', { origin: 'wss://relay.example.com', adminToken: 'admin-secret-token', spkiFingerprint: '' });
+  assert.equal(rHost.ok, false);
+  assert.equal(rHost.errorCode, 'E_CONFIRM_DECLINED');
+  assert.equal(counters.hostApply, 0);
+  assert.equal(counters.legacyHost, 0, 'legacy relay/host must not call worker directly');
+  assert.equal(h.calls.confirm.length, 2);
+  assert.equal(h.calls.confirm[1].body.includes('admin-secret-token'), false, 'admin token must never appear in popup');
+  assert.match(h.calls.confirm[1].body, /自定义中继/);
+
+  const rMint = await h.sendUi('relay/mintInvite', { origin: 'wss://relay.example.com', adminToken: 'admin-secret-token' });
+  assert.equal(rMint.ok, false);
+  assert.equal(rMint.errorCode, 'E_CONFIRM_DECLINED');
+  assert.equal(counters.mintApply, 0);
+  assert.equal(h.calls.confirm.length, 3);
+
+  // Approved confirmation -> managed apply runs once, still never direct legacy worker actions.
+  const h2 = createMainHarness({
+    confirm: async () => ({ ok: true, confirmed: true }),
+    rpc: {
+      'join/plan': async () => joinPlan,
+      'hosting/plan': async (params) => { h2.planParams = params; return hostPlan; },
+      'tool/guild_join_invite': async (params) => { h2.joinArgs = params; return { ok: true, joined: true }; },
+      'tool/guild_host_invite': async (params) => { h2.hostArgs = params; return { ok: true, hosted: true, link: 'http://x/j/g#t' }; },
+      'relay/join': async () => { counters.legacyJoin++; return { ok: true }; },
+      'relay/host': async () => { counters.legacyHost++; return { ok: true }; },
+    },
+  });
+  const rJoin2 = await h2.sendUi('relay/join', { link: 'https://relay.example.com/j/g#tok', confirmedOrigin: 'wss://relay.example.com' });
+  assert.equal(rJoin2.ok, true);
+  assert.equal(h2.joinArgs.plan_token, 'jp_ui_1');
+  assert.equal(counters.legacyJoin, 0);
+  assert.equal((await h2.sendUi('relay/host', { origin: 'wss://relay.example.com', adminToken: 'admin-secret-token' })).ok, true);
+  assert.equal(h2.planParams.mode, 'custom');
+  assert.equal(h2.planParams.origin, 'wss://relay.example.com');
+  assert.equal(h2.planParams.adminToken, 'admin-secret-token');
+  assert.equal(h2.hostArgs.plan_token, 'hp_ui_1');
+  assert.equal(counters.legacyHost, 0);
+});
+
+test('v2.7 P1-B companion ownership guard: forged source custom cannot whitelist remote/unverified IDs or override host-discovered locality', async () => {
+  const d = tmpDir('m27-p1b-');
+  const core = new WorkerCore({ dataDir: d });
+  try {
+    await core.handle('identity/bootstrapLocal', {}, {});
+    await core.handle('ui/syncCompanions', { observedAt: Date.now(), companions: [
+      { id: 'comp_remote', name: '远端乙', status: 'idle', home: { isSelf: false, online: true, deviceName: 'MAC-01' }, avatar: { fallback: '远' } },
+      { id: 'comp_unk', name: '未核验丙', status: 'idle', home: null, locality: 'unverified', locality_source: 'probe_failed', avatar: { fallback: '丙' } },
+      { id: 'comp_local', name: '本机甲', status: 'idle', home: { isSelf: true, online: true }, avatar: { fallback: '甲' } },
+    ] }, {});
+    // Forged passport/set with source custom on known remote/unverified IDs must be rejected.
+    await assert.rejects(() => core.handle('passport/set', { companion_id: 'comp_remote', allowed: true, guild_ids: ['local-guild'], companion: { name: '远端乙', source: 'custom', locality: 'local', home: { isSelf: true, online: true } } }, {}), (e) => e.code === 'E_REMOTE_COMPANION_NOT_LOCAL');
+    await assert.rejects(() => core.handle('passport/set', { companion_id: 'comp_unk', allowed: true, guild_ids: ['local-guild'], companion: { name: '未核验丙', source: 'custom', locality: 'local' } }, {}), (e) => e.code === 'E_COMPANION_DEVICE_UNVERIFIED');
+    // addLocalCompanion forged custom source also honors registry first.
+    await assert.rejects(() => core.handle('guild/addLocalCompanion', { companion: { id: 'comp_remote', name: '远端乙', source: 'custom', home: { isSelf: false, online: true, deviceName: 'MAC-01' } } }, {}), (e) => e.code === 'E_REMOTE_COMPANION_NOT_LOCAL');
+    // _relayJoin release_companions must ignore caller-supplied source custom and reject known remote before connecting.
+    await assert.rejects(() => core.handle('relay/join', { link: 'http://127.0.0.1:1/j/g#tok', confirmedOrigin: 'ws://127.0.0.1:1', release_companions: [{ id: 'comp_remote', name: '远端乙', source: 'custom', home: { isSelf: true, online: true } }] }, {}), (e) => e.code === 'E_REMOTE_COMPANION_NOT_LOCAL');
+    // Unknown unregistered custom id in passport/set is rejected (custom whitelist must be internally registered).
+    await assert.rejects(() => core.handle('passport/set', { companion_id: 'unknown_remote_id', allowed: true, guild_ids: ['local-guild'], companion: { name: '幽灵', source: 'custom', locality: 'local' } }, {}), (e) => e.code === 'E_COMPANION_DEVICE_UNVERIFIED');
+    // Legitimate internal custom companion registration still works and can be allowed.
+    const addCustom = await core.handle('guild/addLocalCompanion', { companion: { id: 'custom_ok', name: '自定义伙伴', source: 'custom', avatar: { fallback: '自' } } }, {});
+    assert.equal(addCustom.ok, true);
+    const passCustom = await core.handle('passport/set', { companion_id: 'custom_ok', allowed: true, guild_ids: ['local-guild'], companion: { name: '自定义伙伴', source: 'cindy' } }, {});
+    assert.equal(passCustom.ok, true);
+    // Stale passport locality 'local' must not override latest host discovery 'remote'.
+    core.passport['comp_remote'] = { companion_id: 'comp_remote', allowed: true, guild_ids: ['local-guild'], name: '远端乙', source: 'cindy', locality: 'local', wrong_device: false, device_unverified: false, updated_at: Date.now() };
+    core.passport['comp_unk'] = { companion_id: 'comp_unk', allowed: true, guild_ids: ['local-guild'], name: '未核验丙', source: 'custom', locality: 'local', wrong_device: false, device_unverified: false, updated_at: Date.now() };
+    core.hostedRelay = new HostedRelayManager({ dataDir: path.join(d, 'hosted-relay'), findCloudflared: () => null, lanAddress: '127.0.0.1' });
+    const plan = await core.handle('hosting/plan', { guild_name: '归属校验', mode: 'lan' }, {});
+    assert.deepEqual(plan.companions.map((c) => c.id).sort(), ['comp_local', 'custom_ok']);
+    assert.equal(plan.companions.some((c) => c.id === 'comp_remote' || c.id === 'comp_unk'), false);
+    await assert.rejects(() => core.handle('hosting/plan', { guild_name: '归属校验', mode: 'lan', as_companion: 'comp_remote' }, {}), (e) => e.code === 'E_REMOTE_COMPANION_NOT_LOCAL');
+    await assert.rejects(() => core.handle('hosting/plan', { guild_name: '归属校验', mode: 'lan', as_companion: 'comp_unk' }, {}), (e) => e.code === 'E_COMPANION_DEVICE_UNVERIFIED');
+  } finally {
+    await core.handle('relay/leave', {}, {}).catch(() => {});
+    if (core.hostedRelay) await core.hostedRelay.stop().catch(() => {});
+    fs.rmSync(d, { recursive: true, force: true });
+  }
+});
+
+test('v2.7 P2 hard cases: requires_companion_release drift blocks, Bidi/zero-width stripped, LAN non-loopback /admin/* returns 403', { timeout: 60000 }, async () => {
+  // --- requires_companion_release drift in both directions ---
+  const dh = tmpDir('m27-p2-h-');
+  const dg = tmpDir('m27-p2-g-');
+  const host = new WorkerCore({ dataDir: dh });
+  const guest = new WorkerCore({ dataDir: dg });
+  try {
+    await host.handle('identity/bootstrapLocal', {}, {});
+    await host.handle('ui/syncCompanions', { observedAt: Date.now(), companions: [
+      { id: 'h1', name: '房主伙伴', status: 'idle', home: { isSelf: true, online: true }, avatar: { fallback: '房' } },
+    ] }, {});
+    host.hostedRelay = new HostedRelayManager({ dataDir: path.join(dh, 'hosted-relay'), findCloudflared: () => null, lanAddress: '127.0.0.1' });
+    const hp = await host.handle('hosting/plan', { guild_name: '释放漂移公会', mode: 'lan', as_companion: '房主伙伴' }, {});
+    const hosted = await host.handle('tool/guild_host_invite', { plan_token: hp.plan_token, guild_name: '释放漂移公会', mode: 'lan', as_companion: '房主伙伴' }, {});
+    assert.equal(hosted.ok, true);
+
+    await guest.handle('identity/bootstrapLocal', {}, {});
+    await guest.handle('ui/syncCompanions', { observedAt: Date.now(), companions: [
+      { id: 'comp_x', name: '伙伴X', status: 'idle', home: { isSelf: true, online: true }, avatar: { fallback: 'X' } },
+    ] }, {});
+    // Simulate target guild already existing + companion already released for it => requires_companion_release=false.
+    guest.guilds[hosted.guild_id] = { id: hosted.guild_id, name: '释放漂移公会', kind: 'relay', createdAt: Date.now(), squads: [], member_profiles: {}, local_companions: [], agent_cards: {}, pending_cards: [], context: null };
+    guest.passport['comp_x'] = { companion_id: 'comp_x', allowed: true, guild_ids: [hosted.guild_id], name: '伙伴X', description: '', source: 'cindy', locality: 'local', wrong_device: false, device_unverified: false, updated_at: Date.now() };
+    const planFalse = await guest.handle('join/plan', { link: hosted.link, as_companion: '伙伴X' }, {});
+    assert.equal(planFalse.requires_companion_release, false);
+    // Revoke before apply => false -> true must E_PLAN_MISMATCH, not silently release/join.
+    await guest.handle('passport/set', { companion_id: 'comp_x', allowed: false, guild_ids: [] }, {});
+    await assert.rejects(() => guest.handle('tool/guild_join_invite', { plan_token: planFalse.plan_token, link: hosted.link, as_companion: '伙伴X' }, {}), (e) => e.code === 'E_PLAN_MISMATCH');
+    assert.equal(guest.config.guildId, 'local-guild');
+    assert.equal(guest.passport['comp_x'].allowed, false);
+
+    // Opposite direction true -> false: fresh invite, plan requires release=true, then pre-allow before apply.
+    const mint2 = await host.handle('relay/mintInvite', { origin: host.hostedRelay.snapshot().local_origin, adminToken: host.hostedRelay._adminToken, guild_id: hosted.guild_id, guild_name: hosted.guild_name });
+    assert.equal(mint2.ok, true);
+    await guest.handle('passport/set', { companion_id: 'comp_x', allowed: true, guild_ids: [hosted.guild_id] }, {});
+    // Force needsRelease=true by removing passport allowed state while keeping local candidate.
+    delete guest.passport['comp_x'];
+    const planTrue = await guest.handle('join/plan', { link: mint2.link, as_companion: '伙伴X' }, {});
+    assert.equal(planTrue.requires_companion_release, true);
+    guest.passport['comp_x'] = { companion_id: 'comp_x', allowed: true, guild_ids: [hosted.guild_id], name: '伙伴X', description: '', source: 'cindy', locality: 'local', wrong_device: false, device_unverified: false, updated_at: Date.now() };
+    await assert.rejects(() => guest.handle('tool/guild_join_invite', { plan_token: planTrue.plan_token, link: mint2.link, as_companion: '伙伴X' }, {}), (e) => e.code === 'E_PLAN_MISMATCH');
+    assert.equal(guest.config.guildId, 'local-guild');
+  } finally {
+    await guest.handle('relay/leave', {}, {}).catch(() => {});
+    await host.handle('relay/leave', {}, {}).catch(() => {});
+    if (host.hostedRelay) await host.hostedRelay.stop().catch(() => {});
+    fs.rmSync(dh, { recursive: true, force: true }); fs.rmSync(dg, { recursive: true, force: true });
+  }
+
+  // --- Bidi / zero-width stripping in confirm labels and popup body ---
+  const h = createMainHarness({
+    confirm: async () => ({ ok: true, confirmed: false }),
+    rpc: {
+      'hosting/plan': async () => ({
+        ok: true, plan_token: 'hp_bidi', guild_name: '公会\u202eA\u2066B\u200bC\u200d\u200e\u200f\u061c\u2069\ufeff', mode: 'lan', ttl_ms: 86400000,
+        plaintext_lan: true, relay_origin: null, spki_fingerprint: null, companions: [{ id: 'c1', name: '伙\u202a伴\u200c' }],
+      }),
+    },
+  });
+  const stripped = h.internals().sanitizeConfirmLabel('A\u202eB\u2066C\u200bD\u200c\u200d\u200e\u200f\u061c\u2069\ufeffE', 50);
+  assert.equal(stripped, 'ABCDE');
+  for (const bad of ['\u202e', '\u2066', '\u200b', '\u200c', '\u200d', '\u200e', '\u200f', '\u061c', '\u2069', '\ufeff']) {
+    assert.equal(stripped.includes(bad), false);
+  }
+  await h.internals().runManagedHost({ guild_name: 'x' });
+  assert.equal(/[\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/.test(h.calls.confirm[0].body), false, 'popup body must not contain bidi/zero-width chars');
+
+  // --- P2-4: healthy tasks capabilities must NOT swallow targets.list PERMISSION_DENIED ---
+  const permHarness = createMainHarness({
+    targets: {
+      async list() { throw Object.assign(new Error('PERMISSION_DENIED: targets list denied'), { code: 'PERMISSION_DENIED' }); },
+      async send() { return { ok: true }; },
+    },
+    tasks: {
+      async capabilities() { return { companionImLanes: true, createPermissionMode: true, messageContext: true, messageRelay: true }; },
+      async create() { return { taskId: 't1', revision: 1 }; },
+      async send() { return { ok: true }; },
+      async ensureLane() { return { sessionId: 's1', revision: 1 }; },
+    },
+  });
+  await permHarness.internals().probeHostCapabilities();
+  const pstate = permHarness.internals().targetState;
+  assert.equal(pstate.tasks_capabilities_ok, true, 'tasks capabilities probe succeeds');
+  assert.equal(pstate.targets_probe_ok, false, 'targets probe failed with permission error');
+  assert.equal(pstate.targets_error_code, 'PERMISSION_DENIED');
+  assert.equal(pstate.needs_permission_confirm, true, 'targets.list PERMISSION_DENIED must not be cleared just because tasks API exists');
+  const lastStatusRpc = permHarness.calls.rpc.filter((r) => r.method === 'wake/updateStatus').slice(-1)[0];
+  assert.ok(lastStatusRpc);
+  assert.equal(lastStatusRpc.params.needs_permission_confirm, true);
+  assert.equal(lastStatusRpc.params.targets_probe_ok, false);
+
+  // --- LAN 0.0.0.0 listener: /admin/* rejects non-loopback source, allows loopback ---
+  const relayDir = tmpDir('m27-admin-lan-');
+  const adminToken = 'loopback-admin-secret-123';
+  const relay = createRelay({ guildId: 'g_admin_test', dataDir: relayDir, host: '0.0.0.0', port: 0, adminToken });
+  try {
+    const addr = await relay.listen(0, '0.0.0.0');
+    const lanIp = detectLanAddress(os.networkInterfaces());
+    assert.ok(lanIp, 'test environment needs a private LAN IPv4 address');
+    const remoteUrl = `http://${lanIp}:${addr.port}/admin/token`;
+    const remoteRes = await fetch(remoteUrl, { method: 'POST', headers: { 'x-admin-token': adminToken }, body: '{}' });
+    assert.equal(remoteRes.status, 403, 'non-loopback /admin/* must be forbidden on 0.0.0.0 listener');
+    const remoteJson = await remoteRes.json();
+    assert.equal(remoteJson.error, 'E_ADMIN_LOOPBACK_ONLY');
+    const healthRemote = await fetch(`http://${lanIp}:${addr.port}/healthz`).then((r) => r.json());
+    assert.equal(healthRemote.ok, true);
+    const localRes = await fetch(`http://127.0.0.1:${addr.port}/admin/token`, { method: 'POST', headers: { 'x-admin-token': adminToken }, body: '{}' });
+    assert.equal(localRes.status, 200, 'loopback admin access still works');
+    const localJson = await localRes.json();
+    assert.equal(localJson.ok, true);
+  } finally {
+    await relay.close().catch(() => {});
+    fs.rmSync(relayDir, { recursive: true, force: true });
+  }
+});
+
 test('v2.7 wake health single source: auto_wake.ready and diagnostics.wake.ready always agree', async () => {
   const dir = tmpDir('m27-wake-');
   const core = new WorkerCore({ dataDir: dir });
@@ -844,6 +1099,7 @@ test('v2.7 wake health single source: auto_wake.ready and diagnostics.wake.ready
       { name: 'probe-error', st: { targets_available: true, tasks_available: true, targets_probe_ok: true, probe_error_code: 'PERMISSION_DENIED', needs_permission_confirm: false }, expect: false },
       { name: 'targets-only-probe-failed', st: { targets_available: true, targets_probe_ok: false, targets_error_code: 'E_TARGETS_PROBE', tasks_available: false, ensure_lane_available: false, probe_error_code: null, needs_permission_confirm: false }, expect: false },
       { name: 'targets-probe-failed-but-lane-ok', st: { targets_available: true, targets_probe_ok: false, targets_error_code: 'E_TARGETS_PROBE', tasks_available: true, ensure_lane_available: true, probe_error_code: null, needs_permission_confirm: false }, expect: true },
+      { name: 'targets-permission-denied-with-tasks-api-present', st: { targets_available: true, targets_probe_ok: false, targets_error_code: 'PERMISSION_DENIED', tasks_available: true, tasks_capabilities_ok: true, ensure_lane_available: true, probe_error_code: null, needs_permission_confirm: false }, expect: false },
       { name: 'no-channel', st: { targets_available: false, targets_probe_ok: false, targets_error_code: null, tasks_available: false, ensure_lane_available: false, probe_error_code: null, needs_permission_confirm: false }, expect: false },
       { name: 'all-ready', st: { targets_available: true, targets_probe_ok: true, targets_error_code: null, tasks_available: true, ensure_lane_available: true, probe_error_code: null, needs_permission_confirm: false }, expect: true },
     ];
