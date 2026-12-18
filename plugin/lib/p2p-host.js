@@ -148,12 +148,14 @@ class P2PHost {
   _onConnection(socket) {
     if (!socket || typeof socket.on !== 'function') return;
     this.stats.rawConnections++;
-    this.rawIncoming++;
-    if (this.rawIncoming > this.maxIncoming || this.guests.size >= this.maxGuests) {
+    // Check capacity BEFORE reserving a slot; otherwise rejected connections
+    // would leak rawIncoming and permanently lock out legitimate guests.
+    if (this.rawIncoming >= this.maxIncoming || this.guests.size >= this.maxGuests) {
       this.stats.rejectedFull++;
       try { socket.destroy(); } catch { /* ignore */ }
       return;
     }
+    this.rawIncoming++;
     const challenge = crypto.randomBytes(18).toString('base64url');
     let settled = false;
     let guest = null;

@@ -60,6 +60,7 @@ function parseP2PInvite(link, opts = {}) {
   const frag = parseFragment(u.hash.startsWith('#') ? u.hash.slice(1) : '');
   if (!frag.topic) throw makeErr('E_INVITE_INVALID', 'P2P invite fragment must carry a 32-byte topic');
   if (!frag.hostFingerprint || !frag.hostPubkey) throw makeErr('E_INVITE_INVALID', 'P2P invite must pin host fingerprint and host pubkey');
+  if (!/^[0-9a-f]{16,64}$/i.test(frag.hostFingerprint)) throw makeErr('E_INVITE_INVALID', 'P2P invite host fingerprint must be 16-64 hex chars');
   const guildId = decodeURIComponent(pathMatch[1]);
   if (!guildId) throw makeErr('E_INVITE_INVALID', 'P2P invite is missing guild id');
   const topicBytes = Buffer.from(frag.topic, 'base64url');

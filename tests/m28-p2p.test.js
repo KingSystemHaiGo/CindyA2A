@@ -2,6 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const http = require('node:http');
 const path = require('node:path');
 const { Duplex } = require('node:stream');
 const { EventEmitter } = require('node:events');
@@ -75,9 +76,14 @@ class FakeHub {
   constructor() { this.entries = new Set(); this.timer = null; }
   add(r) { this.entries.add(r); this.schedule(); }
   remove(r) { this.entries.delete(r); }
-  schedule() {
+  schedule(delayMs = 0) {
     if (this.timer) return;
-    this.timer = setImmediate(() => { this.timer = null; this.match(); });
+    if (delayMs > 0) {
+      this.timer = setTimeout(() => { this.timer = null; this.match(); }, delayMs);
+      if (this.timer.unref) this.timer.unref();
+    } else {
+      this.timer = setImmediate(() => { this.timer = null; this.match(); });
+    }
   }
   match() {
     const list = [...this.entries].filter((r) => !r.destroyed && !r.swarm.destroyed);
@@ -96,7 +102,7 @@ class FakeHub {
           if (unpaired) return;
           unpaired = true;
           a.pairedWith.delete(b); b.pairedWith.delete(a);
-          this.schedule();
+          this.schedule(40);
         };
         sa.on('close', unpair);
         sb.on('close', unpair);
@@ -143,6 +149,9 @@ test('m28 P2P invite parsing keeps v2.7 relay links compatible and isolates topi
   assert.equal(inv.warning, null);
   // Missing/incorrect topic fails closed.
   assert.throws(() => parseInvite(link.replace(/&pt=[^&]+/, '&pt=short')), (e) => e.code === 'E_INVITE_INVALID');
+  // Truncated host fingerprints are rejected in the invite itself.
+  assert.throws(() => parseInvite(link.replace('&hf=' + fp, '&hf=ab')), (e) => e.code === 'E_INVITE_INVALID');
+  assert.throws(() => parseInvite(link.replace('&hf=' + fp, '&hf=' + 'a'.repeat(15))), (e) => e.code === 'E_INVITE_INVALID');
   assert.throws(() => parseInvite('cindy-a2a://other/g#tok&pt=' + topic), (e) => e.code === 'E_INVITE_INVALID');
   assert.throws(() => parseInvite('cindy-a2a://p2p/g#tok&pt=' + topic), (e) => e.code === 'E_INVITE_INVALID');
   // Old relay link still parses as relay mode.
@@ -185,7 +194,7 @@ test('m28 P2P hub rejects unauthenticated/slow peers and enforces handshake time
     assert.equal(host.stats.guestsAccepted, 0);
     assert.ok(host.rawIncoming <= 1, 'failed connections must be released or re-paired only transiently');
     await attacker.destroy();
-    await new Promise((r) => setTimeout(r, 80));
+    for (let i = 0; i < 30 && host.rawIncoming !== 0; i++) await new Promise((r) => setTimeout(r, 50));
     assert.equal(host.rawIncoming, 0);
   } finally {
     await host.stop();
@@ -240,6 +249,20 @@ test('m28 P2P host/guest end-to-end through WorkerCore with in-memory swarm', { 
     assert.equal(joined.snapshot.connection.p2p.waiting, false);
     assert.equal(guest.config.relay.mode, 'p2p');
     assert.equal(guest.p2pClient.state, 'connected');
+    // Admin endpoints stay protected: wrong admin token over the P2P tunnel is rejected,
+    // and the host admin token never appears in invite/join payloads.
+    const adminStatus = await new Promise((resolve, reject) => {
+      const req = http.request({
+        host: '127.0.0.1', port: guest.p2pClient.localPort, path: '/admin/token', method: 'POST',
+        headers: { 'x-admin-token': 'wrong-admin-token', 'content-type': 'application/json' },
+      }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
+      req.on('error', reject); req.end('{}');
+    });
+    assert.equal(adminStatus, 403, 'P2P tunnel must not bypass relay admin auth');
+    assert.ok(host.p2pHost.adminToken && host.p2pHost.adminToken.length >= 32);
+    assert.ok(!JSON.stringify(hosted).includes(host.p2pHost.adminToken), 'admin token must not leak in host result');
+    assert.ok(!JSON.stringify(joined).includes(host.p2pHost.adminToken), 'admin token must not leak in join result');
+    assert.ok(!JSON.stringify(await host.handle('tool/guild_roster', {}, {})).includes(host.p2pHost.adminToken), 'admin token must not leak in roster/diag');
 
     // Host admitted the guest signature-bound member via the local relay over P2P.
     await new Promise((r) => setTimeout(r, 100));
@@ -295,6 +318,10 @@ test('m28 P2P auth: bad token/member and host key mismatch fail closed', { timeo
     };
     // Host key pin mismatch fails at construction.
     assert.throws(() => new P2PClient({ ...base, hostFingerprint: '0'.repeat(16) }), (e) => e.code === 'E_P2P_HOST_KEY');
+    // Short or malformed fingerprints must never pass the prefix comparison.
+    assert.throws(() => new P2PClient({ ...base, hostFingerprint: 'ab' }), (e) => e.code === 'E_P2P_HOST_KEY');
+    assert.throws(() => new P2PClient({ ...base, hostFingerprint: hostId.fingerprint.slice(0, 8) }), (e) => e.code === 'E_P2P_HOST_KEY');
+    assert.throws(() => new P2PClient({ ...base, hostFingerprint: hostId.fingerprint.slice(0, 15) }), (e) => e.code === 'E_P2P_HOST_KEY');
     // Unknown one-time token is rejected at the hub gate.
     const c1 = new P2PClient({ ...base, joinToken: 'not-a-real-token-1234567890', handshakeTimeoutMs: 800 });
     await assert.rejects(() => c1.connect(3000), (e) => e.code === 'E_P2P_TOKEN_REJECTED');
@@ -343,6 +370,56 @@ test('m28 P2P guest reconnects and syncs after transient host stream drop', { ti
     try { await host.handle('relay/hostStop', {}, {}); } catch { /* ignore */ }
     await guest._stopP2PClient().catch(() => {});
     await host._stopP2PHost().catch(() => {});
+  }
+});
+
+test('m28 P2P hub capacity rejection does not leak slots and accepts a guest after release', { timeout: 20000 }, async () => {
+  const hub = new FakeHub();
+  const hostId = Identity.generate();
+  const guestId = Identity.generate();
+  const host = new P2PHost({
+    identity: hostId, guildId: 'g_cap', dataDir: tmpDir('m28-cap-host-'), createSwarm: makeSwarmFactory(hub),
+    handshakeTimeoutMs: 2000, maxIncoming: 1, maxGuests: 1,
+  });
+  const clients = [];
+  try {
+    await host.start();
+    const topic = Buffer.alloc(32, 5).toString('base64url');
+    await host.joinTopic(topic);
+    // First raw peer occupies the only incoming slot and stays silent.
+    const squatter = new FakeSwarm(hub);
+    let squatterSocket = null;
+    squatter.on('connection', (s) => { squatterSocket = s; });
+    squatter.join(Buffer.from(topic, 'base64url'), { server: false, client: true });
+    await new Promise((r) => setTimeout(r, 250));
+    assert.equal(host.rawIncoming, 1);
+    // Second peer is rejected due to full capacity; the rejected attempt must not inflate rawIncoming.
+    const rejected = new FakeSwarm(hub);
+    rejected.join(Buffer.from(topic, 'base64url'), { server: false, client: true });
+    await new Promise((r) => setTimeout(r, 250));
+    assert.ok(host.stats.rejectedFull >= 1, 'full hub rejected a connection');
+    assert.equal(host.rawIncoming, 1, 'rejected connection must not leak rawIncoming');
+    await rejected.destroy();
+    // Release the squatter; slot returns to zero.
+    if (squatterSocket) squatterSocket.destroy();
+    await squatter.destroy();
+    for (let i = 0; i < 30 && host.rawIncoming !== 0; i++) await new Promise((r) => setTimeout(r, 50));
+    assert.equal(host.rawIncoming, 0, 'slot released after peer disconnect');
+    // A legitimate token guest can now connect normally.
+    const memberId = 'm_' + guestId.fingerprint;
+    const tok = host.relay.issueToken({ ttlMs: 60000, memberId });
+    const guest = new P2PClient({
+      identity: guestId, guildId: 'g_cap', guildFingerprint: 'g_cap', topic,
+      hostPubkey: hostId.publicKeyBase64, hostFingerprint: hostId.fingerprint.slice(0, 16),
+      joinToken: tok.join_token, memberId, createSwarm: makeSwarmFactory(hub), handshakeTimeoutMs: 1000,
+    });
+    clients.push(guest);
+    await guest.connect(4000);
+    assert.equal(host.stats.guestsAccepted, 1);
+    assert.equal(host.rawIncoming, 1);
+  } finally {
+    for (const c of clients) await c.stop().catch(() => {});
+    await host.stop();
   }
 });
 

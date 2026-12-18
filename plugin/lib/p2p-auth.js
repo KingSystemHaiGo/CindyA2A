@@ -22,7 +22,10 @@ function hostFingerprintFromPubkey(pubkeyBase64) {
 }
 
 function verifyHostKey({ hostPubkey, hostFingerprint }) {
-  if (typeof hostPubkey !== 'string' || !hostPubkey || typeof hostFingerprint !== 'string' || !hostFingerprint) return false;
+  if (typeof hostPubkey !== 'string' || !hostPubkey || typeof hostFingerprint !== 'string') return false;
+  // Require at least 64 bits of SHA-256 fingerprint (16 hex chars) and reject
+  // non-hex / overlong values so a truncated 1-4 char hf can never match.
+  if (!/^[0-9a-f]{16,64}$/i.test(hostFingerprint)) return false;
   const fp = hostFingerprintFromPubkey(hostPubkey);
   return !!fp && fp.slice(0, hostFingerprint.length) === hostFingerprint.toLowerCase();
 }
