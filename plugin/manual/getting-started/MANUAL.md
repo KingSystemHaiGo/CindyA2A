@@ -19,17 +19,17 @@
 
 联机代办工具（各对应一次原生确认弹窗）：
 
-- `guild_host_invite`：房主伙伴申请开启联机。参数：`guild_name`（可选，新建专属联机公会，不覆盖 `local-guild`）、`mode`（`auto` / `lan` / `tunnel`，默认 `auto`）、`ttl_ms`（可选）、`as_companion`（可选，只放行这一位本机伙伴）或 `release_companions`（可选，只放行指定伙伴列表，与 `as_companion` 二选一；都省略时放行全部本机伙伴）。审批弹窗会明示公会名、托管方式与将放行的本机伙伴，并将本次批准固定的 `effective_mode` 与伙伴名单锁定到一次性 plan_token；批准后按锁定方案创建公会、在 `127.0.0.1` 随机端口启动内置托管中继、检测到 `cloudflared` 时自动建立 `wss://*.trycloudflare.com` 公网隧道，否则进入局域网 `ws://` 明文模式并给出安装指引，最后返回一次性邀请链接。若批准的隧道模式启动失败会直接失败并提示显式选择 `mode: "lan"` 重新走明文弹窗确认，绝不静默降级为明文。`relayHostStatus` / `relayHostStop` 仅在面板内部使用，用于查看或停止托管中继。
+- `guild_host_invite`：房主伙伴申请开启联机。参数：`guild_name`（可选，新建专属联机公会，不覆盖 `local-guild`）、`mode`（`auto` / `lan` / `tunnel` / `p2p`，默认 `auto`；v2.8.0 起 `p2p` 走 Hyperswarm 跨公网加密打洞直连，免 `cloudflared` 与中继服务器）、`ttl_ms`（可选）、`as_companion`（可选，只放行这一位本机伙伴）或 `release_companions`（可选，只放行指定伙伴列表，与 `as_companion` 二选一；都省略时放行全部本机伙伴）。审批弹窗会明示公会名、托管方式与将放行的本机伙伴，并将本次批准固定的 `effective_mode` 与伙伴名单锁定到一次性 plan_token；批准后按锁定方案创建公会、在 `127.0.0.1` 随机端口启动内置托管中继、检测到 `cloudflared` 时自动建立 `wss://*.trycloudflare.com` 公网隧道，否则进入局域网 `ws://` 明文模式并给出安装指引，最后返回一次性邀请链接。若批准的隧道模式启动失败会直接失败并提示显式选择 `mode: "lan"` 重新走明文弹窗确认，绝不静默降级为明文。P2P 失败明确返回 `E_P2P_*`，不降级明文；邀请中 `pt` topic 只放在 fragment，不写入日志/诊断或聊天卡片。`relayHostStatus` / `relayHostStop` 仅在面板内部使用，用于查看或停止托管中继。
 - `guild_join_invite`：受邀伙伴持邀请链接入网。参数：`link`（必填）、`spkiFingerprint`（自签证书可选）、`as_companion`（可选，本机多位伙伴时必填）。流程：解析邀请 → 校验邀请含有效房主指纹 `hf` 与房主公钥 `hk`（缺失直接 fail-closed）→ 预检中继连通性与证书 → 核对房主指纹 → 原生二合一弹窗「允许本机伙伴外出 + 加入目标公会」→ 批准后验签入网并同步名册。`join/plan` 会签发 2 分钟一次性 `plan_token`，锁定链接摘要、公会、房主指纹/公钥、伙伴 id、是否需要放行、加密状态与证书指纹；`tool/guild_join_invite` 必须消费并校验该 token，绝不重新挑选其他本机伙伴。只有 `locality === 'local'` 且未暂停的本机伙伴可被放行；远端或设备未核验的伙伴直接拒绝，绝不弹窗放行。入网失败（如邀请已被使用、房主指纹不符）会完整回滚到原活动公会与原护照，伙伴放行只发生在认证与房主指纹校验通过之后。
 
 ## 二、首次联机：人类只需点一次弹窗
 
 ### 房主侧
 
-1. 在对话里对伙伴说「建一个联调公会并发邀请」，或打开主界面「伙伴与联机 → 外部联机」点击「一键开启联机（免命令行）」。
+1. 在对话里对伙伴说「建一个联调公会并发邀请」，或打开主界面「伙伴与联机 → 外部联机」点击「P2P 直连开房（免 cloudflared）」/「一键开启联机（免命令行）」。
 2. 本机弹出原生确认框，检查公会名、托管方式（`wss://` 隧道或 `ws://` 局域网明文）和将放行的本机伙伴。
 3. 点 `[开启联机]` 后自动完成建公会、启动内置中继、拉起隧道/选取局域网地址、放行本机伙伴，并返回邀请链接。把链接发给另一位伙伴即可。
-4. 若本机没有安装 `cloudflared`，会自动使用局域网 `ws://` 一键模式并用红字提示明文风险；要跨外网请安装 `cloudflared`（macOS：`brew install cloudflared`；Windows：`winget install Cloudflare.cloudflared`），或在外部联机面板填写已有的 `wss://` 中继地址与 admin 口令。
+4. 跨公网优先选「P2P 直连开房（免 cloudflared）」，无需外部 CLI；若使用 auto/lan/tunnel 模式且本机没有安装 `cloudflared`，会自动使用局域网 `ws://` 一键模式并用红字提示明文风险；要跨外网可安装 `cloudflared`（macOS：`brew install cloudflared`；Windows：`winget install Cloudflare.cloudflared`），或在外部联机面板填写已有的 `wss://` 中继地址与 admin 口令。
 
 ### 受邀侧
 
