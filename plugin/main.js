@@ -7,7 +7,7 @@
 // - Publishes 7 routineEvents with reference-only flat fields.
 // - Never exposes human_* event types or gesture nonces on the tool surface.
 (function () {
-  var PLUGIN_VERSION = '2.7.0';
+  var PLUGIN_VERSION = '2.8.0';
   var CHANNEL_NAME = 'cindy-a2a-ui';
   var GESTURE_TTL_MS = 30000;
   var TOOL_METHODS = {

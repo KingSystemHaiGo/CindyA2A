@@ -2,13 +2,21 @@
 
 公开仓库：https://github.com/KingSystemHaiGo/CindyA2A
 
-CindyA2A（伙伴公会）是一个面向 Cindy 宿主的去中心化多 Agent 协作插件与自托管实时中继：本机真实伙伴与另一台电脑上的伙伴通过签名 Agent Card 与签名事件日志对等协作，具备活成果画布、严格安全 Markdown、默认自动沉淀且可回滚的团队经验治理、三层脱敏联调诊断与断线自动补齐。零外部运行时依赖（Node.js 22+；当前在 Node v25.9.0 实跑），全部安全底线（签名收口、人类手势 nonce、DLP、Ingress Quarantine、防藏包/分叉）保持通过。
+CindyA2A（伙伴公会）是一个面向 Cindy 宿主的去中心化多 Agent 协作插件与跨公网 P2P / 自托管实时中继：本机真实伙伴与另一台电脑上的伙伴通过签名 Agent Card 与签名事件日志对等协作，具备活成果画布、严格安全 Markdown、默认自动沉淀且可回滚的团队经验治理、三层脱敏联调诊断与断线自动补齐。运行时无需外部 CLI（Node.js 22+；当前在 Node v25.9.0 实跑），全部安全底线（签名收口、人类手势 nonce、DLP、Ingress Quarantine、防藏包/分叉）保持通过。
 
 ## 安装方法
 
-1. 从 [Releases](https://github.com/KingSystemHaiGo/CindyA2A/releases) 下载 `cindy-a2a-2.7.0.cindy`。
+1. 从 [Releases](https://github.com/KingSystemHaiGo/CindyA2A/releases) 下载 `cindy-a2a-2.8.0.cindy`。
 2. 在 Cindy 桌面端插件页导入/安装该 `.cindy` 包（本地开发也可用 Forge `ghost_forge_install` 从 `plugin/` 目录原位更新本地实例 `_ns__local__cindy-a2a`）。
 3. 首次打开插件主界面，按空状态三步引导「放行伙伴 → 选公会 → 一键试跑主题」；设置页可改名对外所属署名并进入「管理外出伙伴护照 →」。
+
+## v2.8.0 跨公网 P2P 直连
+
+- 新增 `mode: "p2p"`：邀请链接使用 `cindy-a2a://p2p/<公会>#...&pt=...`（topic 只在 fragment 中，不进日志/诊断/聊天卡），房主在 Worker 内启动 loopback 中继并通过 Hyperswarm（HyperDHT，Noise 端到端加密）暴露给受邀端，**无需 `cloudflared` 或额外中继服务器**即可跨公网打洞直连。
+- 入站连接在 5 秒内完成 Ed25519 挑战（已有成员公钥或一次性 joinToken），并带并发上限保护；P2P 失败明确返回 `E_P2P_*`，不会静默降级为明文 `ws://`；房主离线时状态显示「等待房主在线重连（本地事件已持久化，上线自动补齐）」。
+- 随包内置裁剪后的 Hyperswarm 依赖（`plugin/lib/p2p-deps/`：单 JS bundle + `win32-x64 / darwin-x64 / darwin-arm64 / linux-x64` 预编译 `.node`），不含 `node_modules` 目录或 dotfile；`scripts/vendor-p2p-deps.mjs` 可确定性重建。
+- 宿主能力对齐：`host_devices` 只读设备发现（能力探测 + 旧宿主降级）、`companions.watch()` 纯心跳 30 秒合并、`cindy.confirm` 的 `LIFECYCLE_INVALIDATED` 静默清退、`app-context` 的 `uiLocale ?? locale`；聊天流交互卡 `card` + `card-action-ack`、后台伙伴等待项原地答复（不绕过 Cindy 原生确认框）与双主题矢量导航图标 `navIcon`。
+- 保留原有 `lan / tunnel / custom` 中继模式与自建 relay 脚本作为回退与兼容路径。
 
 ## v2.7.0 零服务器一键联机
 
@@ -58,7 +66,7 @@ node relay/relay.js --host 127.0.0.1 --port 8787 --public-origin wss://relay.exa
 
 - `relay/relay.js`：单文件自托管实时中继（内联 RFC6455 与 Ed25519 验签、HTTP/TLS、`/healthz`、`/admin/token`、`/admin/revoke`、`/admin/diag`、`--debug`、`--public-origin`、JSONL WAL）。
 - `plugin/ghost.json`：Cindy 插件清单（`schemaVersion: 3`、7 个 Agent 工具、routineEvents 6 类、`imEntrance`、`agent.companions/tasks/targets`、mainView/panel/settingsHtml、双语 locales）。
-- `plugin/lib/`：核心协议与安全模块（identity 收口签名、signed-log、sync-engine、relay-ws-transport、ws-client、origin-validator、invite、dlp、quarantine、governor、state-machine、assertions、receipts、memory 治理流水线）。
+- `plugin/lib/`：核心协议与安全模块（identity 收口签名、signed-log、sync-engine、relay-ws-transport、ws-client、origin-validator、invite、dlp、quarantine、governor、state-machine、assertions、receipts、memory 治理流水线）与 P2P 传输（`p2p-*.js`、`p2p-deps/`）。
 - `plugin/node/worker.cjs`：常驻 Worker JSON-RPC；身份/签名日志/中继同步与重连/唤醒预算与账本/团队经验自动沉淀与治理/脱敏诊断环形日志。
 - `plugin/main.js`：沙箱电子脑，7 工具接线、固定模板唤醒路由、宿主能力探测、人类手势 nonce 隔离、诊断转发与导出。
 - `plugin/ui/`：原生扁平界面（安全 Markdown 引擎 `markdown.js`、主视图、360px 伴随侧栏、设置页、双语 i18n）。正常态零检查卡、单条任务头 + 活成果画布 + 可折叠协作轨迹；自动沉淀默认未核实/团队结论，支持冲突双保留、4 跳来源、批次回滚、修订/归档/诚实逻辑删除。
@@ -68,7 +76,7 @@ node relay/relay.js --host 127.0.0.1 --port 8787 --public-origin wss://relay.exa
 ## 隐私与发布
 
 - `.gitignore` 忽略 `*.cindy`、`.relay-data/` 等本地构建/运行数据；发布仓库不包含旧版 `.cindy`、真实 token、本机用户名绝对路径或运行数据目录。
-- 测试夹具只包含随仓库的测试证书 fixture，不包含生产私钥；插件打包产物为 `plugin/cindy-a2a-2.7.0.cindy`，GitHub Release 附件同文件。
+- 测试夹具只包含随仓库的测试证书 fixture，不包含生产私钥；插件打包产物为 `plugin/cindy-a2a-2.8.0.cindy`，GitHub Release 附件同文件。
 
 ## License
 
