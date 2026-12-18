@@ -429,6 +429,7 @@
         kind: 'host',
         guild_name: plan.guild_name || '',
         mode: plan.mode || '',
+        p2p: !!plan.p2p,
         ttl_ms: plan.ttl_ms || 0,
         plaintext_lan: !!plan.plaintext_lan,
         relay_origin: plan.relay_origin || '',
@@ -443,6 +444,7 @@
       relay_origin: plan.relay_origin || '',
       host_fingerprint: plan.host_fingerprint || '',
       encrypted: !!plan.encrypted,
+      p2p: !!plan.p2p,
       plaintext_lan: !!plan.plaintext_lan,
       spki_fingerprint: plan.spki_fingerprint || null,
       companion: plan.companion ? String(plan.companion.id || plan.companion.companion_id || plan.companion.name || '') : null,
@@ -453,7 +455,8 @@
     var names = (plan.companions || []).map(function (c) { return sanitizeConfirmLabel(c.name, 24); }).filter(Boolean);
     var modeLabel = plan.mode === 'custom'
       ? (plan.plaintext_lan ? '自定义中继 ws 明文' : '自定义中继 wss 加密')
-      : (plan.mode === 'tunnel' ? 'wss 隧道' : 'ws 局域网明文');
+      : (plan.p2p || plan.mode === 'p2p' ? 'P2P 跨公网加密直连'
+        : (plan.mode === 'tunnel' ? 'wss 隧道' : 'ws 局域网明文'));
     return sanitizeConfirmLabel('开启联机：' + plan.guild_name + '（' + modeLabel +
       '；放行 ' + (names.length ? names.join('、') : '无') + '）', 200);
   }
@@ -467,6 +470,8 @@
     if (plan.mode === 'custom') {
       modeText = (plan.plaintext_lan ? '自定义中继 ws:// 明文' : '自定义中继 wss:// 加密') +
         (plan.relay_origin ? ('（' + sanitizeConfirmLabel(plan.relay_origin, 80) + '）') : '');
+    } else if (plan.p2p || plan.mode === 'p2p') {
+      modeText = '跨公网 P2P 加密直连（Hyperswarm，打洞失败时会明确报错，不会降级为明文）';
     } else {
       modeText = plan.mode === 'tunnel' ? 'wss:// 公网隧道（cloudflared 自动）' : 'ws:// 局域网明文';
     }
@@ -479,11 +484,13 @@
       throw Object.assign(new Error('E_HOST_FINGERPRINT_MISSING: 邀请缺少有效房主指纹'), { code: 'E_HOST_FINGERPRINT_MISSING' });
     }
     var hostPart = '房主指纹 ' + sanitizeConfirmLabel(plan.host_fingerprint_short, 16);
-    var secPart = plan.encrypted ? 'wss 加密' : 'ws 明文（局域网）';
+    var isP2P = plan.p2p === true;
+    var secPart = isP2P ? '跨公网 P2P 加密直连（Hyperswarm）' : (plan.encrypted ? 'wss 加密' : 'ws 明文（局域网）');
+    var relayPart = isP2P ? '' : (' · 中继 ' + sanitizeConfirmLabel(plan.relay_host, 60));
     var needsRelease = plan.requires_companion_release !== false;
     return comp
-      ? ((needsRelease ? '允许本机伙伴「' : '本机伙伴「') + sanitizeConfirmLabel(comp.name, 32) + '」' + (needsRelease ? '外出，并' : '已放行；') + '加入跨机公会「' + sanitizeConfirmLabel(plan.guild_name, 40) + '」？（' + hostPart + ' · 中继 ' + sanitizeConfirmLabel(plan.relay_host, 60) + ' · ' + secPart + '）')
-      : ('加入跨机公会「' + sanitizeConfirmLabel(plan.guild_name, 40) + '」？（' + hostPart + ' · 中继 ' + sanitizeConfirmLabel(plan.relay_host, 60) + ' · ' + secPart + '）');
+      ? ((needsRelease ? '允许本机伙伴「' : '本机伙伴「') + sanitizeConfirmLabel(comp.name, 32) + '」' + (needsRelease ? '外出，并' : '已放行；') + '加入跨机公会「' + sanitizeConfirmLabel(plan.guild_name, 40) + '」？（' + hostPart + relayPart + ' · ' + secPart + '）')
+      : ('加入跨机公会「' + sanitizeConfirmLabel(plan.guild_name, 40) + '」？（' + hostPart + relayPart + ' · ' + secPart + '）');
   }
   function hostApplyArgs(plan, args) {
     var apply = {};
@@ -1692,9 +1699,11 @@
     if (tool === 'guild_host_invite') {
       var guildName = (typeof result.guild_name === 'string' && result.guild_name) ? result.guild_name : (typeof args.guild_name === 'string' ? args.guild_name : '联机公会');
       var hosted = result.hosted_relay && typeof result.hosted_relay === 'object' ? result.hosted_relay : null;
-      var modeLabel = result.plaintext_lan === true || (hosted && hosted.plaintext_lan === true)
-        ? 'ws:// 局域网明文'
-        : ((hosted && hosted.mode === 'tunnel') || result.mode === 'tunnel' ? 'wss:// 公网隧道' : '联机中继');
+      var modeLabel = (result.p2p === true || result.mode === 'p2p')
+        ? 'P2P 跨公网加密直连（Hyperswarm）'
+        : (result.plaintext_lan === true || (hosted && hosted.plaintext_lan === true)
+          ? 'ws:// 局域网明文'
+          : ((hosted && hosted.mode === 'tunnel') || result.mode === 'tunnel' ? 'wss:// 公网隧道' : '联机中继'));
       var fp = typeof result.host_fingerprint === 'string' ? result.host_fingerprint.slice(0, 32) : '';
       var parts3 = [];
       parts3.push('<div style="font-weight:600;font-size:14px">伙伴公会 · 联机已开启</div>');

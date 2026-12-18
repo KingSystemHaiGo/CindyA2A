@@ -610,9 +610,10 @@
             "enum": [
               "auto",
               "lan",
-              "tunnel"
+              "tunnel",
+              "p2p"
             ],
-            "description": "可选：auto 自动检测 cloudflared（有则 wss 隧道，无则局域网明文）；lan 强制局域网；tunnel 强制公网隧道（缺少 cloudflared 时报错并给出指引）。"
+            "description": "可选：auto 自动检测 cloudflared（有则 wss 隧道，无则局域网明文）；lan 强制局域网；tunnel 强制公网隧道（缺少 cloudflared 时报错并给出指引）；p2p 走 Hyperswarm 跨公网加密打洞直连（无需 cloudflared 或中继服务器，失败明确报 E_P2P_* 不静默降级明文）。"
           },
           "ttl_ms": {
             "type": "integer",

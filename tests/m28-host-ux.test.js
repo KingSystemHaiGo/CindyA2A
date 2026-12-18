@@ -492,3 +492,65 @@ test('v2.8 P1-2 companions interaction/answer/open: capability-gated, sanitized,
   await waitFor(() => denyHost.internals().companionState().observedAt, 1000, 'deny host ready');
   await assert.rejects(() => denyHost.sendUi('companions/answer', { companionId: 'c_bg', interactionRef: 'r', answer: { kind: 'plan', decision: 'allow' } }), (e) => /ALLOW_IN_CINDY/.test(e.message));
 });
+
+test('v2.8 merge glue: P2P mode labels in confirm/card, plan lock includes p2p, UI exposes P2P host entry', async () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, 'ghost.json'), 'utf8'));
+  const hostTool = manifest.tools.find((t) => t.name === 'guild_host_invite');
+  assert.ok(hostTool.parameters.properties.mode.enum.includes('p2p'), 'guild_host_invite mode enum exposes p2p');
+
+  const p2pPlanFor = (token) => ({
+    ok: true, plan_token: token, guild_name: 'P2P联调', mode: 'p2p', p2p: true, ttl_ms: 3600000,
+    plaintext_lan: false, encrypted: true, companions: [{ id: 'c1', name: 'mac同学' }], guidance: 'Hyperswarm'
+  });
+  const joinPlanFor = (token) => ({
+    ok: true, plan_token: token, guild_name: 'P2P联调', relay_origin: 'p2p://g_1', relay_host: 'P2P 直连（Hyperswarm）',
+    encrypted: true, p2p: true, plaintext_lan: false, host_fingerprint: 'a1b2c3d4e5f60718', host_fingerprint_short: 'a1b2c3d4',
+    companion: { id: 'c2', name: 'mac同学' }, requires_companion_release: true
+  });
+
+  let appliedHostMode = null;
+  const h = createMainHarness({
+    confirm: async () => ({ ok: true, confirmed: true }),
+    rpc: {
+      'hosting/plan': async (p) => ({ ...p2pPlanFor('hp_p2p_live'), mode: p.mode === 'p2p' ? 'p2p' : 'lan', p2p: p.mode === 'p2p' }),
+      'join/plan': async () => joinPlanFor('jp_p2p_live'),
+      'tool/guild_host_invite': async (p) => {
+        appliedHostMode = p.mode;
+        return { ok: true, guild_name: 'P2P联调', mode: 'p2p', p2p: true, link: 'cindy-a2a://p2p/g#t=SECRET&pt=topic', host_fingerprint: 'a1b2c3d4e5f60718', plaintext_lan: false };
+      },
+      'tool/guild_join_invite': async () => ({ ok: true }),
+    }
+  });
+  const res = await h.internals().runManagedHost({ guild_name: 'P2P联调', mode: 'p2p' });
+  assert.equal(res.ok, true);
+  assert.equal(appliedHostMode, 'p2p');
+  assert.match(h.calls.confirm[0].body, /跨公网 P2P 加密直连（Hyperswarm/);
+  assert.equal(/局域网明文|ws:\/\//.test(h.calls.confirm[0].body), false, 'p2p host confirm must never be labelled plaintext LAN');
+
+  const joinRes = await h.internals().runManagedJoin({ link: 'cindy-a2a://p2p/g_1#t=SECRET&hf=a1b2c3d4e5f60718&hk=AAAA' }, null);
+  assert.equal(joinRes.ok, true);
+  assert.match(h.calls.confirm[1].body, /跨公网 P2P 加密直连（Hyperswarm）/);
+  assert.equal(/wss 加密|局域网/.test(h.calls.confirm[1].body), false, 'p2p join confirm must not claim cloudflared wss / plaintext LAN');
+
+  // Plan drift detection: p2p flag participates in the host/join plan fingerprint lock.
+  const fpP2P = h.internals().planFingerprint('host', p2pPlanFor('x'));
+  const fpLan = h.internals().planFingerprint('host', { ...p2pPlanFor('x'), mode: 'lan', p2p: false, plaintext_lan: true });
+  assert.notEqual(fpP2P, fpLan, 'plan fingerprint must change when p2p flips to lan');
+  const joinP2P = h.internals().planFingerprint('join', joinPlanFor('x'));
+  const joinRelay = h.internals().planFingerprint('join', { ...joinPlanFor('x'), p2p: false, relay_origin: 'wss://x.trycloudflare.com' });
+  assert.notEqual(joinP2P, joinRelay);
+
+  // Chat card for a P2P host invite: P2P label, still no token/link/topic in history HTML.
+  h.calls.cards.length = 0;
+  const inv = await toolCall(h, 'guild_host_invite', { guild_name: 'P2P联调', mode: 'p2p' }, { callId: 'call_p2p_card' });
+  assert.equal(inv.ok, true);
+  const card = h.calls.cards.find((c) => c.callId === 'call_p2p_card');
+  assert.ok(card && card.html.includes('P2P 跨公网加密直连（Hyperswarm）'));
+  assert.equal(card.html.includes('SECRET') || card.html.includes('pt=topic'), false, 'p2p topic/token must not enter card history');
+
+  // UI entry: P2P host button wired to relayHostManaged mode p2p.
+  const mainHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'main.html'), 'utf8');
+  assert.ok(mainHtml.includes('id="relay-p2p-host-btn"'));
+  const mainUi = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'main-ui.js'), 'utf8');
+  assert.ok(mainUi.includes("requestManagedHost('p2p')") && mainUi.includes("requestManagedHost('auto')"));
+});

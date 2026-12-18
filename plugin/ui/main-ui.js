@@ -427,6 +427,7 @@
       'relay-origin-label': T.relayOriginLabel, 'relay-admin-label': T.relayAdminLabel,
       'relay-spki-label': T.relaySpkiLabel, 'relay-host-btn': T.relayHostBtn,
       'relay-managed-host-btn': T.relayManagedHostBtn || T.relayHostBtn,
+      'relay-p2p-host-btn': T.relayP2pHostBtn || T.relayManagedHostBtn || T.relayHostBtn,
       'relay-managed-stop-btn': T.relayManagedStopBtn || '',
       'relay-managed-desc': T.relayManagedDesc || '',
       'relay-mint-invite-btn': T.relayMintBtn, 'relay-join-title': T.relayJoinTitle,
@@ -2134,9 +2135,9 @@
         refreshSnapshot();
       }).catch(showError);
     });
-    if ($('relay-managed-host-btn')) $('relay-managed-host-btn').addEventListener('click', function () {
+    function requestManagedHost(mode) {
       var guildName = $('relay-managed-guild-input') ? $('relay-managed-guild-input').value.trim() : '';
-      var payload = { mode: 'auto' };
+      var payload = { mode: mode };
       if (guildName) payload.guild_name = guildName;
       U.request('relayHostManaged', payload).then(function (res) {
         if (!res || res.ok === false) { showError(new Error((res && res.message) || (res && res.errorCode) || T.actionFailed || '')); return; }
@@ -2147,7 +2148,9 @@
         else refreshSnapshot();
         if (U.showToast) U.showToast(T.saved || '');
       }).catch(showError);
-    });
+    }
+    if ($('relay-managed-host-btn')) $('relay-managed-host-btn').addEventListener('click', function () { requestManagedHost('auto'); });
+    if ($('relay-p2p-host-btn')) $('relay-p2p-host-btn').addEventListener('click', function () { requestManagedHost('p2p'); });
     function openConnectionDetails() {
       var panel = $('connection-detail-panel');
       if (!panel) return;
