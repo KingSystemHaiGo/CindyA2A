@@ -40,11 +40,15 @@ function isExecutableFile(file, platform, fsImpl = fs) {
 }
 
 function findCloudflared({ platform = process.platform, env = process.env, fsImpl = fs } = {}) {
-  const name = platform === 'win32' ? 'cloudflared.exe' : 'cloudflared';
+  const isWin = platform === 'win32';
+  const name = isWin ? 'cloudflared.exe' : 'cloudflared';
+  // Use the target platform's path rules so detection can be unit-tested for
+  // win32/macOS regardless of the machine running the tests.
+  const pathImpl = isWin ? path.win32 : path.posix;
   const pathVar = env.PATH || env.Path || '';
-  const dirs = String(pathVar).split(path.delimiter).filter(Boolean);
+  const dirs = String(pathVar).split(isWin ? ';' : ':').filter(Boolean);
   for (const dir of dirs) {
-    const cand = path.join(dir, name);
+    const cand = pathImpl.join(dir, name);
     if (isExecutableFile(cand, platform, fsImpl)) return cand;
   }
   const extras = COMMON_CLOUDFLARED_PATHS[platform] || COMMON_CLOUDFLARED_PATHS.linux;

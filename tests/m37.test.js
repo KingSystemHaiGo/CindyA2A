@@ -13,7 +13,8 @@ const { spawnWorker, wait, waitFor } = require('./worker-harness');
 
 const ROOT = path.resolve(__dirname, '..');
 const PLUGIN_DIR = path.join(ROOT, 'plugin');
-const CHROME_PATH = process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe';
+const { resolveChromePath } = require('./browser-harness');
+const CHROME_PATH = resolveChromePath();
 const TINY_PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lK3Q6wAAAABJRU5ErkJggg==';
 
 function waitHtml(fn, ms = 8000, label = 'page condition') { return waitFor(fn, ms, label); }
@@ -112,7 +113,7 @@ test('M3.7 local companions per guild: batch add, pause/resume, remove, live syn
 
 // ---------- zero-dependency Chrome DevTools Protocol harness ----------
 async function launchChrome() {
-  if (!fs.existsSync(CHROME_PATH)) throw new Error(`Chrome not found at ${CHROME_PATH}`);
+  if (!fs.existsSync(CHROME_PATH)) throw new Error(`Chrome/Chromium not found at ${CHROME_PATH}`);
   const userDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cindy-m37-chrome-'));
   const child = spawn(CHROME_PATH, [
     '--headless=new', '--disable-gpu', '--hide-scrollbars', '--no-first-run',

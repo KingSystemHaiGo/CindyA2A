@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
   <style>
     .ring { fill: none; stroke: #2b6272; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
     .core { fill: #2b6272; }

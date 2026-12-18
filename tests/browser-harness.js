@@ -8,10 +8,38 @@ const { wait, waitFor } = require('./worker-harness');
 
 const ROOT = path.resolve(__dirname, '..');
 const PLUGIN_DIR = path.join(ROOT, 'plugin');
-const CHROME_PATH = process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe';
+function chromeCandidates(platform = process.platform) {
+  const envPath = process.env.CHROME_PATH;
+  const common = [];
+  if (platform === 'win32') {
+    common.push(
+      'C:/Program Files/Google/Chrome/Application/chrome.exe',
+      'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
+      'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+      'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
+    );
+  } else if (platform === 'darwin') {
+    common.push(
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+      '/Applications/Chromium.app/Contents/MacOS/Chromium',
+      '/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary',
+    );
+  } else {
+    common.push('/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/microsoft-edge');
+  }
+  return envPath ? [envPath, ...common] : common;
+}
+function resolveChromePath(platform = process.platform) {
+  for (const cand of chromeCandidates(platform)) {
+    if (cand && fs.existsSync(cand)) return cand;
+  }
+  return process.env.CHROME_PATH || chromeCandidates(platform)[0];
+}
+const CHROME_PATH = resolveChromePath();
 
 async function launchChrome(opts = {}) {
-  if (!fs.existsSync(CHROME_PATH)) throw new Error(`Chrome not found at ${CHROME_PATH}`);
+  if (!fs.existsSync(CHROME_PATH)) throw new Error(`Chrome/Chromium not found at ${CHROME_PATH}`);
   const userDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cindy-browser-'));
   const child = spawn(CHROME_PATH, [
     '--headless=new', '--disable-gpu', '--hide-scrollbars', '--no-first-run',
@@ -210,4 +238,4 @@ async function auditIconCentering(cdp) {
   })()`);
 }
 
-module.exports = { ROOT, PLUGIN_DIR, CHROME_PATH, launchChrome, BROWSER_BRIDGE_POLYFILL, createBridgeServer, setInput, auditIconCentering };
+module.exports = { ROOT, PLUGIN_DIR, CHROME_PATH, resolveChromePath, chromeCandidates, launchChrome, BROWSER_BRIDGE_POLYFILL, createBridgeServer, setInput, auditIconCentering };
