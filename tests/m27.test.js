@@ -357,7 +357,7 @@ test('v2.7 main.js native confirm: fail-closed branches, one-click approval payl
     ['missing-confirmed', async () => ({ ok: true }), 'E_CONFIRM_UNAVAILABLE'],
     ['busy', async () => ({ ok: false, errorCode: 'BUSY' }), 'E_CONFIRM_BUSY'],
     ['timeout-unavailable', async () => ({ ok: false, errorCode: 'UNAVAILABLE' }), 'E_CONFIRM_UNAVAILABLE'],
-    ['lifecycle', async () => ({ ok: false, errorCode: 'LIFECYCLE_INVALIDATED' }), 'E_CONFIRM_LIFECYCLE_INVALIDATED'],
+    ['lifecycle', async () => ({ ok: false, errorCode: 'LIFECYCLE_INVALIDATED' }), 'E_LIFECYCLE_INVALIDATED'],
     ['rate', async () => ({ ok: false, errorCode: 'RATE_LIMITED' }), 'E_CONFIRM_RATE_LIMITED'],
     ['throw', async () => { const e = new Error('boom'); e.code = 'INTERNAL'; throw e; }, 'E_CONFIRM_INTERNAL'],
   ];
@@ -375,7 +375,8 @@ test('v2.7 main.js native confirm: fail-closed branches, one-click approval payl
     assert.equal(r.errorCode, expectCode, name);
     assert.equal(applied, 0, `${name}: apply must not run`);
     assert.equal(h.calls.confirm.length, 1, `${name}: no retry/popup loop`);
-    if (name === 'declined') assert.equal(h.internals().pendingApprovals().length, 0, 'user cancel is not queued');
+    if (name === 'lifecycle') assert.equal(r.lifecycle_invalidated, true, `${name}: v2.8 marks lifecycle invalidation explicitly`);
+    if (name === 'declined' || name === 'lifecycle') assert.equal(h.internals().pendingApprovals().length, 0, `${name}: cancel / lifecycle invalidation is never queued`);
     else assert.equal(h.internals().pendingApprovals().length, 1, `${name}: unavailable confirmation goes to pending light queue`);
   }
 

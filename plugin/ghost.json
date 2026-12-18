@@ -94,7 +94,8 @@
     "title": "伙伴公会",
     "icon": "globe",
     "preferredIcon": "workflow",
-    "html": "main.html"
+    "html": "main.html",
+    "navIcon": "assets/nav.svg"
   },
   "panel": {
     "title": "公会状态",
@@ -668,13 +669,19 @@
   "agent": {
     "companions": true,
     "tasks": true,
-    "targets": true
+    "targets": true,
+    "hostTools": [
+      "discovery"
+    ]
   },
   "imEntrance": true,
   "imEntranceMetadata": {
     "name": "伙伴公会"
   },
   "confirm": true,
+  "card": {
+    "externalLinks": true
+  },
   "manual": {
     "items": [
       {

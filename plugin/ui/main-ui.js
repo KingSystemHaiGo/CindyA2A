@@ -5,7 +5,7 @@
   var zh = U.isZh();
   var TEXT = window.GuildText;
   var T = TEXT[zh ? 'zh' : 'en'];
-  var state = { snapshot: null, routine: {}, companions: null, targets: null };
+  var state = { snapshot: null, routine: {}, companions: null, targets: null, host_devices: null };
   var artifactSelection = { familyId: null, artifactId: null, userPicked: false, compare: false };
   var trackFilter = 'substantive';
   var trackExpanded = false;
@@ -1386,6 +1386,144 @@
       ]));
     });
   }
+  function interactionKindLabel(kind) {
+    if (kind === 'question') return zh ? '等你回答' : 'Waiting for an answer';
+    if (kind === 'permission') return zh ? '等你允许工具' : 'Waiting for tool approval';
+    if (kind === 'plan') return zh ? '等你审阅计划' : 'Waiting for plan review';
+    return zh ? '等你确认' : 'Waiting for you';
+  }
+  function openCompanionInteraction(companionId, ref) {
+    var payload = { companionId: companionId };
+    if (ref) payload.interactionRef = ref;
+    return U.request('companions/open', payload).catch(showError);
+  }
+  function finishInteractionAnswer() {
+    if (U.showToast) U.showToast(zh ? '已提交' : 'Submitted');
+    U.request('companions/refresh', {}).then(function () { return refreshSnapshot(); }).catch(function () {});
+  }
+  function renderInteractionForm(detail, acts, companionId, ref, interaction) {
+    clear(detail); clear(acts);
+    detail.classList.remove('hidden');
+    if (!interaction || typeof interaction !== 'object') {
+      acts.appendChild(el('button', { className: 'secondary-btn', text: zh ? '去 Cindy 处理' : 'Handle in Cindy', onClick: function () { openCompanionInteraction(companionId, ref); } }));
+      return;
+    }
+    var kind = interaction.kind;
+    if (kind === 'question') {
+      var questions = Array.isArray(interaction.questions) ? interaction.questions : [];
+      var inputs = [];
+      questions.slice(0, 4).forEach(function (q) {
+        var qBox = el('div', { className: 'interaction-question' });
+        if (q.header) qBox.appendChild(el('div', { className: 'interaction-qhead', text: String(q.header) }));
+        qBox.appendChild(el('div', { className: 'interaction-qtext', text: String(q.question || '') }));
+        var picked = [];
+        var optWrap = el('div', { className: 'interaction-options' });
+        (Array.isArray(q.options) ? q.options : []).slice(0, 8).forEach(function (o) {
+          var btn = el('button', { className: 'chip-btn', text: String(o.label || ''), 'aria-pressed': 'false', title: o.description || '' });
+          btn.addEventListener('click', function () {
+            if (q.multiSelect) {
+              var at = picked.indexOf(o.label);
+              if (at >= 0) picked.splice(at, 1); else picked.push(o.label);
+              btn.setAttribute('aria-pressed', picked.indexOf(o.label) >= 0 ? 'true' : 'false');
+            } else {
+              picked = picked.length && picked[0] === o.label ? [] : [o.label];
+              Array.prototype.forEach.call(optWrap.children, function (c) { c.setAttribute('aria-pressed', c === btn && picked.length ? 'true' : 'false'); });
+            }
+          });
+          optWrap.appendChild(btn);
+        });
+        if (optWrap.children.length) qBox.appendChild(optWrap);
+        var free = el('textarea', { className: 'interaction-input', rows: '2', placeholder: zh ? '补充回答（可选）' : 'Your answer (optional)' });
+        qBox.appendChild(free);
+        inputs.push({ picked: function () { return picked.slice(); }, free: free });
+        detail.appendChild(qBox);
+      });
+      acts.appendChild(el('button', { className: 'primary-btn', text: zh ? '提交回答' : 'Send answer', onClick: function () {
+        var answers = inputs.map(function (x) { var text = (x.free.value || '').trim(); var one = { choices: x.picked() }; if (text) one.text = text; return one; });
+        if (!answers.length || answers.some(function (a) { return !a.choices.length && !a.text; })) {
+          if (U.showToast) U.showToast(zh ? '先选择或填写回答' : 'Choose or type an answer first');
+          return;
+        }
+        U.request('companions/answer', { companionId: companionId, interactionRef: ref, answer: { kind: 'question', answers: answers } })
+          .then(function () { finishInteractionAnswer(); }).catch(showError);
+      } }));
+      acts.appendChild(el('button', { className: 'secondary-btn', text: zh ? '去 Cindy 处理' : 'Open in Cindy', onClick: function () { openCompanionInteraction(companionId, ref); } }));
+      return;
+    }
+    if (kind === 'permission' || kind === 'plan') {
+      var body = el('pre', { className: 'interaction-preview', text: String(kind === 'plan' ? (interaction.plan || '') : (interaction.preview || '')).slice(0, 1200) });
+      detail.appendChild(body);
+      // Host contract: allowHere=false or other can only be handled in Cindy itself.
+      if (interaction.allowHere !== true) {
+        acts.appendChild(el('button', { className: 'primary-btn', text: zh ? '去 Cindy 里允许' : 'Allow in Cindy', onClick: function () { openCompanionInteraction(companionId, ref); } }));
+        acts.appendChild(el('button', { className: 'secondary-btn', text: zh ? '拒绝' : 'Deny', onClick: function () {
+          U.request('companions/answer', { companionId: companionId, interactionRef: ref, answer: { kind: kind, decision: 'deny' } })
+            .then(function () { finishInteractionAnswer(); }).catch(showError);
+        } }));
+        return;
+      }
+      var feedback = el('textarea', { className: 'interaction-input', rows: '2', placeholder: zh ? '修改意见（拒绝计划时可选）' : 'Feedback (optional when denying a plan)' });
+      if (kind === 'plan') detail.appendChild(feedback);
+      // The allow button asks the host to show its own native confirmation; we never draw a second dialog.
+      acts.appendChild(el('button', { className: 'primary-btn', text: zh ? '允许' : 'Allow', onClick: function () {
+        U.request('companions/answer', { companionId: companionId, interactionRef: ref, answer: { kind: kind, decision: 'allow' } })
+          .then(function (res) {
+            if (res && res.answered) finishInteractionAnswer();
+            else if (U.showToast) U.showToast(zh ? '已取消，未允许' : 'Cancelled; nothing allowed');
+          }).catch(showError);
+      } }));
+      acts.appendChild(el('button', { className: 'secondary-btn', text: zh ? '拒绝' : 'Deny', onClick: function () {
+        var ans = { kind: kind, decision: 'deny' };
+        var fb = (feedback.value || '').trim();
+        if (fb) ans.feedback = fb;
+        U.request('companions/answer', { companionId: companionId, interactionRef: ref, answer: ans })
+          .then(function () { finishInteractionAnswer(); }).catch(showError);
+      } }));
+      acts.appendChild(el('button', { className: 'secondary-btn', text: zh ? '去 Cindy 处理' : 'Open in Cindy', onClick: function () { openCompanionInteraction(companionId, ref); } }));
+      return;
+    }
+    acts.appendChild(el('button', { className: 'secondary-btn', text: zh ? '去 Cindy 处理' : 'Handle in Cindy', onClick: function () { openCompanionInteraction(companionId, ref); } }));
+  }
+  function renderCompanionInteractions(comp) {
+    var list = comp && Array.isArray(comp.interactions) ? comp.interactions : [];
+    if (!list.length) return null;
+    var wrap = el('div', { className: 'interaction-list' });
+    list.slice(0, 6).forEach(function (it) {
+      if (!it || typeof it.ref !== 'string' || !it.ref) return;
+      var box = el('div', { className: 'interaction-item', 'data-kind': String(it.kind || 'other') });
+      box.appendChild(el('div', { className: 'interaction-head', text: interactionKindLabel(it.kind) + (it.title ? (' · ' + plainText(it.title)) : '') }));
+      var detail = el('div', { className: 'interaction-detail hidden' });
+      var acts = el('div', { className: 'interaction-actions' });
+      box.appendChild(detail); box.appendChild(acts);
+      if (it.kind === 'other') {
+        acts.appendChild(el('button', { className: 'secondary-btn', text: zh ? '去 Cindy 处理' : 'Handle in Cindy', onClick: function () { openCompanionInteraction(comp.id, it.ref); } }));
+      } else {
+        acts.appendChild(el('button', { className: 'secondary-btn', text: zh ? '查看并处理' : 'Review', onClick: function () {
+          U.request('companions/interaction', { companionId: comp.id, interactionRef: it.ref }).then(function (res) {
+            renderInteractionForm(detail, acts, comp.id, it.ref, res && res.interaction);
+          }).catch(function () { openCompanionInteraction(comp.id, it.ref); });
+        } }));
+      }
+      wrap.appendChild(box);
+    });
+    return wrap.children.length ? wrap : null;
+  }
+  function renderHostDevicesSummary() {
+    var node = $('host-devices-summary');
+    if (!node) return;
+    var hd = state.host_devices;
+    if (!hd || hd.available !== true || !Array.isArray(hd.devices) || !hd.devices.length) {
+      node.classList.add('hidden'); node.textContent = '';
+      return;
+    }
+    var parts = hd.devices.map(function (d) {
+      var nm = d.local ? (zh ? '本机' : 'This device') : (d.deviceName || (zh ? '其他电脑' : 'Other device'));
+      var st = d.online === false ? (zh ? '离线' : 'offline') : (d.available === false && d.unavailableReason === 'REMOTE_DISABLED' ? (zh ? '在线·未开启远控' : 'online · remote off') : (zh ? '在线' : 'online'));
+      return nm + '（' + st + '）';
+    });
+    node.textContent = (zh ? '同账号电脑：' : 'Same-account devices: ') + parts.join(' · ') + (hd.partial || hd.stale ? (zh ? '（结果可能不完整）' : ' (may be incomplete)') : '');
+    node.classList.remove('hidden');
+  }
   function memberGroupFor(m, profile, comp) {
     if (m.local_companion) {
       if (m.paused || m.status === 'afk') return 'away';
@@ -1417,11 +1555,17 @@
       var statusText = m.wrong_device ? (T.wrongDeviceTag || T.offlineStatus || '') : (m.device_unverified ? (T.deviceUnverifiedLabel || T.offlineStatus || '') : (m.paused ? (T.pausedStatus || '') : (m.online === false ? (T.offlineStatus || '') : (m.local_companion ? compStatusText(comp || m) : (m.status === 'afk' ? T.away : T.online)))));
       var memberDev = m.local_companion ? (m.wrong_device ? (m.device_label || null) : (m.device_unverified ? null : (T.deviceLocal || '本机'))) : (m.device_label || p.device_label || null);
       var memberDevText = memberDev ? (' · ' + memberDev + ((p.platform || m.platform) && !m.local_companion ? (' · ' + (p.platform || m.platform)) : '')) : '';
-      row.appendChild(el('div', { className: 'member-text' }, [
+      var textCol = el('div', { className: 'member-text' }, [
         el('strong', { text: displayName }),
         el('span', { text: desc }),
         el('span', { className: 'member-status-line', text: (T.rolePeer || roleLabel('member')) + ' · ' + statusText + memberDevText })
-      ]));
+      ]);
+      // Background companion waiting for the owner (question / permission / plan): answer in place, never dead-silent.
+      if (!m.local_companion && comp) {
+        var inter = renderCompanionInteractions(comp);
+        if (inter) textCol.appendChild(inter);
+      }
+      row.appendChild(textCol);
       if (m.local_companion) {
         var actions = el('div', { className: 'member-actions' });
         var pauseBtn = el('button', {
@@ -1455,6 +1599,7 @@
       notice.classList.remove('hidden');
       setText('companions-notice-text', cstate.reason === 'unsupported' ? T.settingsCompanionUnsupported : T.settingsCompanionDenied);
     } else notice.classList.add('hidden');
+    renderHostDevicesSummary();
   }
   function renderAll() {
     var snap = state.snapshot;
@@ -1486,6 +1631,7 @@
     if (msg.routine) state.routine = msg.routine;
     if (msg.companions !== undefined) state.companions = msg.companions;
     if (msg.targets !== undefined) state.targets = msg.targets;
+    if (msg.host_devices !== undefined) state.host_devices = msg.host_devices;
     var qs = msg.snapshot.quests || [];
     if (!selectedQuestId || !qs.some(function (q) { return q.quest_id === selectedQuestId; })) {
       var preferred = qs.find(function (q) { return q.phase === 'active'; }) || qs.find(function (q) { return q.phase === 'awaiting_human'; }) || qs[0];
