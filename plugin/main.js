@@ -22,6 +22,18 @@
     guild_join_invite: 'tool/guild_join_invite'
   };
   var MANAGED_CONFIRM_TOOLS = { guild_host_invite: true, guild_join_invite: true };
+  // Tools that render a structured chat card (card capability). Secrets never go into card HTML.
+  var CARD_TOOLS = { guild_post: true, guild_propose_adopt: true, guild_host_invite: true };
+  var HEARTBEAT_RECONCILE_MS = 30000;
+  var CARD_ACTION_TTL_MS = 30 * 60 * 1000;
+  var issuedCardActions = new Map();
+  var heartbeatReconcileTimer = null;
+  var LIFECYCLE_INVALIDATED = 'LIFECYCLE_INVALIDATED';
+  var localeState = { lang: 'en', raw: null };
+  var hostDevicesState = {
+    available: false, reason: 'unavailable', devices: [],
+    crossDeviceAvailable: false, stale: false, partial: false, observedAt: null
+  };
   var confirmPendingQueue = [];
   var ROUTINE_TYPES = [
     'quest.created', 'round.advanced', 'ask.peer',
@@ -133,6 +145,138 @@
   function parseErrCode(message, fallback) {
     var m = /^(E_[A-Z0-9_]+)/.exec(String(message || ''));
     return m ? m[1] : fallback;
+  }
+
+  // ---- Pure helpers: HTML escaping / locale / host identity ----
+  function escHtml(v) {
+    return String(v == null ? '' : v)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+  function clampStr(v, max) {
+    var s = String(v == null ? '' : v);
+    return s.length > max ? (s.slice(0, max) + '…') : s;
+  }
+  function normalizeUiLocale(ctx) {
+    var raw = ctx && typeof ctx === 'object' ? (ctx.uiLocale || ctx.locale) : null;
+    var s = String(raw || '').toLowerCase();
+    if (s.indexOf('zh') === 0) return 'zh-CN';
+    // Bundled resources are zh-CN / en only; every other host locale falls back to English.
+    return 'en';
+  }
+  function applyAppContext(ctx) {
+    var lang = normalizeUiLocale(ctx);
+    var raw = (ctx && typeof ctx === 'object' && (ctx.uiLocale || ctx.locale)) || null;
+    var changed = (lang !== localeState.lang) || (raw !== localeState.raw);
+    localeState = { lang: lang, raw: raw };
+    if (changed) {
+      try { broadcast({ type: 'locale', lang: lang, locale: raw }); } catch (e) { /* ignore */ }
+    }
+    return localeState;
+  }
+  async function refreshAppLocale() {
+    try {
+      if (typeof cindy === 'undefined' || !cindy || typeof cindy.request !== 'function') return localeState;
+      var r = await cindy.request({ kind: 'app-context' });
+      var ctx = r && typeof r === 'object' ? (r.context || r) : null;
+      if (ctx && typeof ctx === 'object') applyAppContext(ctx);
+    } catch (e) { /* old host without app-context: keep safe fallback */ }
+    return localeState;
+  }
+  function normalizeHostDevices(res) {
+    var data = res;
+    if (typeof data === 'string') { try { data = JSON.parse(data); } catch (e) { data = null; } }
+    if (data && !Array.isArray(data) && Array.isArray(data.content)) {
+      var textItem = null;
+      for (var i = 0; i < data.content.length; i++) {
+        if (data.content[i] && data.content[i].type === 'text') { textItem = data.content[i]; break; }
+      }
+      if (textItem) { try { data = JSON.parse(String(textItem.text || '')); } catch (e) { data = null; } }
+    }
+    if (!data) return null;
+    var rawDevices = null;
+    if (Array.isArray(data)) rawDevices = data;
+    else if (typeof data === 'object') rawDevices = Array.isArray(data.devices) ? data.devices : (Array.isArray(data.items) ? data.items : null);
+    if (!rawDevices) return null;
+    var devices = [];
+    for (var j = 0; j < rawDevices.length; j++) {
+      var d = rawDevices[j];
+      if (!d || typeof d !== 'object') continue;
+      var id = typeof d.deviceId === 'string' ? d.deviceId : (typeof d.id === 'string' ? d.id : null);
+      if (!id) continue;
+      devices.push({
+        deviceId: id.slice(0, 128),
+        deviceName: (typeof d.deviceName === 'string' && d.deviceName) ? d.deviceName.slice(0, 80) : null,
+        local: d.local === true || id === 'local',
+        online: d.online !== false,
+        available: d.available === true,
+        unavailableReason: typeof d.unavailableReason === 'string' ? d.unavailableReason.slice(0, 64) : null
+      });
+    }
+    return {
+      devices: devices,
+      crossDeviceAvailable: !Array.isArray(data) && data.crossDeviceAvailable === true,
+      stale: !Array.isArray(data) && data.stale === true,
+      partial: !Array.isArray(data) && data.partial === true
+    };
+  }
+  function publicHostDevices() {
+    return {
+      available: hostDevicesState.available === true,
+      reason: hostDevicesState.reason || null,
+      crossDeviceAvailable: hostDevicesState.crossDeviceAvailable === true,
+      stale: hostDevicesState.stale === true,
+      partial: hostDevicesState.partial === true,
+      observedAt: hostDevicesState.observedAt || null,
+      devices: (hostDevicesState.devices || []).map(function (d) {
+        return { deviceId: d.deviceId, deviceName: d.deviceName, local: d.local === true, online: d.online !== false, available: d.available === true, unavailableReason: d.unavailableReason || null };
+      })
+    };
+  }
+  // Old hosts have no discovery capability: degrade silently to unsupported.
+  async function probeHostDevices() {
+    if (typeof cindy === 'undefined' || !cindy || !cindy.host || typeof cindy.host.call !== 'function') {
+      hostDevicesState = { available: false, reason: 'unsupported', devices: [], crossDeviceAvailable: false, stale: false, partial: false, observedAt: Date.now() };
+      return hostDevicesState;
+    }
+    try {
+      var res = await cindy.host.call('cindy_helper', 'host_devices', {});
+      var norm = normalizeHostDevices(res);
+      if (!norm) throw Object.assign(new Error('E_HOST_DEVICES_MALFORMED'), { code: 'E_HOST_DEVICES_MALFORMED' });
+      hostDevicesState = {
+        available: true, reason: null, devices: norm.devices,
+        crossDeviceAvailable: norm.crossDeviceAvailable, stale: norm.stale, partial: norm.partial,
+        observedAt: Date.now()
+      };
+    } catch (e) {
+      var code = (e && e.code) || parseErrCode(e && e.message, 'unavailable');
+      hostDevicesState = { available: false, reason: String(code || 'unavailable'), devices: [], crossDeviceAvailable: false, stale: false, partial: false, observedAt: Date.now() };
+    }
+    return hostDevicesState;
+  }
+  function findDiscoveredDevice(deviceName) {
+    if (!hostDevicesState.available || !Array.isArray(hostDevicesState.devices)) return null;
+    var name = typeof deviceName === 'string' && deviceName ? deviceName.toLowerCase() : null;
+    if (name) {
+      for (var i = 0; i < hostDevicesState.devices.length; i++) {
+        var d = hostDevicesState.devices[i];
+        if (d && !d.local && d.deviceName && d.deviceName.toLowerCase() === name) return d;
+      }
+      return null;
+    }
+    // No device name on the companion: only map when there is exactly one remote device.
+    var remotes = hostDevicesState.devices.filter(function (x) { return x && !x.local; });
+    return remotes.length === 1 ? remotes[0] : null;
+  }
+  function lifecycleInvalidatedResult() {
+    return {
+      ok: false, errorCode: 'E_LIFECYCLE_INVALIDATED', lifecycle_invalidated: true,
+      message: '插件已停用或更新，本次确认作废，可重新发起。'
+    };
+  }
+  function isLifecycleCode(code) {
+    var c = String(code || '');
+    return c === LIFECYCLE_INVALIDATED || c === 'E_LIFECYCLE_INVALIDATED';
   }
   var mainDiagRing = [];
   function diagLog(component, event, fields) {
@@ -285,6 +429,7 @@
         kind: 'host',
         guild_name: plan.guild_name || '',
         mode: plan.mode || '',
+        p2p: !!plan.p2p,
         ttl_ms: plan.ttl_ms || 0,
         plaintext_lan: !!plan.plaintext_lan,
         relay_origin: plan.relay_origin || '',
@@ -299,6 +444,7 @@
       relay_origin: plan.relay_origin || '',
       host_fingerprint: plan.host_fingerprint || '',
       encrypted: !!plan.encrypted,
+      p2p: !!plan.p2p,
       plaintext_lan: !!plan.plaintext_lan,
       spki_fingerprint: plan.spki_fingerprint || null,
       companion: plan.companion ? String(plan.companion.id || plan.companion.companion_id || plan.companion.name || '') : null,
@@ -309,7 +455,8 @@
     var names = (plan.companions || []).map(function (c) { return sanitizeConfirmLabel(c.name, 24); }).filter(Boolean);
     var modeLabel = plan.mode === 'custom'
       ? (plan.plaintext_lan ? '自定义中继 ws 明文' : '自定义中继 wss 加密')
-      : (plan.mode === 'tunnel' ? 'wss 隧道' : 'ws 局域网明文');
+      : (plan.p2p || plan.mode === 'p2p' ? 'P2P 跨公网加密直连'
+        : (plan.mode === 'tunnel' ? 'wss 隧道' : 'ws 局域网明文'));
     return sanitizeConfirmLabel('开启联机：' + plan.guild_name + '（' + modeLabel +
       '；放行 ' + (names.length ? names.join('、') : '无') + '）', 200);
   }
@@ -323,6 +470,8 @@
     if (plan.mode === 'custom') {
       modeText = (plan.plaintext_lan ? '自定义中继 ws:// 明文' : '自定义中继 wss:// 加密') +
         (plan.relay_origin ? ('（' + sanitizeConfirmLabel(plan.relay_origin, 80) + '）') : '');
+    } else if (plan.p2p || plan.mode === 'p2p') {
+      modeText = '跨公网 P2P 加密直连（Hyperswarm，打洞失败时会明确报错，不会降级为明文）';
     } else {
       modeText = plan.mode === 'tunnel' ? 'wss:// 公网隧道（cloudflared 自动）' : 'ws:// 局域网明文';
     }
@@ -335,11 +484,13 @@
       throw Object.assign(new Error('E_HOST_FINGERPRINT_MISSING: 邀请缺少有效房主指纹'), { code: 'E_HOST_FINGERPRINT_MISSING' });
     }
     var hostPart = '房主指纹 ' + sanitizeConfirmLabel(plan.host_fingerprint_short, 16);
-    var secPart = plan.encrypted ? 'wss 加密' : 'ws 明文（局域网）';
+    var isP2P = plan.p2p === true;
+    var secPart = isP2P ? '跨公网 P2P 加密直连（Hyperswarm）' : (plan.encrypted ? 'wss 加密' : 'ws 明文（局域网）');
+    var relayPart = isP2P ? '' : (' · 中继 ' + sanitizeConfirmLabel(plan.relay_host, 60));
     var needsRelease = plan.requires_companion_release !== false;
     return comp
-      ? ((needsRelease ? '允许本机伙伴「' : '本机伙伴「') + sanitizeConfirmLabel(comp.name, 32) + '」' + (needsRelease ? '外出，并' : '已放行；') + '加入跨机公会「' + sanitizeConfirmLabel(plan.guild_name, 40) + '」？（' + hostPart + ' · 中继 ' + sanitizeConfirmLabel(plan.relay_host, 60) + ' · ' + secPart + '）')
-      : ('加入跨机公会「' + sanitizeConfirmLabel(plan.guild_name, 40) + '」？（' + hostPart + ' · 中继 ' + sanitizeConfirmLabel(plan.relay_host, 60) + ' · ' + secPart + '）');
+      ? ((needsRelease ? '允许本机伙伴「' : '本机伙伴「') + sanitizeConfirmLabel(comp.name, 32) + '」' + (needsRelease ? '外出，并' : '已放行；') + '加入跨机公会「' + sanitizeConfirmLabel(plan.guild_name, 40) + '」？（' + hostPart + relayPart + ' · ' + secPart + '）')
+      : ('加入跨机公会「' + sanitizeConfirmLabel(plan.guild_name, 40) + '」？（' + hostPart + relayPart + ' · ' + secPart + '）');
   }
   function hostApplyArgs(plan, args) {
     var apply = {};
@@ -359,6 +510,8 @@
     var c = await nativeConfirm(hostConfirmBody(plan), { confirmText: '开启联机', cancelText: '暂不' });
     if (!c.confirmed) {
       if (c.declined) return { ok: false, declined: true, errorCode: 'E_CONFIRM_DECLINED', message: '用户已取消，未开启联机。' };
+      // Plugin disabled/updated mid-confirm: this is NOT a refusal and must never enter the pending queue or retry.
+      if (isLifecycleCode(c.errorCode)) return lifecycleInvalidatedResult();
       recordConfirmFallback('host', hostSummary(plan), c.errorCode, { plan_args: args, plan_fingerprint: planFingerprint('host', plan) });
       return { ok: false, errorCode: 'E_CONFIRM_' + String(c.errorCode || 'UNAVAILABLE').toUpperCase(), message: '未能完成本机确认（' + (c.errorCode || 'UNAVAILABLE') + '），已停止，未做任何更改；可在主界面「待审批」中一键批准或拒绝。' };
     }
@@ -371,6 +524,7 @@
     var c = await nativeConfirm(joinConfirmBody(plan), { confirmText: '允许并加入', cancelText: '暂不' });
     if (!c.confirmed) {
       if (c.declined) return { ok: false, declined: true, errorCode: 'E_CONFIRM_DECLINED', message: '用户已取消，未加入公会。' };
+      if (isLifecycleCode(c.errorCode)) return lifecycleInvalidatedResult();
       recordConfirmFallback('join', joinSummary(plan), c.errorCode, { raw_args: args, plan_fingerprint: planFingerprint('join', plan), host_ctx: hostCtx || null });
       return { ok: false, errorCode: 'E_CONFIRM_' + String(c.errorCode || 'UNAVAILABLE').toUpperCase(), message: '未能完成本机确认（' + (c.errorCode || 'UNAVAILABLE') + '），已停止，未做任何更改；可在主界面「待审批」中一键批准或拒绝。' };
     }
@@ -387,6 +541,7 @@
     var c = await nativeConfirm(body, { confirmText: '生成邀请', cancelText: '暂不' });
     if (!c.confirmed) {
       if (c.declined) return { ok: false, declined: true, errorCode: 'E_CONFIRM_DECLINED', message: '用户已取消，未生成邀请。' };
+      if (isLifecycleCode(c.errorCode)) return lifecycleInvalidatedResult();
       return { ok: false, errorCode: 'E_CONFIRM_' + String(c.errorCode || 'UNAVAILABLE').toUpperCase(), message: '未能完成本机确认（' + (c.errorCode || 'UNAVAILABLE') + '），已停止，未做任何更改。' };
     }
     var mip = { adminToken: adminToken, origin: origin };
@@ -436,12 +591,23 @@
         scheduleBroadcast();
         return Object.assign({ approved: true }, result);
       }
+      // Plugin instance stopped/updated while the queued approval was being applied: drop it quietly.
+      if (result && (result.lifecycle_invalidated || isLifecycleCode(result.errorCode))) {
+        rec.status = 'invalidated'; rec.resolved_at = Date.now(); rec.error_code = null; rec.last_error = 'LIFECYCLE_INVALIDATED';
+        scheduleBroadcast();
+        return lifecycleInvalidatedResult();
+      }
       rec.status = 'pending';
       rec.error_code = (result && result.errorCode) || 'E_APPROVAL_FAILED';
       rec.last_error = (result && result.message) || rec.error_code;
       scheduleBroadcast();
       return result || { ok: false, errorCode: 'E_APPROVAL_FAILED', message: rec.last_error };
     } catch (e) {
+      if (isLifecycleCode((e && e.code) || parseErrCode(e && e.message, ''))) {
+        rec.status = 'invalidated'; rec.resolved_at = Date.now(); rec.error_code = null; rec.last_error = 'LIFECYCLE_INVALIDATED';
+        scheduleBroadcast();
+        return lifecycleInvalidatedResult();
+      }
       rec.status = 'pending';
       rec.error_code = (e && e.code) || 'E_APPROVAL_FAILED';
       rec.last_error = (e && e.message) || String(e);
@@ -502,7 +668,7 @@
       detectTargets();
       reconcileActiveCompanions(snapshot);
       snapshot.pending_approvals = publicPendingApprovals();
-      broadcast({ type: 'state', snapshot: snapshot, routine: routineStatus, companions: companionState, targets: targetState, pending_approvals: snapshot.pending_approvals });
+      broadcast({ type: 'state', snapshot: snapshot, routine: routineStatus, companions: companionState, targets: targetState, pending_approvals: snapshot.pending_approvals, ui_locale: localeState.lang, host_devices: publicHostDevices() });
       await syncBadge(snapshot);
     } catch (e) {
       broadcast({ type: 'worker-error', message: e.message });
@@ -559,6 +725,15 @@
     var hasBool = safeHome && typeof safeHome.isSelf === 'boolean';
     if (hasBool) {
       if (safeHome.isSelf === false) {
+        // Discovery (host_devices) only refines display/online state; it never changes trust or locality.
+        var discovered = findDiscoveredDevice(safeHome.deviceName);
+        if (discovered) {
+          safeHome.online = discovered.online === true;
+          safeHome.available = discovered.available === true;
+          safeHome.deviceId = discovered.deviceId;
+          if (discovered.unavailableReason) safeHome.unavailableReason = discovered.unavailableReason;
+          if (!safeHome.deviceName && discovered.deviceName) safeHome.deviceName = discovered.deviceName;
+        }
         return { home: safeHome, locality: 'remote', locality_source: 'home', targets_warn: false };
       }
       var warn = !!(probe && probe.ok && probe.ids.indexOf(c.id) < 0);
@@ -1292,6 +1467,10 @@
     try {
       var res = await cindy.companions.list();
       var raw = (res && Array.isArray(res.companions)) ? res.companions : [];
+      // Refresh same-account device discovery at most every 30s; old hosts degrade silently.
+      if (cindy.host && typeof cindy.host.call === 'function' && (!hostDevicesState.observedAt || Date.now() - hostDevicesState.observedAt > 30000)) {
+        await probeHostDevices();
+      }
       var probe = {
         ok: targetState.targets_probe_ok === true,
         ids: Array.isArray(targetState.targets_local_ids) ? targetState.targets_local_ids : []
@@ -1372,6 +1551,17 @@
 
   function onCompanionsChanged(msg) {
     if (!companionState.subscriptionId || msg.subscriptionId !== companionState.subscriptionId) return;
+    if (msg.reason === 'heartbeat') {
+      // Pure heartbeat (new host): coalesce into one delayed reconciliation instead of re-listing every 5s.
+      if (heartbeatReconcileTimer) return;
+      heartbeatReconcileTimer = setTimeout(function () {
+        heartbeatReconcileTimer = null;
+        refreshCompanions();
+      }, HEARTBEAT_RECONCILE_MS);
+      return;
+    }
+    // Real change (or old host without reason field): cancel delayed reconcile and refresh immediately.
+    if (heartbeatReconcileTimer) { clearTimeout(heartbeatReconcileTimer); heartbeatReconcileTimer = null; }
     if (companionRefreshTimer) return;
     companionRefreshTimer = setTimeout(function () {
       companionRefreshTimer = null;
@@ -1430,6 +1620,135 @@
     setTimeout(function () { deliverRoutineEvent(event).catch(function () {}); }, 40);
   }
 
+  // ---- Structured chat cards (card capability; pure HTML+CSS, host owns all clicks) ----
+  var CARD_POST_KINDS = {
+    start: '发起协作', proposal: '新建议', synthesis: '收敛方案', pass: '无新信息', need_human: '等待你拍板'
+  };
+  function registerCardAction(action, meta) {
+    var now = Date.now();
+    issuedCardActions.forEach(function (rec, key) {
+      if (!rec || rec.expires_at < now) issuedCardActions.delete(key);
+    });
+    var id = 'ca:' + randomHex(5);
+    var rec = { action: String(action), expires_at: now + CARD_ACTION_TTL_MS };
+    for (var k in meta) if (Object.prototype.hasOwnProperty.call(meta, k)) rec[k] = meta[k];
+    issuedCardActions.set(id, rec);
+    return id;
+  }
+  function sendCardUpdate(callId, html, height, state) {
+    if (typeof callId !== 'string' || !callId || callId.length > 128) return false;
+    if (typeof html !== 'string' || !html || html.length > 32000) return false;
+    var msg = { type: 'card-update', callId: callId, v: 2, html: html, height: Math.max(1, Math.min(900, Math.round(Number(height) || 140))) };
+    if (state === 'working' || state === 'done') msg.state = state;
+    try { cindy.send(msg); return true; } catch (e) { return false; }
+  }
+  function cardTaskLink(sessionId) {
+    // Trusted host session id only (validated token shape); host turns cindy:// links into native navigation.
+    if (typeof sessionId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(sessionId)) return '';
+    return '<div style="margin-top:8px;font-size:12px"><a href="cindy://session/' + escHtml(sessionId) + '" style="color:inherit;text-decoration:underline">打开协作任务</a></div>';
+  }
+  function cardFrame(inner) {
+    return '<div style="padding:12px 14px;font-family:inherit;line-height:1.5">' + inner + '</div>';
+  }
+  function cardButton(label, attrs) {
+    return '<button ' + attrs + ' style="font:inherit;font-size:12px;padding:4px 10px;border-radius:999px;border:1px solid rgba(128,128,128,.45);background:transparent;color:inherit;cursor:pointer">' + escHtml(label) + '</button>';
+  }
+  // Build a card for a tool result. Partner-authored text is untrusted: always escaped, never raw HTML.
+  // guild_host_invite cards intentionally NEVER embed the invite link, token or admin token.
+  function renderToolCard(tool, args, result, meta) {
+    if (!result || typeof result !== 'object') return null;
+    args = args && typeof args === 'object' ? args : {};
+    meta = meta && typeof meta === 'object' ? meta : {};
+    var link = cardTaskLink(meta.sessionId);
+    if (tool === 'guild_post') {
+      var kind = String(result.kind || args.kind || 'start');
+      var quest = result.quest && typeof result.quest === 'object' ? result.quest : {};
+      var questId = typeof result.quest_id === 'string' ? result.quest_id : (typeof quest.quest_id === 'string' ? quest.quest_id : '');
+      var parts = [];
+      parts.push('<div style="font-weight:600;font-size:14px">伙伴公会 · ' + escHtml(CARD_POST_KINDS[kind] || '协作更新') + '</div>');
+      if (questId) parts.push('<div style="opacity:.72;font-size:12px;margin-top:2px">协作 ' + escHtml(clampStr(questId, 48)) + '</div>');
+      var said = typeof args.text === 'string' ? args.text : (typeof args.question === 'string' ? args.question : '');
+      if (said) parts.push('<div style="margin-top:6px;font-size:13px">' + escHtml(clampStr(said, 240)) + '</div>');
+      var options = (kind === 'need_human' && Array.isArray(result.options)) ? result.options.filter(function (x) { return typeof x === 'string' && x.trim(); }).slice(0, 4) : [];
+      var buttonCount = 0;
+      if (kind === 'need_human' && questId && typeof result.need_id === 'string' && options.length) {
+        var btns = [];
+        for (var i = 0; i < options.length; i++) {
+          var aid = registerCardAction('need-human-decision', { quest_id: questId, need_id: result.need_id, resolution: options[i] });
+          btns.push(cardButton(clampStr(options[i], 32), 'data-ghost-action="' + escHtml(aid) + '" data-ghost-pending-label="正在提交…"'));
+          buttonCount++;
+        }
+        parts.push('<div style="margin-top:10px;display:flex;flex-wrap:wrap;gap:6px">' + btns.join('') + '</div>');
+      }
+      if (link) parts.push(link);
+      return { html: cardFrame(parts.join('')), height: 92 + (buttonCount ? 44 : 0) };
+    }
+    if (tool === 'guild_propose_adopt') {
+      var title = (typeof args.title === 'string' && args.title) ? args.title : (typeof result.title === 'string' ? result.title : '待确认修改');
+      var proposalId = (typeof result.proposal_id === 'string' ? result.proposal_id : (typeof result.id === 'string' ? result.id : ''));
+      var diffText = typeof args.diff === 'string' ? args.diff : '';
+      var parts2 = [];
+      parts2.push('<div style="font-weight:600;font-size:14px">伙伴公会 · 待确认修改</div>');
+      parts2.push('<div style="margin-top:4px;font-size:13px">' + escHtml(clampStr(title, 160)) + '</div>');
+      if (proposalId) parts2.push('<div style="opacity:.72;font-size:12px;margin-top:2px">提案 ' + escHtml(clampStr(proposalId, 48)) + '</div>');
+      if (diffText) parts2.push('<div style="margin-top:6px;font-size:12px;opacity:.85">' + escHtml(clampStr(diffText, 200)) + '</div>');
+      parts2.push('<div style="margin-top:8px;font-size:12px;opacity:.72">采纳与写入只能在伙伴公会主界面由你亲自确认。</div>');
+      if (link) parts2.push(link);
+      return { html: cardFrame(parts2.join('')), height: 132 };
+    }
+    if (tool === 'guild_host_invite') {
+      var guildName = (typeof result.guild_name === 'string' && result.guild_name) ? result.guild_name : (typeof args.guild_name === 'string' ? args.guild_name : '联机公会');
+      var hosted = result.hosted_relay && typeof result.hosted_relay === 'object' ? result.hosted_relay : null;
+      var modeLabel = (result.p2p === true || result.mode === 'p2p')
+        ? 'P2P 跨公网加密直连（Hyperswarm）'
+        : (result.plaintext_lan === true || (hosted && hosted.plaintext_lan === true)
+          ? 'ws:// 局域网明文'
+          : ((hosted && hosted.mode === 'tunnel') || result.mode === 'tunnel' ? 'wss:// 公网隧道' : '联机中继'));
+      var fp = typeof result.host_fingerprint === 'string' ? result.host_fingerprint.slice(0, 32) : '';
+      var parts3 = [];
+      parts3.push('<div style="font-weight:600;font-size:14px">伙伴公会 · 联机已开启</div>');
+      parts3.push('<div style="margin-top:4px;font-size:13px">' + escHtml(clampStr(guildName, 60)) + ' · ' + escHtml(modeLabel) + '</div>');
+      if (fp) parts3.push('<div style="opacity:.75;font-size:12px;margin-top:2px">房主指纹 ' + escHtml(fp) + '</div>');
+      if (result.expires_at) parts3.push('<div style="opacity:.75;font-size:12px;margin-top:2px">有效期至 ' + escHtml(new Date(Number(result.expires_at)).toISOString().replace('T', ' ').slice(0, 16)) + ' UTC</div>');
+      parts3.push('<div style="margin-top:8px;font-size:12px;opacity:.72">邀请链接只在本次工具结果中返回，请从结果里安全复制；不会写进聊天卡片。</div>');
+      if (link) parts3.push(link);
+      return { html: cardFrame(parts3.join('')), height: 128 };
+    }
+    return null;
+  }
+  async function handleCardAction(msg) {
+    var clickId = (typeof msg.clickId === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(msg.clickId)) ? msg.clickId : null;
+    var callId = (typeof msg.callId === 'string' && msg.callId.length > 0 && msg.callId.length <= 128) ? msg.callId : null;
+    function ack(status, note) {
+      if (!clickId) return Promise.resolve();
+      var payload = { type: 'card-action-ack', clickId: clickId, status: status };
+      if (note) payload.note = sanitizeConfirmLabel(note, 200);
+      try { return Promise.resolve(cindy.send(payload)).catch(function () { /* ack is best effort */ }); } catch (e) { return Promise.resolve(); }
+    }
+    await ack('accepted');
+    var actionId = typeof msg.actionId === 'string' ? msg.actionId : '';
+    var rec = issuedCardActions.get(actionId);
+    if (!rec || rec.expires_at < Date.now()) {
+      issuedCardActions.delete(actionId);
+      await ack('rejected', '此操作已过期，请到伙伴公会主界面处理。');
+      return;
+    }
+    if (rec.action === 'need-human-decision') {
+      try {
+        await humanAction('human/decision', { quest_id: rec.quest_id, target: rec.need_id, resolution: rec.resolution });
+        issuedCardActions.delete(actionId);
+        if (callId) sendCardUpdate(callId, cardFrame('<div style="font-size:13px">已提交你的选择：' + escHtml(clampStr(rec.resolution, 60)) + '</div>'), 56, 'done');
+        await ack('done');
+        scheduleBroadcast();
+      } catch (e) {
+        var code = parseErrCode(e && e.message, 'E_CARD_ACTION_FAILED');
+        await ack('rejected', '未能提交：' + code);
+      }
+      return;
+    }
+    await ack('rejected', '不支持的操作。');
+  }
+
   // ---- Tool-call surface: ONLY the 7 tools, never human_* / gestures ----
   async function handleToolCall(msg) {
     var toolStarted = Date.now();
@@ -1476,6 +1795,14 @@
         result = await workerRequest(method, cleanArgs);
       }
       diagLog('tool', 'tool_route', { tool: String(msg.tool || '').slice(0, 64), ok: true, duration_ms: Math.max(0, Date.now() - toolStarted) });
+      // Structured chat card for selected tools. Sent BEFORE tool-result (host pairs card to callId).
+      if (CARD_TOOLS[msg.tool] && msg.callId) {
+        try {
+          var cardSession = (typeof msg.sessionId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(msg.sessionId)) ? msg.sessionId : null;
+          var card = renderToolCard(msg.tool, cleanArgs, result, { sessionId: cardSession });
+          if (card) sendCardUpdate(msg.callId, card.html, card.height, 'done');
+        } catch (e) { /* cards are best-effort; the JSON result still stands */ }
+      }
       cindy.send({ type: 'tool-result', callId: msg.callId, ok: true, result: result });
       scheduleBroadcast();
     } catch (e) {
@@ -1502,7 +1829,74 @@
         latestSnapshot = snap;
         detectTargets();
         snap.pending_approvals = publicPendingApprovals();
-        return { snapshot: snap, routine: routineStatus, companions: companionState, targets: targetState, pending_approvals: snap.pending_approvals };
+        return { snapshot: snap, routine: routineStatus, companions: companionState, targets: targetState, pending_approvals: snap.pending_approvals, ui_locale: localeState.lang, host_devices: publicHostDevices() };
+      }
+      case 'companions/interaction': {
+        // Host contract: read the exact pending request (already redacted by host) before answering.
+        if (!cindy.companions || typeof cindy.companions.interaction !== 'function') {
+          throw Object.assign(new Error('E_COMPANIONS_INTERACTION_UNAVAILABLE: 当前 Cindy 版本不支持查看伙伴等待项'), { code: 'E_COMPANIONS_INTERACTION_UNAVAILABLE' });
+        }
+        var ci = await cindy.companions.interaction({ companionId: String(p.companionId || ''), interactionRef: String(p.interactionRef || '') });
+        if (!ci || !ci.interaction || typeof ci.interaction !== 'object') throw Object.assign(new Error('E_INTERACTION_UNAVAILABLE: 该等待项已处理或已失效'), { code: 'E_INTERACTION_UNAVAILABLE' });
+        var it = ci.interaction;
+        var out = { interaction: { kind: String(it.kind || 'other') } };
+        if (it.kind === 'question') {
+          out.interaction.questions = (Array.isArray(it.questions) ? it.questions.slice(0, 8) : []).map(function (q) {
+            return {
+              question: String((q && q.question) || '').slice(0, 2000),
+              header: q && typeof q.header === 'string' ? q.header.slice(0, 200) : null,
+              multiSelect: !!(q && q.multiSelect === true),
+              options: (q && Array.isArray(q.options) ? q.options.slice(0, 12) : []).map(function (o) {
+                return { label: String((o && o.label) || '').slice(0, 200), description: o && typeof o.description === 'string' ? o.description.slice(0, 500) : null };
+              })
+            };
+          });
+        } else if (it.kind === 'permission') {
+          out.interaction = {
+            kind: 'permission', action: String(it.action || 'tool'), tool: String(it.tool || '').slice(0, 120),
+            subject: it.subject == null ? null : String(it.subject).slice(0, 300),
+            preview: String(it.preview || '').slice(0, 1200), allowHere: it.allowHere === true
+          };
+        } else if (it.kind === 'plan') {
+          out.interaction = { kind: 'plan', plan: String(it.plan || '').slice(0, 4000), truncated: it.truncated === true, allowHere: it.allowHere === true };
+        } else {
+          out.interaction = { kind: 'other', title: it.title == null ? null : String(it.title).slice(0, 200) };
+        }
+        return out;
+      }
+      case 'companions/answer': {
+        if (!cindy.companions || typeof cindy.companions.answer !== 'function') {
+          throw Object.assign(new Error('E_COMPANIONS_ANSWER_UNAVAILABLE: 当前 Cindy 版本不支持原地答复伙伴'), { code: 'E_COMPANIONS_ANSWER_UNAVAILABLE' });
+        }
+        var rawAns = p.answer && typeof p.answer === 'object' ? p.answer : null;
+        if (!rawAns) throw Object.assign(new Error('E_INVALID_ARGS: answer required'), { code: 'E_INVALID_ARGS' });
+        var answer = { kind: String(rawAns.kind || '') };
+        if (answer.kind === 'question') {
+          if (!Array.isArray(rawAns.answers)) throw Object.assign(new Error('E_INVALID_ARGS: answers required'), { code: 'E_INVALID_ARGS' });
+          answer.answers = rawAns.answers.slice(0, 8).map(function (a) {
+            var one = { choices: Array.isArray(a && a.choices) ? a.choices.slice(0, 8).map(function (c) { return String(c).slice(0, 200); }) : [] };
+            if (a && typeof a.text === 'string' && a.text.trim()) one.text = a.text.trim().slice(0, 2000);
+            return one;
+          });
+        } else if (answer.kind === 'permission' || answer.kind === 'plan') {
+          if (rawAns.decision !== 'allow' && rawAns.decision !== 'deny') throw Object.assign(new Error('E_INVALID_ARGS: decision must be allow or deny'), { code: 'E_INVALID_ARGS' });
+          answer.decision = rawAns.decision;
+          if (typeof rawAns.feedback === 'string' && rawAns.feedback.trim()) answer.feedback = rawAns.feedback.trim().slice(0, 2000);
+        } else {
+          throw Object.assign(new Error('E_INVALID_ARGS: unsupported answer kind'), { code: 'E_INVALID_ARGS' });
+        }
+        // Never draw our own allow dialog: allow goes through the host's own native confirmation.
+        var ansRes = await cindy.companions.answer({ companionId: String(p.companionId || ''), interactionRef: String(p.interactionRef || ''), answer: answer });
+        return { answered: !!(ansRes && ansRes.answered === true) };
+      }
+      case 'companions/open': {
+        if (!cindy.companions || typeof cindy.companions.open !== 'function') {
+          throw Object.assign(new Error('E_COMPANIONS_OPEN_UNAVAILABLE: 当前 Cindy 版本不支持打开伙伴对话'), { code: 'E_COMPANIONS_OPEN_UNAVAILABLE' });
+        }
+        var openArgs = { companionId: String(p.companionId || '') };
+        if (typeof p.interactionRef === 'string' && p.interactionRef) openArgs.interactionRef = p.interactionRef;
+        var openRes = await cindy.companions.open(openArgs);
+        return { opened: !!(openRes && openRes.opened === true) };
       }
       case 'confirmApprovals/list':
         return { ok: true, items: publicPendingApprovals() };
@@ -1775,6 +2169,8 @@
       if (!hostLoaded) await workerRequest('identity/bootstrapLocal', {});
       try { await workerRequest('relay/restore', {}); } catch (e) { /* offline ok */ }
       detectTargets();
+      refreshAppLocale().catch(function () {});
+      probeHostDevices().catch(function () {});
       probeHostCapabilities().catch(function () {});
       await refreshCompanions();
       await setupCompanionWatch();
@@ -1787,6 +2183,12 @@
 
   cindy.onHostMessage(function (msg) {
     if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'event' && msg.name === 'card-action') { handleCardAction(msg).catch(function () {}); return; }
+    if (msg.type === 'host-context-changed' || (msg.type === 'event' && msg.name === 'host-context-changed')) {
+      var ctx = msg.context && typeof msg.context === 'object' ? msg.context : null;
+      if (ctx) { applyAppContext(ctx); scheduleBroadcast(); }
+      return;
+    }
     if (msg.type === 'tool-call') { handleToolCall(msg); return; }
     if (msg.type === 'event' && msg.name === 'node-notification') {
       if (msg.method === 'state.changed') scheduleBroadcast();
@@ -1821,6 +2223,18 @@
     sanitizeConfirmLabel: sanitizeConfirmLabel,
     runManagedHost: runManagedHost,
     runManagedJoin: runManagedJoin,
+    runConfirmedMintInvite: runConfirmedMintInvite,
+    onCompanionsChanged: onCompanionsChanged,
+    handleCardAction: handleCardAction,
+    renderToolCard: renderToolCard,
+    probeHostDevices: probeHostDevices,
+    normalizeHostDevices: normalizeHostDevices,
+    hostDevicesState: function () { return publicHostDevices(); },
+    normalizeUiLocale: normalizeUiLocale,
+    applyAppContext: applyAppContext,
+    localeState: function () { return localeState; },
+    escapedCardActionCount: function () { return issuedCardActions.size; },
+    HEARTBEAT_RECONCILE_MS: HEARTBEAT_RECONCILE_MS,
     approvePendingApproval: approvePendingApproval,
     rejectPendingApproval: rejectPendingApproval,
     publicPendingApprovals: publicPendingApprovals,

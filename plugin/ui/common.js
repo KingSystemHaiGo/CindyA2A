@@ -12,9 +12,55 @@
   var bus = null;
   try { bus = new BroadcastChannel(CHANNEL); } catch (e) { bus = null; }
 
+  var PAGE_LANG_AT_LOAD = document.documentElement.lang || 'en';
+  var currentLang = PAGE_LANG_AT_LOAD;
+  var localeResolved = false;
+
+  // Host contract: uiLocale ?? locale is the only source of truth (no browser-language guess).
+  // Bundled resources are zh-CN / en only; any other locale falls back to English.
+  function resolveHostLang(raw) {
+    var s = String(raw == null ? '' : raw).toLowerCase();
+    if (s.indexOf('zh') === 0) return 'zh-CN';
+    return 'en';
+  }
   function isZh() {
-    var lang = (document.documentElement.lang || navigator.language || 'en').toLowerCase();
-    return lang.indexOf('zh') === 0;
+    return resolveHostLang(currentLang).toLowerCase().indexOf('zh') === 0;
+  }
+  // Read /app-context once, synchronously, so pages pick the host language before painting.
+  (function readHostLocaleSync() {
+    try {
+      var xhr = new XMLHttpRequest();
+      xhr.open('GET', '/app-context', false);
+      xhr.send(null);
+      if (xhr.status >= 200 && xhr.status < 300) {
+        var parsed = JSON.parse(xhr.responseText || '{}');
+        var ctx = (parsed && (parsed.context || parsed)) || {};
+        var raw = ctx.uiLocale || ctx.locale || null;
+        if (raw) {
+          currentLang = resolveHostLang(raw);
+          document.documentElement.lang = currentLang;
+          localeResolved = true;
+        }
+      }
+    } catch (e) { /* old host without /app-context: keep page language */ }
+  })();
+  function applyHostLocale(raw) {
+    if (!raw) return;
+    var lang = resolveHostLang(raw);
+    var previous = currentLang;
+    currentLang = lang;
+    document.documentElement.lang = lang;
+    if (localeResolved && previous !== lang) {
+      // Page text was built for the old language: reload once so every page re-renders consistently.
+      try {
+        var key = 'cindy-a2a-locale-reload';
+        if (sessionStorage.getItem(key) !== lang) {
+          sessionStorage.setItem(key, lang);
+          location.reload();
+        }
+      } catch (e) { /* ignore */ }
+    }
+    localeResolved = true;
   }
 
   function request(action, payload, timeoutMs) {
@@ -51,7 +97,12 @@
       }
       if (msg.type === 'state') {
         lastState = msg;
+        if (msg.ui_locale) applyHostLocale(msg.ui_locale);
         stateListeners.forEach(function (fn) { try { fn(msg); } catch (e) { /* ignore */ } });
+        return;
+      }
+      if (msg.type === 'locale') {
+        applyHostLocale(msg.lang || msg.locale);
         return;
       }
       if (msg.type === 'worker-error') {
@@ -156,10 +207,11 @@
       request('state/full', {}).then(function (res) {
         var msg;
         if (res && res.snapshot) {
-          msg = { type: 'state', snapshot: res.snapshot, routine: res.routine || null, companions: res.companions || null };
+          msg = { type: 'state', snapshot: res.snapshot, routine: res.routine || null, companions: res.companions || null, targets: res.targets || null, host_devices: res.host_devices || null, ui_locale: res.ui_locale || null };
         } else if (res) {
-          msg = { type: 'state', snapshot: res, routine: null, companions: null };
+          msg = { type: 'state', snapshot: res, routine: null, companions: null, ui_locale: null };
         } else return;
+        if (msg.ui_locale) applyHostLocale(msg.ui_locale);
         lastState = msg;
         stateListeners.forEach(function (fn) { try { fn(msg); } catch (e) { /* ignore */ } });
       }).catch(function () { /* main may still be booting; state broadcast will follow */ });

@@ -1,0 +1,11 @@
+{
+  "generatedBy": "scripts/vendor-p2p-deps.mjs",
+  "hyperswarm": "4.17.2",
+  "esbuild": "0.25.10",
+  "targets": [
+    "win32-x64",
+    "darwin-x64",
+    "darwin-arm64",
+    "linux-x64"
+  ]
+}

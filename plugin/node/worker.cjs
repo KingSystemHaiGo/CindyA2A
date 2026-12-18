@@ -31,11 +31,13 @@ const { validateVerificationReceipt } = require('../lib/receipts');
 const { AtomicMemoryStore, normalizeText, normalizeKey, hasInjectionPatterns } = require('../lib/memory');
 const { loadOrCreateIdentity } = require('./identity-store');
 const { HostedRelayManager } = require('../lib/hosted-relay');
+const { P2PHost } = require('../lib/p2p-host');
+const { P2PClient } = require('../lib/p2p-client');
 
 // ---------- M4-Prep: redacted diagnostics trace ring (never secrets/body/personal paths) ----------
 const DIAG_MAX_FILE_BYTES = 2 * 1024 * 1024;
 const DIAG_RING_LIMIT = 200;
-const DIAG_SENSITIVE_KEY_RE = /(private|secret|token|password|passphrase|authorization|cookie|credential|api[_-]?key|join[_-]?token|admin[_-]?token)/i;
+const DIAG_SENSITIVE_KEY_RE = /(private|secret|token|password|passphrase|authorization|cookie|credential|api[_-]?key|join[_-]?token|admin[_-]?token|p2p[_-]?topic|^pt$|^topic$)/i;
 const DIAG_BODY_KEY_RE = /^(text|content|body|message|topic|question|summary|diff|context|prompt|command|args|payload|raw|note|constraint|resolution|title|description|card|proof|sig|signature|pubkey|private_key|privateKey|identity_key|key)$/i;
 const DIAG_PATH_KEY_RE = /(^|_)(path|dir|directory|file|cwd|home)$/i;
 
@@ -307,6 +309,12 @@ async function postJsonPinned(urlStr, headers, payload, opts = {}) {
   return requestJsonPinned('POST', urlStr, headers, payload, opts);
 }
 
+function deriveP2PTopic(guildId, inviteNonce) {
+  return crypto.createHash('sha256')
+    .update('cindy-a2a/p2p-topic/v1\u0000' + String(guildId || '') + '\u0000' + String(inviteNonce || ''), 'utf8')
+    .digest('base64url');
+}
+
 class WorkerCore {
   constructor(options = {}) {
     this.dataDir = resolveDataDir(options);
@@ -360,6 +368,10 @@ class WorkerCore {
     this.invites = this.state.invites && typeof this.state.invites === 'object' && !Array.isArray(this.state.invites) ? this.state.invites : {};
     this.blockedPubkeys = this.state.blockedPubkeys && typeof this.state.blockedPubkeys === 'object' && !Array.isArray(this.state.blockedPubkeys) ? this.state.blockedPubkeys : {};
     this.securityBans = this.state.securityBans && typeof this.state.securityBans === 'object' && !Array.isArray(this.state.securityBans) ? this.state.securityBans : {};
+    this.p2pHost = null;
+    this.p2pClient = null;
+    this._createSwarm = typeof options.createSwarm === 'function' ? options.createSwarm : null;
+    this._reconnectInFlight = false;
     this.deliveryLedger = this.state.deliveryLedger && typeof this.state.deliveryLedger === 'object' && !Array.isArray(this.state.deliveryLedger) ? this.state.deliveryLedger : {};
     this.pendingWakes = this.state.pendingWakes && typeof this.state.pendingWakes === 'object' && !Array.isArray(this.state.pendingWakes) ? this.state.pendingWakes : {};
     this.wakeStatus = this.state.wakeStatus && typeof this.state.wakeStatus === 'object' ? { ...this.state.wakeStatus } : {
@@ -498,11 +510,18 @@ class WorkerCore {
         connection: {
           state: reconnecting ? 'reconnecting' : conn,
           reconnecting,
-          relay_origin: this.config.relay?.origin || null,
+          relay_origin: this._relayDisplayOrigin(),
           relay_configured: !!this.config.relay,
           reconnect_attempt: this._reconnectAttempts || 0,
           next_retry_at: this._reconnectNextAt || null,
           last_reconnect_error: this._lastReconnectError || null,
+          ...((this.config.relay && this.config.relay.p2p) ? {
+            p2p: {
+              enabled: true,
+              waiting: (reconnecting ? 'reconnecting' : conn) !== 'connected',
+              message: (reconnecting ? 'reconnecting' : conn) !== 'connected' ? this._p2pWaitingMessage() : null,
+            },
+          } : {}),
           validation_errors: this.validationErrors.slice(-10).map((e) => ({ code: e.code, at: e.at })),
         },
         stats: { ...this.diagStats },
@@ -1777,27 +1796,33 @@ class WorkerCore {
   }
 
   async _attemptReconnect() {
-    if (this._relayLeaving) return;
+    if (this._relayLeaving || this._reconnectInFlight) return;
     const rl = this.config.relay;
     if (!rl || !rl.origin || !rl.sessionToken) { this._cancelReconnect(); return; }
-    this._diag('relay', 'reconnect_attempt', { attempt: this._reconnectAttempts || 0 });
-    const res = await this._relayRestore();
-    if (res && res.restored) {
-      this._cancelReconnect();
-      this._lastReconnectError = null;
-      this._diag('relay', 'restore_ok', { attempt: this._reconnectAttempts || 0 });
-      this._saveState();
+    this._reconnectInFlight = true;
+    try {
+      this._diag('relay', 'reconnect_attempt', { attempt: this._reconnectAttempts || 0 });
+      const res = await this._relayRestore();
+      if (res && res.restored) {
+        this._cancelReconnect();
+        this._lastReconnectError = null;
+        this._diag('relay', 'restore_ok', { attempt: this._reconnectAttempts || 0 });
+        this._saveState();
+        this._emitStateChanged();
+        return;
+      }
+      this._lastReconnectError = (res && res.reason) || 'E_RECONNECT_FAILED';
+      this._diag('relay', 'restore_failed', { attempt: this._reconnectAttempts || 0, error_code: this._lastReconnectError });
       this._emitStateChanged();
-      return;
+      if (this.config.relay && this.config.relay.sessionToken && !this._relayLeaving) this._scheduleReconnect();
+    } finally {
+      this._reconnectInFlight = false;
     }
-    this._lastReconnectError = (res && res.reason) || 'E_RECONNECT_FAILED';
-    this._diag('relay', 'restore_failed', { attempt: this._reconnectAttempts || 0, error_code: this._lastReconnectError });
-    this._emitStateChanged();
-    if (this.config.relay && this.config.relay.sessionToken && !this._relayLeaving) this._scheduleReconnect();
   }
 
   async _disconnectCurrentEngine() {
     this._cancelReconnect();
+    await this._stopP2PClient();
     const engine = this.engine;
     if (!engine) { this.engine = null; this.transport = null; return; }
     const prev = this._relayLeaving;
@@ -1805,6 +1830,41 @@ class WorkerCore {
     try { await engine.disconnect().catch(() => {}); } finally { this._relayLeaving = prev; }
     this.engine = null;
     this.transport = null;
+  }
+
+  async _stopP2PClient() {
+    const client = this.p2pClient;
+    this.p2pClient = null;
+    if (client) { try { await client.stop(); } catch { /* ignore */ } }
+  }
+
+  async _stopP2PHost() {
+    const host = this.p2pHost;
+    this.p2pHost = null;
+    if (host) { try { await host.stop(); } catch { /* ignore */ } }
+  }
+
+  _onP2PClientState(state) {
+    if (!this.config.relay || !this.config.relay.p2p) return;
+    if (state === 'connected') {
+      if (this._relayLeaving) return;
+      if (!this.engine || !this.engine.connected) {
+        if (this._reconnectTimer) { clearTimeout(this._reconnectTimer); this._reconnectTimer = null; }
+        this._attemptReconnect().catch(() => {});
+      }
+    }
+    this._emitStateChanged();
+  }
+
+  _relayDisplayOrigin() {
+    const rl = this.config.relay;
+    if (rl && rl.p2p) return `p2p://${rl.p2p.host_fingerprint_short || rl.p2p.host_fingerprint || 'host'}`;
+    if (rl && rl.mode === 'p2p-host' && this.p2pHost) return 'p2p://host';
+    return rl && rl.origin ? rl.origin : null;
+  }
+
+  _p2pWaitingMessage() {
+    return '等待房主在线重连（本地事件已持久化，上线自动补齐）';
   }
 
   _recordValidationError(code, message) {
@@ -2748,6 +2808,12 @@ class WorkerCore {
     if (this.engine) connectionState = this.engine.connected ? 'connected' : (this.transport?.state || 'disconnected');
     const reconnecting = !!this._reconnectTimer || (this._reconnectAttempts > 0 && connectionState !== 'connected' && !!this.config.relay);
     if (reconnecting) connectionState = 'reconnecting';
+    const relayDisplayOrigin = this._relayDisplayOrigin();
+    const p2pRelayMode = !!(this.config.relay && this.config.relay.p2p);
+    const p2pWaiting = p2pRelayMode && connectionState !== 'connected';
+    const p2pInfo = p2pRelayMode
+      ? { enabled: true, waiting: p2pWaiting, message: p2pWaiting ? this._p2pWaitingMessage() : null }
+      : ((this.config.relay && this.config.relay.mode === 'p2p-host' && this.p2pHost) ? { enabled: true, role: 'host', waiting: false, message: null } : null);
     const companionsHomeSummary = (Array.isArray(this.companions) ? this.companions : []).map((c) => ({
       id: c.id, isSelf: c.home && typeof c.home.isSelf === 'boolean' ? c.home.isSelf : null,
       online: c.home ? c.home.online !== false : null,
@@ -2764,7 +2830,7 @@ class WorkerCore {
       connection: {
         state: connectionState,
         guild_id: this.config.guildId,
-        relay_origin: this.config.relay?.origin || null,
+        relay_origin: relayDisplayOrigin,
         spki_fingerprint: this.config.relay?.spkiFingerprint || null,
         warning: this.config.relay?.warning || null,
         reconnecting: reconnecting,
@@ -2773,6 +2839,7 @@ class WorkerCore {
         last_reconnect_error: this._lastReconnectError || null,
         cursor: log.cursor(),
         alerts,
+        ...(p2pInfo ? { p2p: p2pInfo } : {}),
       },
       guild: {
         id: this.config.guildId,
@@ -3619,6 +3686,7 @@ class WorkerCore {
           const token = inv.joinToken;
           const known = this.guilds[inv.guildId];
           return {
+            mode: inv.mode || 'relay', p2p: !!inv.p2p,
             origin: inv.origin, guild_id: inv.guildId, guild_fingerprint: inv.guildFingerprint,
             guild_name: known ? known.name : (inv.guildName || null),
             spki_fingerprint: inv.spkiFingerprint || null, warning: inv.warning || null,
@@ -3643,6 +3711,7 @@ class WorkerCore {
       case 'relay/leave': {
         await this._disconnectCurrentEngine();
         if (this.hostedRelay && this.hostedRelay.running) await this.hostedRelay.stop().catch(() => {});
+        await this._stopP2PHost();
         this._lastReconnectError = null;
         this.config.relay = null;
         this._saveState();
@@ -4129,11 +4198,26 @@ class WorkerCore {
       case 'join/plan':
         return this._joinPlan(p);
       case 'relay/hostStatus':
-        return { ok: true, hosted: this.hostedRelay ? this.hostedRelay.snapshot() : { running: false, state: 'stopped' } };
+        return {
+          ok: true,
+          hosted: this.hostedRelay ? this.hostedRelay.snapshot() : { running: false, state: 'stopped' },
+          p2p_host: this.p2pHost ? this.p2pHost.snapshot() : null,
+        };
       case 'relay/hostStop': {
         if (this.hostedRelay) await this.hostedRelay.stop().catch(() => {});
+        const hadP2P = !!this.p2pHost;
+        await this._stopP2PHost();
+        if (hadP2P && this.config.relay && this.config.relay.mode === 'p2p-host') {
+          await this._disconnectCurrentEngine().catch(() => {});
+          this.config.relay = null;
+          this._saveState();
+        }
         this._emitStateChanged();
-        return { ok: true, hosted: this.hostedRelay ? this.hostedRelay.snapshot() : { running: false, state: 'stopped' } };
+        return {
+          ok: true,
+          hosted: this.hostedRelay ? this.hostedRelay.snapshot() : { running: false, state: 'stopped' },
+          p2p_host: null,
+        };
       }
       case 'tool/guild_host_invite':
         return this._toolHostInvite(p);
@@ -4424,7 +4508,29 @@ class WorkerCore {
     };
   }
 
-  async _relayHost(p) {
+  _buildP2PInviteLink({ guildId, guildName, guildFingerprint, joinToken, invite = null, hostFingerprint = null, hostPubkey = null }, topic) {
+    let frag = `${joinToken}&g=${encodeURIComponent(guildName || '')}&fp=${encodeURIComponent(guildFingerprint || '')}`;
+    if (hostFingerprint) frag += `&hf=${encodeURIComponent(String(hostFingerprint).slice(0, 32))}`;
+    if (hostPubkey) frag += `&hk=${encodeURIComponent(Buffer.from(String(hostPubkey), 'utf8').toString('base64url'))}`;
+    if (invite) frag += `&iv=${encodeURIComponent(invite.id)}&in=${encodeURIComponent(invite.nonce)}&ex=${encodeURIComponent(String(invite.expires_at))}`;
+    if (topic) frag += `&pt=${encodeURIComponent(topic)}`;
+    return `cindy-a2a://p2p/${encodeURIComponent(guildId)}#${frag}`;
+  }
+
+  _buildLocalInviteLink(localOrigin, inv) {
+    const httpBase = String(localOrigin || '').replace(/^ws/, 'http').replace(/\/+$/, '');
+    let frag = `${inv.joinToken}&g=${encodeURIComponent(inv.guildName || '')}&fp=${encodeURIComponent(inv.guildFingerprint || inv.guildId)}`;
+    if (inv.hostFingerprint) frag += `&hf=${encodeURIComponent(String(inv.hostFingerprint).slice(0, 32))}`;
+    if (inv.hostPubkey) frag += `&hk=${encodeURIComponent(Buffer.from(String(inv.hostPubkey), 'utf8').toString('base64url'))}`;
+    if (inv.inviteId) frag += `&iv=${encodeURIComponent(inv.inviteId)}`;
+    if (inv.inviteNonce) frag += `&in=${encodeURIComponent(inv.inviteNonce)}`;
+    if (inv.expiresAt) frag += `&ex=${encodeURIComponent(String(inv.expiresAt))}`;
+    return `${httpBase}/j/${encodeURIComponent(inv.guildId)}#${frag}`;
+  }
+
+  async _relayHost(p) { return this._relayHostCore(p, {}); }
+
+  async _relayHostCore(p, extras = {}) {
     this._ensureReady();
     checkKeys(p, ['origin', 'adminToken', 'spkiFingerprint', 'ttl_ms', 'guild_id', 'guild_name'], 'params');
     const adminToken = reqString(p, 'adminToken', { max: 500 });
@@ -4484,7 +4590,13 @@ class WorkerCore {
     });
     const hostFp = this._hostFingerprintShort();
     const hostPub = this.identity ? this.identity.publicKeyBase64 : null;
-    const link = this._buildInviteLink(inviteMint.inviteHttpOrigin, guildId, guildName, guildFingerprint, inviteMint.token.join_token, invite, hostFp, hostPub);
+    const link = typeof extras.linkBuilder === 'function'
+      ? await extras.linkBuilder({
+        guildId, guildName, guildFingerprint, joinToken: inviteMint.token.join_token,
+        invite, hostFingerprint: hostFp, hostPubkey: hostPub,
+        inviteHttpOrigin: inviteMint.inviteHttpOrigin, inviteOrigin: inviteMint.inviteOrigin,
+      })
+      : this._buildInviteLink(inviteMint.inviteHttpOrigin, guildId, guildName, guildFingerprint, inviteMint.token.join_token, invite, hostFp, hostPub);
     this._saveState();
     this._emitStateChanged();
     return {
@@ -4507,6 +4619,13 @@ class WorkerCore {
     if (!invite) fail('E_INVITE_NOT_FOUND', `invite not found: ${inviteId}`);
     invite.revoked = true;
     invite.revoked_at = this.now();
+    if (this.p2pHost) {
+      try {
+        const topic = deriveP2PTopic(invite.guild_id, invite.nonce);
+        this.p2pHost.leaveTopic(topic);
+      } catch { /* ignore */ }
+      try { if (this.p2pHost.relay && invite.token_hash) this.p2pHost.relay.revokeToken(invite.token_hash); } catch { /* ignore */ }
+    }
     const adminToken = optString(p, 'adminToken', { max: 500 }) || '';
     if (adminToken && invite.http_origin && invite.token_hash) {
       const adminBase = (invite.relay_http_origin || invite.http_origin).replace(/\/+$/, '');
@@ -4533,6 +4652,20 @@ class WorkerCore {
       originInput = inv.origin; spki = inv.spkiFingerprint || spki;
       if (inv.expiresAt && this.now() > inv.expiresAt) {
         return { ok: false, category: 'invite_expired', code: 'E_INVITE_EXPIRED', reason: 'invite link has expired', origin: inv.origin, expires_at: inv.expiresAt };
+      }
+      if (inv.mode === 'p2p') {
+        const hasInvite = !!(inv.inviteId && inv.inviteNonce);
+        return {
+          ok: true, category: 'p2p', p2p: true,
+          identity_status: hasInvite ? 'pending_host_confirmation' : 'not_required',
+          requires_host_confirmation: hasInvite,
+          origin: inv.origin,
+          guild_name: inv.guildName || null,
+          invite_id: inv.inviteId || null,
+          expires_at: inv.expiresAt || null,
+          warning: null,
+          public_origin: null,
+        };
       }
     }
     if (!originInput) return { ok: false, category: 'invite_invalid', code: 'E_INVALID_ARGS', reason: 'link or origin required' };
@@ -4613,6 +4746,34 @@ class WorkerCore {
     if (!rl || !rl.origin || !rl.sessionToken) return { restored: false, reason: 'no_pinned_relay' };
     this._loadLocalIdentity();
     if (!this.log) this._initLogFromState();
+    if (rl.p2p) {
+      try {
+        if (!this.p2pClient || this.p2pClient.state === 'stopped') {
+          this.p2pClient = new P2PClient({
+            identity: this.identity,
+            guildId: rl.p2p.guild_id || rl.guildId,
+            guildFingerprint: rl.p2p.guild_fingerprint || rl.guildId,
+            topic: rl.p2p.topic,
+            hostPubkey: rl.p2p.host_pubkey,
+            hostFingerprint: rl.p2p.host_fingerprint,
+            memberId: rl.memberId || rl.p2p.member_id,
+            createSwarm: this._createSwarm || undefined,
+            onState: (st) => this._onP2PClientState(st),
+            onDiag: (ev, extra) => this._diag('p2p', ev, extra || {}),
+          });
+        }
+        await this.p2pClient.start();
+        await this.p2pClient.waitConnected(Number(process.env.CINDY_A2A_P2P_WAIT_MS || 1500));
+        rl.origin = this.p2pClient.origin;
+        rl.spkiFingerprint = null;
+        rl.warning = null;
+      } catch (e) {
+        this._lastReconnectError = (e && e.code) || 'E_P2P_TIMEOUT';
+        const waiting = !!(e && e.waitingHost) || /^E_P2P_/.test(this._lastReconnectError);
+        if (waiting) this._diag('p2p', 'waiting_host', { error_code: this._lastReconnectError });
+        return { restored: false, reason: this._lastReconnectError, waiting, message: waiting ? this._p2pWaitingMessage() : (e && e.message) || 'P2P reconnect failed' };
+      }
+    }
     const check = validateRelayOrigin(rl.origin, { spkiFingerprint: rl.spkiFingerprint });
     if (!check.ok) return { restored: false, reason: check.code };
     let transport = this.transport;
@@ -4673,6 +4834,7 @@ class WorkerCore {
       out.members_note = 'members 仅列出当前公会已入网成员；onboarding_hint 列出本机已发现但尚未审批放行的伙伴，两者不是一回事。';
     }
     if (this.hostedRelay) out.hosted_relay = this.hostedRelay.snapshot();
+    if (this.p2pHost) out.p2p_host = this.p2pHost.snapshot();
     if (p.include_diagnostics === true) out.diagnostics = this._diagExport(50).diagnostics;
     return out;
   }
@@ -4976,7 +5138,7 @@ class WorkerCore {
     this._ensureReady();
     checkKeys(p, ['guild_name', 'mode', 'ttl_ms', 'as_companion', 'release_companions', 'origin', 'adminToken', 'spkiFingerprint', 'guild_id'], 'params');
     const mode = optString(p, 'mode', { max: 16 }) || 'auto';
-    if (!['auto', 'lan', 'tunnel', 'custom'].includes(mode)) fail('E_INVALID_ARGS', 'mode must be auto|lan|tunnel|custom');
+    if (!['auto', 'lan', 'tunnel', 'custom', 'p2p'].includes(mode)) fail('E_INVALID_ARGS', 'mode must be auto|lan|tunnel|custom|p2p');
     const ttlMs = p.ttl_ms === undefined ? 24 * 3600 * 1000 : p.ttl_ms;
     if (!Number.isInteger(ttlMs) || ttlMs < 1000 || ttlMs > 30 * 24 * 3600 * 1000) fail('E_INVALID_ARGS', 'ttl_ms must be 1000..2592000000');
     let guildName;
@@ -5009,6 +5171,18 @@ class WorkerCore {
         spki_fingerprint: check.spki ? check.spki.canonical : this._normalizeSpkiValue(spkiRaw || null),
         guild_id: this.config.guildId,
       };
+    } else if (mode === 'p2p') {
+      if (p.origin !== undefined || p.adminToken !== undefined || p.spkiFingerprint !== undefined || p.guild_id !== undefined) {
+        fail('E_INVALID_ARGS', '自定义中继参数需要 mode: "custom"');
+      }
+      guildName = optString(p, 'guild_name', { max: 60 }) || '联机公会';
+      selected = this._resolveHostCompanions(p);
+      effective = 'p2p';
+      guidance = '将通过 Hyperswarm 公网打洞直连，无需 cloudflared 或中继服务器；失败会明确报错，不静默降级为明文 ws://。';
+      transport = '跨公网 P2P 直连（Hyperswarm 加密）';
+      plaintextLan = false;
+      warning = null;
+      planExtra = { p2p: true, cloudflared_detected: false };
     } else {
       if (p.origin !== undefined || p.adminToken !== undefined || p.spkiFingerprint !== undefined || p.guild_id !== undefined) {
         fail('E_INVALID_ARGS', '自定义中继参数需要 mode: "custom"');
@@ -5058,6 +5232,7 @@ class WorkerCore {
       mode: effective,
       ttl_ms: ttlMs,
       cloudflared_detected: !!planExtra.cloudflared_detected,
+      p2p: effective === 'p2p',
       transport,
       relay_origin: planExtra.origin || null,
       spki_fingerprint: planExtra.spki_fingerprint || null,
@@ -5131,6 +5306,77 @@ class WorkerCore {
       } catch (e) {
         await this._rollbackToSnapshot(snap).catch(() => {});
         fail(e.code || 'E_RELAY_HOST', e.message);
+      }
+    }
+
+    if (mode === 'p2p') {
+      const newId = `g_${crypto.randomBytes(5).toString('hex')}`;
+      const snap = this._snapshotForRollback([newId]);
+      let p2pHost = null;
+      try {
+        await this._disconnectCurrentEngine();
+        await this._stopP2PHost();
+        const meta = {
+          id: newId, name: guildName, kind: 'relay', createdAt: this.now(),
+          squads: [{ id: `sq_${crypto.randomBytes(4).toString('hex')}`, name: '核心小组' }],
+          member_profiles: {}, local_companions: [], agent_cards: {}, pending_cards: [], context: null,
+        };
+        this.guilds[newId] = meta;
+        this._applyContext({ guildName }, newId);
+        this.config.guildName = guildName;
+        const log = new SignedLog({ guildId: newId, identity: this.identity, now: this.now });
+        log.setMemberId(this.config.memberId || `m_${this.identity.fingerprint}`);
+        log.bootstrapFounder();
+        log.onWithholdSuspect = () => this._emitStateChanged();
+        log.onEquivocation = () => this._emitStateChanged();
+        this.log = log;
+        this.config.memberId = log.memberId;
+        p2pHost = new P2PHost({
+          identity: this.identity,
+          guildId: newId,
+          dataDir: path.join(this.dataDir, 'p2p-host'),
+          createSwarm: this._createSwarm || undefined,
+          isKnownMember: (memberId, pubkey) => !!(this.log && this.log.pubkeys.get(memberId) === pubkey),
+          onState: () => { try { this._emitStateChanged(); } catch { /* ignore */ } },
+        });
+        await p2pHost.start();
+        this.p2pHost = p2pHost;
+        const hosted = await this._relayHostCore({
+          origin: p2pHost.wsOrigin,
+          adminToken: p2pHost.adminToken,
+          ttl_ms: ttlMs,
+          guild_name: guildName,
+        }, {
+          linkBuilder: async (info) => {
+            const topic = deriveP2PTopic(info.guildId, info.invite.nonce);
+            await p2pHost.joinTopic(topic);
+            return this._buildP2PInviteLink(info, topic);
+          },
+        });
+        const released = this._admitCompanionsIntoActiveGuild(candidates);
+        await this._flushPendingCards().catch(() => {});
+        if (this.config.relay) {
+          this.config.relay.mode = 'p2p-host';
+          this.config.relay.warning = null;
+        }
+        this._saveState();
+        this._emitStateChanged();
+        return {
+          ...hosted,
+          hosted: true, managed: true, approved_mode: 'p2p', mode: 'p2p', p2p: true,
+          transport: '跨公网 P2P 直连（Hyperswarm 加密）',
+          origin: `p2p://${newId}`, http_origin: null, relay_origin: null, public_origin: null,
+          encrypted: true, plaintext_lan: false, warning: null, guidance: null,
+          released_companions: released,
+          snapshot: this._snapshot(),
+          hosted_relay: null,
+          p2p_host: p2pHost.snapshot(),
+        };
+      } catch (e) {
+        if (this.p2pHost === p2pHost) this.p2pHost = null;
+        if (p2pHost) await p2pHost.stop().catch(() => {});
+        await this._rollbackToSnapshot(snap).catch(() => {});
+        fail(e.code || 'E_P2P_HOST', e.message, { guidance: 'P2P 打洞或本地中继启动失败；已停止且不会静默降级为明文 ws://。可显式改选局域网或自定义 wss:// 中继。' });
       }
     }
 
@@ -5215,8 +5461,10 @@ class WorkerCore {
       const pe = this.passport[this._passportKey(companion.id)];
       needsRelease = !(pe && pe.allowed === true && Array.isArray(pe.guild_ids) && pe.guild_ids.includes(inv.guildId));
     }
+    const isP2P = inv.mode === 'p2p';
     let relayHost = '';
-    try { relayHost = new URL(inv.origin).host; } catch { relayHost = inv.origin; }
+    if (isP2P) relayHost = 'P2P 直连（Hyperswarm）';
+    else { try { relayHost = new URL(inv.origin).host; } catch { relayHost = inv.origin; } }
     this._pruneJoinPlans();
     const planToken = `jp_${crypto.randomBytes(16).toString('base64url')}`;
     const expiresAt = this.now() + 120000;
@@ -5234,9 +5482,10 @@ class WorkerCore {
       guild_id: inv.guildId,
       guild_name: inv.guildName || inv.guildId,
       relay_origin: inv.origin,
-      encrypted: inv.origin.startsWith('wss://'),
-      plaintext_lan: inv.origin.startsWith('ws://'),
-      warning: inv.warning || pre.warning || null,
+      encrypted: isP2P ? true : inv.origin.startsWith('wss://'),
+      plaintext_lan: isP2P ? false : inv.origin.startsWith('ws://'),
+      warning: isP2P ? null : (inv.warning || pre.warning || null),
+      p2p: isP2P,
       host_fingerprint: inv.hostFingerprint,
       host_pubkey: inv.hostPubkey,
       spki_fingerprint: spkiNorm,
@@ -5256,9 +5505,11 @@ class WorkerCore {
       guild_fingerprint: inv.guildFingerprint,
       relay_origin: inv.origin,
       relay_host: relayHost,
-      encrypted: inv.origin.startsWith('wss://'),
-      plaintext_lan: inv.origin.startsWith('ws://'),
-      warning: inv.warning || pre.warning || null,
+      encrypted: isP2P ? true : inv.origin.startsWith('wss://'),
+      plaintext_lan: isP2P ? false : inv.origin.startsWith('ws://'),
+      warning: isP2P ? null : (inv.warning || pre.warning || null),
+      p2p: isP2P,
+      transport: isP2P ? '跨公网 P2P 直连（Hyperswarm 加密）' : null,
       host_fingerprint: inv.hostFingerprint,
       host_fingerprint_short: inv.hostFingerprint ? inv.hostFingerprint.slice(0, 8) : null,
       spki_fingerprint: spkiNorm,
@@ -5290,8 +5541,14 @@ class WorkerCore {
     if (inv.guildId !== planned.guild_id) fail('E_PLAN_MISMATCH', 'guild_id 与已确认方案不一致');
     if (!inv.hostFingerprint || inv.hostFingerprint !== planned.host_fingerprint) fail('E_PLAN_MISMATCH', '房主指纹与已确认方案不一致');
     if (!inv.hostPubkey || inv.hostPubkey !== planned.host_pubkey) fail('E_PLAN_MISMATCH', '房主公钥与已确认方案不一致');
-    if (inv.origin.startsWith('wss://') !== planned.encrypted) fail('E_PLAN_MISMATCH', '传输加密状态与已确认方案不一致');
-    if (this._normalizeSpkiValue(spkiGiven || inv.spkiFingerprint || null) !== planned.spki_fingerprint) fail('E_PLAN_MISMATCH', 'spkiFingerprint 与已确认方案不一致');
+    const isP2P = inv.mode === 'p2p';
+    if (isP2P) {
+      if (planned.p2p !== true || inv.origin !== planned.relay_origin) fail('E_PLAN_MISMATCH', 'P2P 传输方案与已确认方案不一致');
+      if (inv.spkiFingerprint || planned.spki_fingerprint) fail('E_PLAN_MISMATCH', 'P2P 方案不应携带中继证书指纹');
+    } else {
+      if (inv.origin.startsWith('wss://') !== planned.encrypted) fail('E_PLAN_MISMATCH', '传输加密状态与已确认方案不一致');
+      if (this._normalizeSpkiValue(spkiGiven || inv.spkiFingerprint || null) !== planned.spki_fingerprint) fail('E_PLAN_MISMATCH', 'spkiFingerprint 与已确认方案不一致');
+    }
     if (p.as_companion !== undefined && p.as_companion !== null && String(p.as_companion).trim() !== '') {
       const k = String(p.as_companion).trim();
       const same = planned.companion_id && (k === planned.companion_id || k === planned.companion_name);
@@ -5317,6 +5574,9 @@ class WorkerCore {
       fail('E_HOST_FINGERPRINT_MISMATCH', '邀请中的房主指纹与房主公钥不一致，已拒绝入网');
     }
     const release = planned.companion ? [planned.companion] : [];
+    if (isP2P) {
+      return await this._toolP2PJoin(planned, inv, release);
+    }
     const res = await this._relayJoin({
       link,
       confirmedOrigin: inv.origin,
@@ -5335,6 +5595,81 @@ class WorkerCore {
       plaintext_lan: planned.plaintext_lan,
       warning: planned.warning || res.warning || null,
     };
+  }
+
+  async _toolP2PJoin(planned, inv, release) {
+    this._loadLocalIdentity();
+    this._ensureReady();
+    await this._stopP2PClient();
+    const memberId = this.config.memberId || `m_${this.identity.fingerprint}`;
+    const client = new P2PClient({
+      identity: this.identity,
+      guildId: inv.guildId,
+      guildFingerprint: inv.guildFingerprint,
+      topic: inv.topic,
+      hostPubkey: inv.hostPubkey,
+      hostFingerprint: inv.hostFingerprint,
+      joinToken: inv.joinToken,
+      memberId,
+      createSwarm: this._createSwarm || undefined,
+      onState: (st) => this._onP2PClientState(st),
+      onDiag: (ev, extra) => this._diag('p2p', ev, extra || {}),
+    });
+    try {
+      await client.start();
+      await client.connect(Number(process.env.CINDY_A2A_P2P_JOIN_TIMEOUT_MS || 45000));
+      const link = this._buildLocalInviteLink(client.origin, inv);
+      const res = await this._relayJoin({
+        link,
+        confirmedOrigin: client.origin,
+        ...(inv.guildName ? { guildName: inv.guildName } : {}),
+        copyPassport: false,
+        release_companions: release,
+      });
+      client.disableJoinToken();
+      this.p2pClient = client;
+      this.config.relay = {
+        ...(this.config.relay || {}),
+        origin: `p2p://${inv.guildId}`,
+        guildId: inv.guildId,
+        spkiFingerprint: null,
+        warning: null,
+        sessionToken: (this.transport && this.transport.sessionToken) || (this.config.relay && this.config.relay.sessionToken) || null,
+        memberId: this.log ? this.log.memberId : memberId,
+        mode: 'p2p',
+        p2p: {
+          topic: inv.topic,
+          host_pubkey: inv.hostPubkey,
+          host_fingerprint: inv.hostFingerprint,
+          host_fingerprint_short: inv.hostFingerprint ? inv.hostFingerprint.slice(0, 8) : null,
+          guild_id: inv.guildId,
+          guild_fingerprint: inv.guildFingerprint,
+          member_id: this.log ? this.log.memberId : memberId,
+        },
+      };
+      this._saveState();
+      this._emitStateChanged();
+      return {
+        ...res,
+        managed: true,
+        guild_name: planned.guild_name,
+        guild_kind: 'p2p',
+        transport: '跨公网 P2P 直连（Hyperswarm 加密）',
+        mode: 'p2p',
+        p2p: true,
+        origin: `p2p://${inv.guildId}`,
+        relay_origin: `p2p://${inv.guildId}`,
+        host_fingerprint: planned.host_fingerprint,
+        companion_released: release.length > 0 ? { id: planned.companion.id, name: planned.companion.name } : null,
+        plaintext_lan: false,
+        warning: null,
+        snapshot: this._snapshot(),
+      };
+    } catch (e) {
+      if (this.p2pClient === client) this.p2pClient = null;
+      try { await client.stop(); } catch { /* ignore */ }
+      fail(e.code || 'E_P2P_JOIN', e.message, { guidance: 'P2P 打洞或房主认证失败；未更改当前公会，且未降级为明文 ws://。' });
+    }
   }
 
   async _toolPublishArtifact(p) {
@@ -5838,7 +6173,11 @@ function createWorkerCore(options = {}) { return new WorkerCore(options); }
 const IS_WORKER_ENTRY = require.main === module || typeof globalThis.__CINDY_NODE__ !== 'undefined' || !!process.env.CINDY_GHOST_ID;
 if (IS_WORKER_ENTRY) {
   const core = new WorkerCore();
-  const cleanupHosted = () => { try { if (core.hostedRelay) core.hostedRelay.stopSync(); } catch { /* ignore */ } };
+  const cleanupHosted = () => {
+    try { if (core.hostedRelay) core.hostedRelay.stopSync(); } catch { /* ignore */ }
+    try { if (core.p2pHost) core.p2pHost.stop().catch(() => {}); } catch { /* ignore */ }
+    try { if (core.p2pClient) core.p2pClient.stop().catch(() => {}); } catch { /* ignore */ }
+  };
   process.on('exit', cleanupHosted);
   process.on('SIGTERM', () => { cleanupHosted(); process.exit(0); });
   process.on('SIGINT', () => { cleanupHosted(); process.exit(0); });

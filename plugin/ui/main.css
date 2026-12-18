@@ -872,3 +872,17 @@ body.main-view ::-webkit-scrollbar-corner, body.settings-view ::-webkit-scrollba
 .pending-approvals-title { font-size: 13px; }
 .pending-approval-item { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .pending-approval-text { flex: 1 1 200px; font-size: 12px; word-break: break-word; }
+
+/* v2.8: background companion waiting items (question / permission / plan) answered in place */
+.interaction-list { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+.interaction-item { border: 1px solid var(--border, rgba(128,128,128,.28)); border-radius: 8px; padding: 6px 8px; font-size: 12px; }
+.interaction-head { font-weight: 600; overflow-wrap: anywhere; }
+.interaction-detail { margin-top: 6px; }
+.interaction-detail.hidden { display: none; }
+.interaction-qtext, .interaction-qhead { margin: 4px 0; overflow-wrap: anywhere; }
+.interaction-options { display: flex; flex-wrap: wrap; gap: 4px; margin: 4px 0; }
+.chip-btn { font: inherit; font-size: 12px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border, rgba(128,128,128,.4)); background: transparent; color: inherit; cursor: pointer; }
+.chip-btn[aria-pressed="true"] { outline: 2px solid currentColor; }
+.interaction-input { width: 100%; box-sizing: border-box; font: inherit; font-size: 12px; margin-top: 4px; resize: vertical; }
+.interaction-preview { max-height: 160px; overflow: auto; white-space: pre-wrap; word-break: break-word; margin: 0; font-size: 12px; }
+.interaction-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }

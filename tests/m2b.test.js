@@ -253,7 +253,7 @@ test('M2B manifest/locales/UI static compliance (schemaVersion 3, mainView, pane
   assert.equal(manifest.mainView.html, 'main.html');
   assert.equal(manifest.panel.title, '公会状态');
   assert.equal(manifest.panel.position, 'right');
-  assert.deepEqual(manifest.agent, { companions: true, tasks: true, targets: true }, 'agent capabilities: companions/tasks/targets');
+  assert.deepEqual(manifest.agent, { companions: true, tasks: true, targets: true, hostTools: ['discovery'] }, 'agent capabilities: companions/tasks/targets + discovery host tool for host_devices');
   assert.equal(manifest.badge, true);
   assert.equal(manifest.settingsHtml, 'settings.html');
   assert.deepEqual(manifest.locales, { en: 'locales/en.json', 'zh-CN': 'locales/zh-CN.json' });
