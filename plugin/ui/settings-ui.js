@@ -5,6 +5,11 @@
   var T = (window.GuildText && window.GuildText[zh ? 'zh' : 'en']) || {};
   if (T.settingsTitle) document.title = T.settingsTitle;
   window.GuildSettingsView.init();
+  window.addEventListener('guild-open-passport', function () {
+    if (!document.body || !document.body.classList.contains('settings-view')) return;
+    try { window.location.href = '/main.html?passport=1'; }
+    catch (e) { if (U.showToast) U.showToast(T.settingsOutboundOpenHint || 'Open the outbound partner passport from the main view'); }
+  });
   U.onError(function (e) {
     if (U.showToast) U.showToast(e && e.message ? e.message : String(e));
   });

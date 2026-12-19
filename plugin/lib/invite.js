@@ -34,6 +34,7 @@ function parseFragment(rawFrag) {
   let hostPubkey = null;
   let expiresAt = null;
   let topic = null;
+  let maxUses = 1;
   for (const part of fragParts.slice(1)) {
     const idx = part.indexOf('=');
     if (idx <= 0) continue;
@@ -53,8 +54,9 @@ function parseFragment(rawFrag) {
     }
     else if (k === 'ex') { const n = Number(v); if (Number.isFinite(n) && n > 0) expiresAt = n; }
     else if (k === 'pt') topic = /^[A-Za-z0-9_-]{43}$/.test(v) ? v : null;
+    else if (k === 'mu') { const n = Number(v); if (Number.isInteger(n) && n >= 1 && n <= 5) maxUses = n; }
   }
-  return { joinToken, inviteGuildName, inviteFingerprint, inviteId, inviteNonce, hostFingerprint, hostPubkey, expiresAt, topic };
+  return { joinToken, inviteGuildName, inviteFingerprint, inviteId, inviteNonce, hostFingerprint, hostPubkey, expiresAt, topic, maxUses };
 }
 
 function parseP2PInvite(link, opts = {}) {
@@ -92,6 +94,7 @@ function parseP2PInvite(link, opts = {}) {
     encrypted: true,
     plaintext_lan: false,
     topic: frag.topic,
+    maxUses: frag.maxUses || 1,
   };
 }
 
@@ -111,7 +114,7 @@ function parseInvite(link, opts = {}) {
   if (!pathMatch) throw makeErr('E_INVITE_INVALID', 'invite path must be /j/<guild_fp>');
   const rawFrag = u.hash.startsWith('#') ? u.hash.slice(1) : '';
   const frag = parseFragment(rawFrag);
-  const { joinToken, inviteGuildName, inviteFingerprint, inviteId, inviteNonce, hostFingerprint, hostPubkey, expiresAt } = frag;
+  const { joinToken, inviteGuildName, inviteFingerprint, inviteId, inviteNonce, hostFingerprint, hostPubkey, expiresAt, maxUses } = frag;
   const origin = `${scheme}//${u.host}`;
   const check = validateRelayOrigin(origin, { spkiFingerprint: opts.spkiFingerprint || null });
   if (!check.ok) throw makeErr(check.code, check.reason);
@@ -129,6 +132,7 @@ function parseInvite(link, opts = {}) {
     hostPubkey,
     expiresAt,
     joinToken,
+    maxUses: maxUses || 1,
     spkiFingerprint: check.spki ? check.spki.canonical : null,
     warning: check.warning || null,
   };

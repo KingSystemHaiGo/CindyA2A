@@ -886,3 +886,30 @@ body.main-view ::-webkit-scrollbar-corner, body.settings-view ::-webkit-scrollba
 .interaction-input { width: 100%; box-sizing: border-box; font: inherit; font-size: 12px; margin-top: 4px; resize: vertical; }
 .interaction-preview { max-height: 160px; overflow: auto; white-space: pre-wrap; word-break: break-word; margin: 0; font-size: 12px; }
 .interaction-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+
+/* v2.9.1 M2 human-first deliverable view */
+.human-outcome-summary { margin: 8px 0 10px; padding: 10px 12px; border-radius: 10px; background: color-mix(in srgb, var(--cg-accent, #4a90e2) 8%, transparent); font-size: 13px; line-height: 1.55; font-weight: 600; }
+.canvas-summary-label { margin: 12px 0 4px; font-size: 11px; letter-spacing: .04em; color: var(--cg-text-tertiary, #888); text-transform: uppercase; }
+.artifact-hero-head { display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; }
+.artifact-hero-title { font-size: 16px; line-height: 1.35; }
+.artifact-kind-pill { align-self: flex-start; font-size: 11px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--cg-border-default, #ddd); }
+.artifact-hero-summary { margin: 0; font-size: 12.5px; color: var(--cg-text-secondary, #666); }
+.artifact-markdown, .artifact-code, .artifact-text, .artifact-diff-view, .artifact-markdown pre, .artifact-code pre { max-width: 100%; overflow-x: auto; }
+.artifact-code { margin: 8px 0; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--cg-border-default, #ddd); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.5; white-space: pre; }
+.code-line { display: inline-block; min-width: 100%; padding: 0 2px; }
+.code-line.diff-add, .artifact-code .diff-add { background: color-mix(in srgb, var(--cg-status-ok, #2e9e5b) 15%, transparent); color: var(--cg-text-primary, inherit); }
+.code-line.diff-del, .artifact-code .diff-del { background: color-mix(in srgb, var(--cg-status-danger, #d64545) 15%, transparent); text-decoration: line-through; }
+.code-line.diff-hunk { color: var(--cg-text-secondary, #666); font-weight: 600; }
+.artifact-html-preview { width: 100%; max-width: 100%; border: 1px solid var(--cg-border-default, #ddd); border-radius: 8px; overflow: hidden; }
+.artifact-html-frame { display: block; width: 100%; min-height: 240px; border: 0; background: #fff; }
+.artifact-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.artifact-package-meta { display: grid; gap: 4px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--cg-border-default, #ddd); }
+.artifact-package-row { display: flex; gap: 8px; min-width: 0; }
+.artifact-package-key { flex: 0 0 64px; color: var(--cg-text-tertiary, #888); font-size: 12px; }
+.artifact-package-val { min-width: 0; overflow-wrap: anywhere; font-size: 12.5px; }
+.artifact-tech pre, .activity-tech pre, .panel-feed-tech pre { max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; margin: 4px 0; font-size: 11px; }
+.panel-outcome-summary { margin: 6px 0; padding: 8px 10px; border-radius: 8px; background: color-mix(in srgb, var(--cg-accent, #4a90e2) 8%, transparent); font-size: 12px; line-height: 1.45; font-weight: 600; }
+.panel-artifact-title { margin: 4px 0 6px; font-size: 12.5px; font-weight: 600; overflow-wrap: anywhere; }
+.decision-option-card { text-align: left; cursor: pointer; }
+.wake-pending-actions { display: inline-flex; gap: 8px; align-items: center; }
+details.tech-details > summary { cursor: pointer; }

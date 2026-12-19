@@ -82,22 +82,18 @@
     if (selectedQuestId) { var found = qs.find(function (q) { return q.quest_id === selectedQuestId; }); if (found) return found; }
     return qs.find(function (q) { return q.phase === 'active'; }) || qs.find(function (q) { return q.phase === 'awaiting_human'; }) || qs[0] || null;
   }
-  function a2aLabel(q) {
+  function humanStage(q) {
     if (!q) return '';
-    var st = q.a2a_state || (q.phase === 'awaiting_human' ? 'input_required' : q.phase === 'resolved' ? 'completed' : q.phase === 'aborted' ? 'canceled' : 'working');
-    var map = {
-      submitted: zh ? '已接单，等待回应' : 'Submitted',
-      working: zh ? '执行中' : 'Working',
-      completed: zh ? '已完成' : 'Completed',
-      failed: zh ? '失败 · 可重试' : 'Failed',
-      canceled: zh ? '已取消' : 'Canceled',
-      input_required: zh ? '等你补充' : 'Input required',
-      rejected: zh ? '未采纳' : 'Rejected',
-      auth_required: zh ? '需要授权' : 'Auth required',
-      unspecified: zh ? '待确认' : 'Pending',
-    };
-    return map[st] || (zh ? '执行中' : 'Working');
+    if (q.phase === 'resolved') return zh ? '已收敛' : 'Resolved';
+    if (q.phase === 'awaiting_human') return zh ? '待你拍板' : 'Awaiting your call';
+    if (q.phase === 'aborted') return zh ? '已暂停' : 'Paused';
+    var acts = (state.snapshot && state.snapshot.activity) || [];
+    var cx = !!(q.conclusion && q.conclusion.counterexample) || acts.some(function (a) { return a.quest_id === q.quest_id && a.counterexample; });
+    var stage = String(q.stage || '').toLowerCase();
+    if (cx || stage === 'falsification' || stage === 'counterexample' || (q.round || 0) >= 3) return zh ? '反例检验' : 'Counterexample check';
+    return zh ? '分歧讨论' : 'Open discussion';
   }
+  function a2aLabel(q) { return humanStage(q); }
   function refresh() {
     return U.request('state/full', {}).then(function (res) {
       if (res && res.snapshot) onState({ type: 'state', snapshot: res.snapshot, routine: res.routine, companions: res.companions, targets: res.targets });
@@ -179,6 +175,25 @@
     setText('panel-conclusion-status', a2aLabel(q));
     setText('panel-canvas-updated', q.last_activity_at ? formatTime(q.last_activity_at) : '');
     md(summary, c.summary || q.topic || '');
+    var artTitle = $('panel-artifact-title');
+    var art = null;
+    var arts = (snap.artifacts || []).filter(function (a) { return a.quest_id === q.quest_id; });
+    if (arts.length) art = arts[arts.length - 1];
+    else if (c.artifact && c.artifact.title) art = c.artifact;
+    if (artTitle) {
+      if (art && (art.title || c.artifact && c.artifact.title)) {
+        artTitle.classList.remove('hidden');
+        artTitle.textContent = (zh ? '交付成果：' : 'Deliverable: ') + (art.title || (c.artifact && c.artifact.title)) + (art.version ? ' · v' + art.version : '') + (art.summary ? ' — ' + plainText(art.summary) : '');
+      } else { artTitle.classList.add('hidden'); artTitle.textContent = ''; }
+    }
+    var outcome = $('panel-outcome-summary');
+    if (outcome) {
+      var author = art && art.author_profile ? art.author_profile.display_name : '';
+      if (!author && art && art.author_member && snap.profiles && snap.profiles[art.author_member]) author = snap.profiles[art.author_member].display_name || snap.profiles[art.author_member].agent_name || '';
+      var outTitle = art && art.title ? plainText(art.title).slice(0, 40) : plainText(c.summary || q.topic || '').slice(0, 48);
+      var next = q.phase === 'resolved' ? (zh ? '下一步：采纳或取用成果' : 'Next: accept deliverable') : q.phase === 'awaiting_human' ? (zh ? '下一步：等你拍板' : 'Next: your call') : (zh ? '下一步：继续反例检验' : 'Next: counterexample check');
+      outcome.textContent = (zh ? '在做什么：' : 'Doing: ') + plainText(q.topic || '').slice(0, 40) + ' → ' + (author ? (author + (zh ? ' 做成了：' : ' delivered: ')) : (zh ? '成果：' : 'Deliverable: ')) + outTitle + ' → ' + next;
+    }
     if (c.default_assumption) meta.appendChild(el('div', { text: T.defaultAssumption + '：' + c.default_assumption }));
     if (c.artifact && c.artifact.title) meta.appendChild(el('div', { text: T.viewArtifact + '：' + c.artifact.title + (c.artifact.version ? ' · v' + c.artifact.version : '') }));
     var diffBox = $('panel-conclusion-diff');
@@ -306,6 +321,12 @@
         main.appendChild(at); main.appendChild(ap);
       }
       if (item.kind !== 'pass') row.appendChild(makeAvatar(p, comps, 'avatar-sm'));
+      var tech = el('details', { className: 'tech-details panel-feed-tech' });
+      tech.appendChild(el('summary', { text: zh ? '技术详情' : 'Technical details' }));
+      var techPayload = {};
+      ['id', 'xdt_card_id', 'attribution_basis', 'epoch_id', 'spk_fingerprint', 'member_id'].forEach(function (k) { if (item[k]) techPayload[k === 'id' ? 'event_id' : k] = item[k]; });
+      tech.appendChild(el('pre', { text: JSON.stringify(techPayload, null, 2) }));
+      main.appendChild(tech);
       row.appendChild(main);
       feed.appendChild(row);
     });

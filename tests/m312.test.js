@@ -389,7 +389,7 @@ test('v2.6.1 review fixes: allCompanions merges in place and preserves host-conf
     await cdp.send('Runtime.enable');
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: BROWSER_BRIDGE_POLYFILL });
     await cdp.navigate(`http://127.0.0.1:${port}/main.html?theme=light`);
-    await waitFor(async () => await cdp.evaluate(`typeof window.GuildDemoMessage === 'function' && !!document.querySelector('#open-partners-btn')`), 6000, 'main page ready');
+    await waitFor(async () => await cdp.evaluate(`typeof window.GuildDemoMessage === 'function' && !!document.querySelector('#manage-partners-topbar-btn')`), 6000, 'main page ready');
     await wait(250);
     const demoMsg = await cdp.evaluate(`window.GuildDemoMessage()`);
     const host = { id: 'comp_r', companion_id: 'comp_r', name: '远端乙', description: 'cross', status: 'idle', activity: { phase: 'idle' }, locality: 'remote', device_name: 'MAC-HOST', home: { isSelf: false, online: true, deviceName: 'MAC-HOST' }, avatar: { src: null, fallback: '乙' }, interactions: [] };
@@ -401,7 +401,7 @@ test('v2.6.1 review fixes: allCompanions merges in place and preserves host-conf
     demoMsg.snapshot.passport = [{ companion_id: 'comp_r', allowed: false, guild_ids: [], name: '远端乙', description: 'cross', avatar_glyph: '乙', source: 'cindy', locality: 'remote', wrong_device: true, device_name: 'MAC-HOST', updated_at: Date.now(), agent_card: null }];
     bridge.broadcastSse({ type: 'state', snapshot: demoMsg.snapshot, routine: demoMsg.routine, companions: demoMsg.companions, targets: demoMsg.targets });
     await waitFor(async () => await cdp.evaluate(`document.querySelector('#active-guild-name') && document.querySelector('#active-guild-name').textContent.length > 0`), 4000, 'state applied');
-    await cdp.evaluate(`document.querySelector('#open-partners-btn').click()`);
+    await cdp.evaluate(`document.querySelector('#manage-partners-topbar-btn').click()`);
     await waitFor(async () => await cdp.evaluate(`!!document.querySelector('.remote-device-section .device-row[data-companion-id="comp_r"]')`), 5000, 'remote row rendered');
     const info = await cdp.evaluate(`(() => {
       var row = document.querySelector('.remote-device-section .device-row[data-companion-id="comp_r"]');

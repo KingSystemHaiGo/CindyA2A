@@ -180,6 +180,10 @@ function fail(code, message, extra = {}) {
   throw new PluginError(code, message, extra);
 }
 
+function normalizeMaxUses(v, fallback = 1) {
+  return Number.isInteger(v) && v >= 1 && v <= 5 ? v : fallback;
+}
+
 function isPlainObject(v) {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
   const p = Object.getPrototypeOf(v);
@@ -680,7 +684,7 @@ class WorkerCore {
   }
 
   _pluginVersion() {
-    try { return JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'ghost.json'), 'utf8')).version || '2.9.0'; } catch { return '2.9.0'; }
+    try { return JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'ghost.json'), 'utf8')).version || '2.9.1'; } catch { return '2.9.1'; }
   }
 
   _bootRecoverySummary() {
@@ -707,7 +711,7 @@ class WorkerCore {
   }
 
   _diagExport(limit = 50) {
-    let version = '2.9.0';
+    let version = '2.9.1';
     try { version = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'ghost.json'), 'utf8')).version || version; } catch { /* keep fallback */ }
     const conn = this.engine ? (this.engine.connected ? 'connected' : (this.transport?.state || 'disconnected')) : 'disconnected';
     const reconnecting = !!this._reconnectTimer || (this._reconnectAttempts > 0 && conn !== 'connected' && !!this.config.relay);
@@ -1416,6 +1420,8 @@ class WorkerCore {
     meta.name = this.config.guildName || meta.name;
   }
 
+  _isActiveArchived() { return this._activeGuildMeta().archived === true; }
+
   _unreadFromContext(ctx) {
     if (!ctx) return 0;
     const since = (ctx.readState && ctx.readState.last_read_at) || 0;
@@ -1488,6 +1494,8 @@ class WorkerCore {
       } else if (g.kind === 'relay') conn = (g.context?.relay?.sessionToken) ? 'saved' : 'offline';
       out.push({
         id: g.id, name: g.name, kind: g.kind || 'local', unread, connection: conn,
+        archived: g.archived === true, archived_at: g.archived_at || null, deleted_by_host: g.deleted_by_host === true,
+        readonly: g.archived === true, can_delete: g.id !== 'local-guild',
         squads: (g.squads || []).map((s) => ({ ...s })),
       });
     }
@@ -2080,6 +2088,7 @@ class WorkerCore {
 
   _scheduleReconnect() {
     if (this._reconnectTimer || this._relayLeaving) return;
+    if (this._activeGuildMeta().archived) return;
     const rl = this.config.relay;
     if (!rl || !rl.origin || !rl.sessionToken) return;
     const base = Number(process.env.CINDY_A2A_RECONNECT_BASE_MS || 1000);
@@ -2112,6 +2121,7 @@ class WorkerCore {
 
   async _attemptReconnect() {
     if (this._relayLeaving || this._reconnectInFlight) return;
+    if (this._activeGuildMeta().archived) { this._cancelReconnect(); return; }
     const rl = this.config.relay;
     if (!rl || !rl.origin || !rl.sessionToken) { this._cancelReconnect(); return; }
     const epoch = this._relayEpoch || 0;
@@ -2575,6 +2585,23 @@ class WorkerCore {
     }
     const signerPubkey = this.log.pubkeys.get(ev.member_id) || null;
     if (signerPubkey && this._isBlockedPubkey(signerPubkey)) return;
+    if (ev.type === 'guild.deleted') {
+      const meta = this._activeGuildMeta();
+      meta.archived = true;
+      meta.deleted_by_host = true;
+      meta.archived_at = ev.ts || this.now();
+      this._relayEpoch = (this._relayEpoch || 0) + 1;
+      this._cancelReconnect();
+      this.config.relay = null;
+      if (this._sleepingGuilds) this._sleepingGuilds[this.config.guildId] = { since: this.now(), reason: 'host_deleted' };
+      this._diag('guild', 'host_deleted_received', { guild_id: this.config.guildId, by: ev.member_id || null });
+      try { await this._disconnectCurrentEngine(); } catch { /* ignore */ }
+      try { await this._stopP2PClient(); } catch { /* ignore */ }
+      try { await this._stopP2PHost(); } catch { /* ignore */ }
+      this._saveState();
+      this._emitStateChanged();
+      return;
+    }
     if (ev.type === 'security.ban') {
       const p = ev.payload || {};
       if (p.ban_id && p.target_pubkey) {
@@ -3017,6 +3044,7 @@ class WorkerCore {
 
   async _appendEvent(type, payload, opts = {}) {
     this._ensureReady();
+    if (this._activeGuildMeta().archived) fail('E_GUILD_ARCHIVED', '公会已归档/休眠，只读不可写入');
     const dlpBannedWords = this.config.bannedWords || [];
     let ev;
     try {
@@ -3358,6 +3386,9 @@ class WorkerCore {
         id: this.config.guildId,
         name: activeMeta.name,
         kind: activeMeta.kind || 'local',
+        archived: activeMeta.archived === true,
+        archived_at: activeMeta.archived_at || null,
+        deleted_by_host: activeMeta.deleted_by_host === true,
         squads: (activeMeta.squads || []).map((s) => ({ ...s })),
         project_target: activeMeta.project_target ? { ...activeMeta.project_target } : null,
         members,
@@ -3616,6 +3647,120 @@ class WorkerCore {
         this._saveState();
         this._emitStateChanged();
         return { ok: true, snapshot: this._snapshot() };
+      }
+      case 'guild/rename': {
+        this._loadLocalIdentity();
+        this._ensureReady();
+        checkKeys(p, ['guild_id', 'name'], 'params');
+        const gid = optString(p, 'guild_id', { max: 120 }) || this.config.guildId;
+        const target = this.guilds[gid];
+        if (!target) fail('E_GUILD_NOT_FOUND', `guild not found: ${gid}`);
+        const name = reqString(p, 'name', { max: 60 }).trim();
+        if (!name) fail('E_INVALID_ARGS', 'name required');
+        target.name = name;
+        if (gid === this.config.guildId) this.config.guildName = name;
+        if (target.context) target.context.guildName = name;
+        this._saveState();
+        this._emitStateChanged();
+        this._diag('guild', 'renamed', { guild_id: gid, name });
+        return { ok: true, guild: { id: gid, name, kind: target.kind || 'local', archived: target.archived === true }, guilds: this._guildSummaries(), snapshot: this._snapshot() };
+      }
+      case 'guild/archive': {
+        this._loadLocalIdentity();
+        this._ensureReady();
+        checkKeys(p, ['guild_id', 'archived'], 'params');
+        const gid = optString(p, 'guild_id', { max: 120 }) || this.config.guildId;
+        const target = this.guilds[gid];
+        if (!target) fail('E_GUILD_NOT_FOUND', `guild not found: ${gid}`);
+        if (p.archived === false) {
+          target.archived = false;
+          target.archived_at = null;
+          if (this._sleepingGuilds) delete this._sleepingGuilds[gid];
+          this._saveState(); this._emitStateChanged();
+          return { ok: true, guild: { id: gid, name: target.name, archived: false }, guilds: this._guildSummaries(), snapshot: this._snapshot() };
+        }
+        target.archived = true;
+        target.archived_at = this.now();
+        if (gid === this.config.guildId) {
+          this._saveActiveContextToMeta();
+          this._relayEpoch = (this._relayEpoch || 0) + 1;
+          this._cancelReconnect();
+          await this._disconnectCurrentEngine().catch(() => {});
+          await this._stopP2PHost().catch(() => {});
+          if (this.hostedRelay) await this.hostedRelay.stop().catch(() => {});
+          this._p2pHostOffline = null;
+          this.config.relay = null;
+          this._sleepingGuilds[gid] = { since: this.now(), reason: 'archived' };
+        } else {
+          if (this._sleepingGuilds) this._sleepingGuilds[gid] = { since: this.now(), reason: 'archived' };
+        }
+        this._saveState();
+        this._emitStateChanged();
+        this._diag('guild', 'archived', { guild_id: gid });
+        return { ok: true, guild: { id: gid, name: target.name, archived: true, archived_at: target.archived_at }, guilds: this._guildSummaries(), snapshot: this._snapshot() };
+      }
+      case 'guild/delete': {
+        this._loadLocalIdentity();
+        this._ensureReady();
+        checkKeys(p, ['guild_id', 'confirmed'], 'params');
+        const gid = optString(p, 'guild_id', { max: 120 }) || this.config.guildId;
+        if (gid === 'local-guild') fail('E_GUILD_PROTECTED', '默认本地公会 local-guild 不可删除');
+        if (p.confirmed !== true) fail('E_CONFIRM_REQUIRED', '删除公会必须经本机确认后执行');
+        const target = this.guilds[gid];
+        if (!target) fail('E_GUILD_NOT_FOUND', `guild not found: ${gid}`);
+        const wasActive = gid === this.config.guildId;
+        this._relayEpoch = (this._relayEpoch || 0) + 1;
+        if (wasActive) {
+          this._cancelReconnect();
+          try {
+            if (!target.archived && this.log) {
+              await this._appendEvent('guild.deleted', { guild_id: gid, guild_name: target.name, deleted_at: this.now(), reason: 'host_deleted' }, { ts: this.now() });
+            }
+          } catch (e) { this._diag('guild', 'delete_broadcast_failed', { guild_id: gid, error_code: e.code || 'E_BROADCAST' }); }
+          await this._disconnectCurrentEngine().catch(() => {});
+          await this._stopP2PHost().catch(() => {});
+          if (this.hostedRelay) await this.hostedRelay.stop().catch(() => {});
+          this.config.relay = null;
+        }
+        delete this.guilds[gid];
+        for (const [invId, inv] of Object.entries(this.invites || {})) if (inv && inv.guild_id === gid) delete this.invites[invId];
+        for (const [pk, item] of Object.entries(this.pendingWakes || {})) if (item && item.guild_id === gid) delete this.pendingWakes[pk];
+        for (const [lk, rec] of Object.entries(this.deliveryLedger || {})) if (rec && rec.guild_id === gid) delete this.deliveryLedger[lk];
+        const prefix = `${gid}:`;
+        for (const mapKey of ['perCompanion', 'topicCalls', 'inFlight', 'failures', 'generation', 'lastWake']) {
+          const map = this.wakeBudget && this.wakeBudget[mapKey];
+          if (!map || typeof map !== 'object') continue;
+          for (const k of Object.keys(map)) if (k.startsWith(prefix)) delete map[k];
+        }
+        for (const resId of Object.keys((this.wakeBudget && this.wakeBudget.reservations) || {})) {
+          const res = this.wakeBudget.reservations[resId];
+          if (res && res.guild_id === gid) delete this.wakeBudget.reservations[resId];
+        }
+        if (this.wakeBudget && this.wakeBudget.deviceHourByGuild) delete this.wakeBudget.deviceHourByGuild[gid];
+        if (this.wakeBudget && this.wakeBudget.circuitOpenUntilByGuild) delete this.wakeBudget.circuitOpenUntilByGuild[gid];
+        if (this._sleepingGuilds) delete this._sleepingGuilds[gid];
+        for (const pe of Object.values(this.passport || {})) {
+          if (!pe || !Array.isArray(pe.guild_ids)) continue;
+          pe.guild_ids = pe.guild_ids.filter((x) => x !== gid);
+          if (pe.guild_ids.length === 0) pe.allowed = false;
+        }
+        if (wasActive) {
+          if (!this.guilds['local-guild']) {
+            this.guilds['local-guild'] = {
+              id: 'local-guild', name: '我的公会', kind: 'local', createdAt: this.now(),
+              squads: [{ id: `sq_${sha256Hex('local-guild').slice(0, 8)}`, name: '核心小组' }],
+              member_profiles: {}, local_companions: [], agent_cards: {}, pending_cards: [], context: null,
+            };
+          }
+          this._applyContext(this.guilds['local-guild'].context || { guildName: this.guilds['local-guild'].name || '我的公会' }, 'local-guild');
+          this.config.guildId = 'local-guild';
+          this.config.guildName = this.guilds['local-guild'].name || '我的公会';
+          this.config.relay = null;
+        }
+        this._saveState();
+        this._emitStateChanged();
+        this._diag('guild', 'deleted', { guild_id: gid, was_active: wasActive });
+        return { ok: true, deleted: gid, active_guild_id: this.config.guildId, guilds: this._guildSummaries(), snapshot: this._snapshot() };
       }
       case 'guild/setProjectTarget': {
         this._ensureReady();
@@ -4269,6 +4414,7 @@ class WorkerCore {
             invite_id: inv.inviteId || null,
             invite_nonce: inv.inviteNonce || null,
             expires_at: inv.expiresAt || null,
+            max_uses: inv.maxUses || 1,
             requires_explicit_confirm: true,
           };
         } catch (e) {
@@ -5082,13 +5228,14 @@ class WorkerCore {
     return s;
   }
 
-  async _mintRelayJoinToken(origin, spkiFingerprint, adminToken, ttlMs) {
+  async _mintRelayJoinToken(origin, spkiFingerprint, adminToken, ttlMs, maxUses = 1) {
     const check = validateRelayOrigin(origin, { spkiFingerprint: spkiFingerprint || null });
     if (!check.ok) fail(check.code, check.reason);
     const httpOrigin = check.origin.replace(/^ws/, 'http');
+    const mu = normalizeMaxUses(maxUses, 1);
     let res;
     try {
-      res = await postJsonPinned(`${httpOrigin}/admin/token`, { 'x-admin-token': adminToken }, { ttl_ms: ttlMs }, { expectedSpki: check.spki ? check.spki.canonical : null, timeoutMs: 5000 });
+      res = await postJsonPinned(`${httpOrigin}/admin/token`, { 'x-admin-token': adminToken }, { ttl_ms: ttlMs, max_uses: mu }, { expectedSpki: check.spki ? check.spki.canonical : null, timeoutMs: 5000 });
     } catch (e) {
       fail(e.code || 'E_RELAY_MINT_FAILED', e.message);
     }
@@ -5114,6 +5261,7 @@ class WorkerCore {
     if (hostPubkey) frag += `&hk=${encodeURIComponent(Buffer.from(String(hostPubkey), 'utf8').toString('base64url'))}`;
     if (invite) {
       frag += `&iv=${encodeURIComponent(invite.id)}&in=${encodeURIComponent(invite.nonce)}&ex=${encodeURIComponent(String(invite.expires_at))}`;
+      if ((invite.max_uses || 1) > 1) frag += `&mu=${invite.max_uses}`;
     }
     return `${httpOrigin.replace(/\/+$/, '')}/j/${encodeURIComponent(guildId)}#${frag}`;
   }
@@ -5122,14 +5270,29 @@ class WorkerCore {
     return this.identity && this.identity.fingerprint ? String(this.identity.fingerprint).slice(0, 16) : null;
   }
 
-  _createInviteRecord({ guildId, origin, inviteHttpOrigin, relayHttpOrigin, relaySpki, joinToken, tokenHash, expiresAt }) {
+  _inviteUsedMembers(invite) {
+    if (!invite) return [];
+    const list = Array.isArray(invite.used_by_members) ? invite.used_by_members.slice() : [];
+    if (invite.used_by && !list.includes(invite.used_by)) list.push(invite.used_by);
+    return list;
+  }
+
+  _inviteUsage(invite) {
+    const max = normalizeMaxUses(invite && invite.max_uses, 1);
+    const used = this._inviteUsedMembers(invite);
+    return { max_uses: max, used_count: used.length, remaining: Math.max(0, max - used.length), used_by_members: used };
+  }
+
+  _createInviteRecord({ guildId, origin, inviteHttpOrigin, relayHttpOrigin, relaySpki, joinToken, tokenHash, expiresAt, maxUses }) {
+    const mu = normalizeMaxUses(maxUses, 1);
     const invite = {
       id: `inv_${crypto.randomBytes(8).toString('hex')}`,
       nonce: crypto.randomBytes(24).toString('base64url'),
       guild_id: guildId, origin, http_origin: inviteHttpOrigin,
       relay_http_origin: relayHttpOrigin || inviteHttpOrigin, relay_spki: relaySpki || null,
       token_hash: tokenHash || sha256Hex(joinToken),
-      expires_at: expiresAt, revoked: false, used_by: null, used_at: null,
+      expires_at: expiresAt, revoked: false, used_by: null, used_by_members: [], use_count: 0, used_at: null,
+      max_uses: mu,
       created_at: this.now(),
     };
     this.invites[invite.id] = invite;
@@ -5138,7 +5301,7 @@ class WorkerCore {
 
   async _relayMintInvite(p) {
     this._ensureReady();
-    checkKeys(p, ['origin', 'adminToken', 'spkiFingerprint', 'ttl_ms', 'guild_id', 'guild_name'], 'params');
+    checkKeys(p, ['origin', 'adminToken', 'spkiFingerprint', 'ttl_ms', 'guild_id', 'guild_name', 'max_uses'], 'params');
     const adminToken = reqString(p, 'adminToken', { max: 500 });
     const originInput = optString(p, 'origin', { max: 500 }) || (this.config.relay && this.config.relay.origin) || '';
     const origin = this._normalizeRelayWsInput(originInput);
@@ -5147,12 +5310,15 @@ class WorkerCore {
     if (!Number.isInteger(ttlMs) || ttlMs < 1000 || ttlMs > 30 * 24 * 3600 * 1000) fail('E_INVALID_ARGS', 'ttl_ms must be 1000..2592000000');
     const guildId = optString(p, 'guild_id', { max: 120 }) || this.config.guildId;
     const guildName = optString(p, 'guild_name', { max: 80 }) || this._activeGuildMeta().name;
+    const maxUses = p.max_uses === undefined ? 1 : p.max_uses;
+    if (!Number.isInteger(maxUses) || maxUses < 1 || maxUses > 5) fail('E_INVALID_ARGS', 'max_uses must be 1..5');
     const guildFingerprint = sha256Hex(`cindy-a2a/guild/${guildId}`).slice(0, 16);
-    const minted = await this._mintRelayJoinToken(origin, spki, adminToken, ttlMs);
+    const minted = await this._mintRelayJoinToken(origin, spki, adminToken, ttlMs, maxUses);
     const invite = this._createInviteRecord({
       guildId, origin: minted.inviteOrigin, inviteHttpOrigin: minted.inviteHttpOrigin,
       relayHttpOrigin: minted.relayHttpOrigin, relaySpki: minted.check.spki ? minted.check.spki.canonical : null,
       joinToken: minted.token.join_token, tokenHash: minted.token.token_hash, expiresAt: minted.token.expires_at,
+      maxUses,
     });
     const hostFp = this._hostFingerprintShort();
     const hostPub = this.identity ? this.identity.publicKeyBase64 : null;
@@ -5164,6 +5330,7 @@ class WorkerCore {
       guild_id: guildId, guild_name: guildName, guild_fingerprint: guildFingerprint,
       host_fingerprint: hostFp, host_fingerprint_short: hostFp ? hostFp.slice(0, 8) : null,
       invite_id: invite.id, invite_nonce: invite.nonce, expires_at: invite.expires_at,
+      max_uses: invite.max_uses, remaining_uses: this._inviteUsage(invite).remaining,
       join_token_masked: `${minted.token.join_token.slice(0, 3)}…${minted.token.join_token.slice(-2)}`,
       warning: minted.inviteWarning, plaintext_lan: minted.inviteOrigin.startsWith('ws://'),
     };
@@ -5173,7 +5340,10 @@ class WorkerCore {
     let frag = `${joinToken}&g=${encodeURIComponent(guildName || '')}&fp=${encodeURIComponent(guildFingerprint || '')}`;
     if (hostFingerprint) frag += `&hf=${encodeURIComponent(String(hostFingerprint).slice(0, 32))}`;
     if (hostPubkey) frag += `&hk=${encodeURIComponent(Buffer.from(String(hostPubkey), 'utf8').toString('base64url'))}`;
-    if (invite) frag += `&iv=${encodeURIComponent(invite.id)}&in=${encodeURIComponent(invite.nonce)}&ex=${encodeURIComponent(String(invite.expires_at))}`;
+    if (invite) {
+      frag += `&iv=${encodeURIComponent(invite.id)}&in=${encodeURIComponent(invite.nonce)}&ex=${encodeURIComponent(String(invite.expires_at))}`;
+      if ((invite.max_uses || 1) > 1) frag += `&mu=${invite.max_uses}`;
+    }
     if (topic) frag += `&pt=${encodeURIComponent(topic)}`;
     return `cindy-a2a://p2p/${encodeURIComponent(guildId)}#${frag}`;
   }
@@ -5193,13 +5363,15 @@ class WorkerCore {
 
   async _relayHostCore(p, extras = {}) {
     this._ensureReady();
-    checkKeys(p, ['origin', 'adminToken', 'spkiFingerprint', 'ttl_ms', 'guild_id', 'guild_name'], 'params');
+    checkKeys(p, ['origin', 'adminToken', 'spkiFingerprint', 'ttl_ms', 'guild_id', 'guild_name', 'max_uses'], 'params');
     const adminToken = reqString(p, 'adminToken', { max: 500 });
     const originInput = optString(p, 'origin', { max: 500 }) || (this.config.relay && this.config.relay.origin) || '';
     const origin = this._normalizeRelayWsInput(originInput);
     const spki = optString(p, 'spkiFingerprint', { max: 200 }) || (this.config.relay && this.config.relay.spkiFingerprint) || '';
     const ttlMs = p.ttl_ms === undefined ? 24 * 3600 * 1000 : p.ttl_ms;
     if (!Number.isInteger(ttlMs) || ttlMs < 1000 || ttlMs > 30 * 24 * 3600 * 1000) fail('E_INVALID_ARGS', 'ttl_ms must be 1000..2592000000');
+    const maxUses = p.max_uses === undefined ? normalizeMaxUses(extras.maxUses, 1) : p.max_uses;
+    if (!Number.isInteger(maxUses) || maxUses < 1 || maxUses > 5) fail('E_INVALID_ARGS', 'max_uses must be 1..5');
     const requestedGuildId = optString(p, 'guild_id', { max: 120 }) || this.config.guildId;
     if (requestedGuildId !== this.config.guildId) fail('E_GUILD_MISMATCH', 'relay guild id must match current guild id for hosting');
     const guildId = this.config.guildId;
@@ -5243,11 +5415,12 @@ class WorkerCore {
       }
     }
     // Mint a fresh one-time token for an external friend.
-    const inviteMint = await this._mintRelayJoinToken(check.origin, check.spki ? check.spki.canonical : spki, adminToken, ttlMs);
+    const inviteMint = await this._mintRelayJoinToken(check.origin, check.spki ? check.spki.canonical : spki, adminToken, ttlMs, maxUses);
     const invite = this._createInviteRecord({
       guildId, origin: inviteMint.inviteOrigin, inviteHttpOrigin: inviteMint.inviteHttpOrigin,
       relayHttpOrigin: inviteMint.relayHttpOrigin, relaySpki: inviteMint.check.spki ? inviteMint.check.spki.canonical : null,
       joinToken: inviteMint.token.join_token, tokenHash: inviteMint.token.token_hash, expiresAt: inviteMint.token.expires_at,
+      maxUses,
     });
     const hostFp = this._hostFingerprintShort();
     const hostPub = this.identity ? this.identity.publicKeyBase64 : null;
@@ -5266,6 +5439,7 @@ class WorkerCore {
       guild_id: guildId, guild_name: guildName, guild_fingerprint: guildFingerprint,
       host_fingerprint: hostFp, host_fingerprint_short: hostFp ? hostFp.slice(0, 8) : null,
       invite_id: invite.id, invite_nonce: invite.nonce, expires_at: invite.expires_at,
+      max_uses: invite.max_uses, remaining_uses: this._inviteUsage(invite).remaining,
       join_token_masked: `${inviteMint.token.join_token.slice(0, 3)}…${inviteMint.token.join_token.slice(-2)}`,
       warning: inviteMint.inviteWarning, plaintext_lan: inviteMint.inviteOrigin.startsWith('ws://'), snapshot: this._snapshot(),
       hosted_relay: this.hostedRelay ? this.hostedRelay.snapshot() : null,
@@ -5324,6 +5498,7 @@ class WorkerCore {
           guild_name: inv.guildName || null,
           invite_id: inv.inviteId || null,
           expires_at: inv.expiresAt || null,
+          max_uses: inv.maxUses || 1,
           warning: null,
           public_origin: null,
         };
@@ -5361,6 +5536,7 @@ class WorkerCore {
       guild_name: (inv && inv.guildName) || null,
       invite_id: inv && inv.inviteId || null,
       expires_at: inv && inv.expiresAt || null,
+      max_uses: (inv && inv.maxUses) || 1,
       warning: check.warning || null,
       public_origin: res.json.public_origin || null,
     };
@@ -5375,12 +5551,22 @@ class WorkerCore {
     const invite = this.invites[info.invite_id];
     if (!invite || invite.guild_id !== this.config.guildId) { this._recordValidationError('E_INVITE_INVALID', 'join request references unknown invite'); return; }
     if (invite.revoked) { this._recordValidationError('E_INVITE_REVOKED', 'join request references revoked invite'); return; }
-    if (invite.used_by) { this._recordValidationError('E_INVITE_USED', 'invite already used'); return; }
+    const maxUses = normalizeMaxUses(invite.max_uses, 1);
+    const usedMembers = this._inviteUsedMembers(invite);
+    if (usedMembers.length >= maxUses && !usedMembers.includes(info.member_id)) { this._recordValidationError('E_INVITE_USED', 'invite already used'); return; }
     if (invite.expires_at <= this.now()) { this._recordValidationError('E_INVITE_EXPIRED', 'invite expired'); return; }
     if (info.invite_nonce !== invite.nonce) { this._recordValidationError('E_INVITE_NONCE', 'invite nonce mismatch'); return; }
     const existing = this.log.pubkeys.get(info.member_id);
     if (existing && existing !== info.pubkey) { this._recordValidationError('E_PUBKEY_CONFLICT', 'member id bound to another public key'); return; }
-    if (existing === info.pubkey) { invite.used_by = info.member_id; invite.used_at = this.now(); this._saveState(); return; }
+    if (existing === info.pubkey) {
+      if (!usedMembers.includes(info.member_id)) usedMembers.push(info.member_id);
+      invite.used_by_members = usedMembers;
+      invite.use_count = usedMembers.length;
+      invite.used_by = usedMembers[0] || info.member_id;
+      invite.used_at = this.now();
+      this._saveState();
+      return;
+    }
     if (this._isBlockedPubkey(info.pubkey)) { this._recordValidationError('E_AUTHOR_BLOCKED', 'joining pubkey is blocked'); return; }
     const proofNonce = canonicalize({
       guild_id: invite.guild_id, invite_id: invite.id, invite_nonce: invite.nonce,
@@ -5390,7 +5576,10 @@ class WorkerCore {
       this._recordValidationError('E_JOIN_PROOF_INVALID', 'join request signature invalid');
       return;
     }
-    invite.used_by = info.member_id;
+    if (!usedMembers.includes(info.member_id)) usedMembers.push(info.member_id);
+    invite.used_by_members = usedMembers;
+    invite.use_count = usedMembers.length;
+    invite.used_by = usedMembers[0] || info.member_id;
     invite.used_at = this.now();
     this._saveState();
     await this._appendEvent('member.admitted', {
@@ -5418,6 +5607,7 @@ class WorkerCore {
 
   async _relayRestore() {
     const restoreStarted = this.now();
+    if (this._activeGuildMeta().archived) return { restored: false, reason: 'E_GUILD_ARCHIVED', archived: true };
     const rl = this.config.relay;
     if (!rl || !rl.origin || !rl.sessionToken) return { restored: false, reason: 'no_pinned_relay' };
     this._loadLocalIdentity();
@@ -5945,11 +6135,13 @@ class WorkerCore {
 
   async _hostingPlan(p) {
     this._ensureReady();
-    checkKeys(p, ['guild_name', 'mode', 'ttl_ms', 'as_companion', 'release_companions', 'origin', 'adminToken', 'spkiFingerprint', 'guild_id'], 'params');
+    checkKeys(p, ['guild_name', 'mode', 'ttl_ms', 'max_uses', 'as_companion', 'release_companions', 'origin', 'adminToken', 'spkiFingerprint', 'guild_id'], 'params');
     const mode = optString(p, 'mode', { max: 16 }) || 'auto';
     if (!['auto', 'lan', 'tunnel', 'custom', 'p2p'].includes(mode)) fail('E_INVALID_ARGS', 'mode must be auto|lan|tunnel|custom|p2p');
     const ttlMs = p.ttl_ms === undefined ? 24 * 3600 * 1000 : p.ttl_ms;
     if (!Number.isInteger(ttlMs) || ttlMs < 1000 || ttlMs > 30 * 24 * 3600 * 1000) fail('E_INVALID_ARGS', 'ttl_ms must be 1000..2592000000');
+    const maxUses = p.max_uses === undefined ? 1 : p.max_uses;
+    if (!Number.isInteger(maxUses) || maxUses < 1 || maxUses > 5) fail('E_INVALID_ARGS', 'max_uses must be 1..5');
     let guildName;
     let selected;
     let effective;
@@ -6026,7 +6218,7 @@ class WorkerCore {
     }));
     this.hostPlans.set(planToken, {
       token: planToken, created_at: this.now(), expires_at: expiresAt,
-      guild_name: guildName, requested_mode: mode, mode: effective, ttl_ms: ttlMs,
+      guild_name: guildName, requested_mode: mode, mode: effective, ttl_ms: ttlMs, max_uses: maxUses,
       as_companion: p.as_companion !== undefined ? p.as_companion : null,
       release_companions: p.release_companions !== undefined ? p.release_companions.slice() : null,
       companions: snapshotCandidates,
@@ -6040,6 +6232,7 @@ class WorkerCore {
       requested_mode: mode,
       mode: effective,
       ttl_ms: ttlMs,
+      max_uses: maxUses,
       cloudflared_detected: !!planExtra.cloudflared_detected,
       p2p: effective === 'p2p',
       transport,
@@ -6055,7 +6248,7 @@ class WorkerCore {
 
   async _toolHostInvite(p) {
     this._ensureReady();
-    checkKeys(p, ['plan_token', 'guild_name', 'mode', 'ttl_ms', 'as_companion', 'release_companions', 'origin', 'adminToken', 'spkiFingerprint', 'guild_id'], 'params');
+    checkKeys(p, ['plan_token', 'guild_name', 'mode', 'ttl_ms', 'max_uses', 'as_companion', 'release_companions', 'origin', 'adminToken', 'spkiFingerprint', 'guild_id'], 'params');
     const token = optString(p, 'plan_token', { max: 200 });
     if (!token) fail('E_HOST_PLAN_REQUIRED', '缺少联机审批方案 plan_token；请先调用 hosting/plan 并完成本机确认弹窗');
     this._pruneHostPlans();
@@ -6067,6 +6260,7 @@ class WorkerCore {
     if (p.guild_name !== undefined && p.guild_name !== planned.guild_name) fail('E_PLAN_MISMATCH', 'guild_name 与已确认方案不一致');
     if (p.mode !== undefined && p.mode !== planned.requested_mode && p.mode !== planned.mode) fail('E_PLAN_MISMATCH', 'mode 与已确认方案不一致');
     if (p.ttl_ms !== undefined && p.ttl_ms !== planned.ttl_ms) fail('E_PLAN_MISMATCH', 'ttl_ms 与已确认方案不一致');
+    if (p.max_uses !== undefined && p.max_uses !== planned.max_uses) fail('E_PLAN_MISMATCH', 'max_uses 与已确认方案不一致');
     if (p.as_companion !== undefined && planned.as_companion !== null && p.as_companion !== planned.as_companion) fail('E_PLAN_MISMATCH', 'as_companion 与已确认方案不一致');
     if (p.release_companions !== undefined && planned.release_companions !== null && JSON.stringify(p.release_companions) !== JSON.stringify(planned.release_companions)) fail('E_PLAN_MISMATCH', 'release_companions 与已确认方案不一致');
     if (planned.mode === 'custom') {
@@ -6080,6 +6274,7 @@ class WorkerCore {
 
     const mode = planned.mode;
     const ttlMs = planned.ttl_ms;
+    const maxUses = planned.max_uses || 1;
     const guildName = planned.guild_name;
     const candidates = planned.companions;
     this._loadLocalIdentity();
@@ -6094,6 +6289,7 @@ class WorkerCore {
           ...(planned.spki_fingerprint ? { spkiFingerprint: planned.spki_fingerprint } : {}),
           ...(planned.guild_id ? { guild_id: planned.guild_id } : {}),
           ttl_ms: ttlMs,
+          max_uses: maxUses,
           guild_name: guildName,
         });
         // Release approved companions only after custom relay authentication succeeded.
@@ -6156,6 +6352,7 @@ class WorkerCore {
           origin: p2pHost.wsOrigin,
           adminToken: p2pHost.adminToken,
           ttl_ms: ttlMs,
+          max_uses: maxUses,
           guild_name: guildName,
         }, {
           linkBuilder: async (info) => {
@@ -6217,6 +6414,7 @@ class WorkerCore {
         origin: mgr._localOrigin,
         adminToken: mgr._adminToken,
         ttl_ms: ttlMs,
+        max_uses: maxUses,
         guild_name: guildName,
       });
       // Only release approved companions AFTER relay/tunnel ready and host authentication succeeded.

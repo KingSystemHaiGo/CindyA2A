@@ -309,11 +309,11 @@ test('M3.8 UI/i18n/static quality: wallpaper-transparent shell, decentralized pe
     'modal-quest', 'modal-guild', 'modal-squad', 'modal-settings', 'modal-constraint',
     'modal-partners', 'partners-tab-companions', 'partners-tab-invite', 'partners-companion-grid',
     'partners-custom-toggle', 'custom-partner-name', 'custom-partner-add-btn', 'partners-retry-btn',
-    'add-partners-btn', 'manage-partners-topbar-btn', 'open-partners-btn',
+    'manage-partners-topbar-btn',
     'quest-start-input', 'quest-start-btn', 'new-guild-name-input', 'create-local-guild-btn',
     'settings-display-name', 'settings-companion-picker', 'settings-tech-details', 'settings-toast',
     'members-online', 'members-thinking', 'members-away', 'companions-notice',
-    'topbar-connection', 'topbar-connection-label', 'open-passport-btn', 'open-passport-topbar-btn',
+    'topbar-connection', 'topbar-connection-label', 'open-passport-btn', 'wake-probe-btn',
     'modal-passport', 'passport-list', 'passport-summary', 'relay-origin-input', 'relay-admin-input',
     'relay-spki-input', 'relay-host-btn', 'relay-mint-invite-btn', 'relay-result', 'relay-warning',
     'relay-copy-btn', 'relay-copy-text-btn', 'passport-invite-link', 'passport-invite-parse-btn',
@@ -454,7 +454,7 @@ test('M3.8 UI/i18n/static quality: wallpaper-transparent shell, decentralized pe
   assert.equal(/毫秒|\b(20000|1800000)\b/.test(settingsHtml), false);
   assert.ok(settingsHtml.includes('settings-tech-details'));
   assert.ok(settingsHtml.indexOf('id="settings-identity"') > settingsHtml.indexOf('id="settings-tech-details"'));
-  for (const id of ['group-profile-title', 'group-privacy-title', 'group-connection-title', 'settings-display-name', 'settings-companion-picker', 'settings-hourly', 'settings-banned', 'settings-invite-link', 'settings-tech-summary-label', 'settings-toast']) {
+  for (const id of ['group-profile-title', 'group-privacy-title', 'group-connection-title', 'settings-display-name', 'settings-companion-picker', 'settings-hourly', 'settings-banned', 'settings-tech-summary-label', 'settings-toast']) {
     assert.ok(settingsHtml.includes(`id="${id}"`), `settings missing #${id}`);
   }
   assert.equal(/settings-save|settings-agent-name|保存名片|保存设置/.test(settingsHtml), false, 'settings auto-save removes save buttons and bare input');

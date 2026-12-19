@@ -233,7 +233,7 @@ test('M2B manifest/locales/UI static compliance (schemaVersion 3, mainView, pane
   assert.equal(manifest.id, 'cindy-a2a');
   assert.equal(manifest.name, '伙伴公会');
   assert.equal(manifest.command, '伙伴公会');
-  assert.equal(manifest.version, '2.9.0');
+  assert.equal(manifest.version, '2.9.1');
   assert.match(manifest.minCindyVersion, /^0\.1\.\d+$/);
   assert.equal(manifest.launch, 'resident');
   assert.equal(manifest.entry, 'main.js');
@@ -311,24 +311,24 @@ test('M2B manifest/locales/UI static compliance (schemaVersion 3, mainView, pane
     'guild-app', 'guild-rail-list', 'channel-sidebar', 'main-stage', 'member-sidebar',
     'active-guild-name', 'connection-dot', 'connection-label', 'squad-list', 'tab-memory', 'tab-gate',
     'members-toggle', 'members-avatar-cluster', 'topbar-connection-label', 'open-passport-btn',
-    'open-passport-topbar-btn', 'modal-passport', 'passport-list', 'relay-origin-input', 'relay-admin-input',
+    'modal-passport', 'passport-list', 'relay-origin-input', 'relay-admin-input',
     'relay-host-btn', 'passport-invite-link', 'empty-quest-title', 'empty-outbound', 'outbound-quick-list',
     'topic-grid', 'topic-game', 'topic-bug', 'topic-memory',
-    'welcome-empty', 'welcome-create-btn', 'welcome-join-btn', 'empty-quest', 'empty-start-btn',
+    'welcome-empty', 'empty-quest',
     'conclusion-canvas', 'conclusion-status', 'conclusion-summary', 'conclusion-artifact',
     'conclusion-default-row', 'conclusion-alternatives-row', 'decision-bar', 'decision-question',
     'decision-options', 'btn-accept-local', 'btn-save-experience', 'activity-feed',
     'btn-constraint-modal', 'btn-abort-modal', 'l0-index', 'memory-cards', 'proposals-list', 'artifacts-list',
-    'members-online', 'members-thinking', 'members-away', 'companions-notice', 'add-partners-btn',
-    'open-partners-btn', 'manage-partners-topbar-btn', 'modal-partners', 'partners-tab-companions',
+    'members-online', 'members-thinking', 'members-away', 'companions-notice',
+    'manage-partners-topbar-btn', 'modal-partners', 'partners-tab-companions',
     'partners-tab-invite', 'partners-companion-grid', 'partners-retry-btn', 'partners-custom-toggle',
     'custom-partner-name', 'custom-partner-desc', 'custom-partner-role', 'custom-partner-add-btn',
-    'partner-invite-link', 'partner-invite-parse-btn', 'partner-invite-join-btn',
+    'partners-open-passport-btn',
     'modal-guild', 'modal-quest', 'modal-squad', 'modal-settings', 'modal-constraint',
     'new-guild-name-input', 'create-local-guild-btn', 'quest-start-input', 'quest-start-btn',
     'new-squad-name-input', 'create-squad-btn', 'alerts-bar',
     'settings-display-name', 'settings-companion-picker', 'settings-hourly',
-    'settings-banned', 'settings-invite-link', 'settings-tech-details', 'settings-pubkey', 'settings-data-dir',
+    'settings-banned', 'settings-tech-details', 'settings-pubkey', 'settings-data-dir',
     'settings-toast',
   ]) assert.ok(mainHtml.includes(`id="${id}"`), `main.html missing #${id}`);
   assert.ok(mainHtml.includes('/ui/i18n.js') && mainHtml.includes('/ui/common.js') && mainHtml.includes('/ui/settings-view.js') && mainHtml.includes('/ui/main-ui.js'));
@@ -352,7 +352,7 @@ test('M2B manifest/locales/UI static compliance (schemaVersion 3, mainView, pane
   const settingsHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'settings.html'), 'utf8');
   for (const id of ['group-profile-title', 'group-privacy-title', 'group-connection-title',
     'settings-identity', 'settings-boundary', 'settings-pubkey', 'settings-relay', 'settings-hourly',
-    'settings-banned', 'settings-data-dir', 'settings-tech-details', 'settings-invite-link',
+    'settings-banned', 'settings-data-dir', 'settings-tech-details',
     'settings-tech-summary-label', 'settings-toast']) {
     assert.ok(settingsHtml.includes(`id="${id}"`), `settings.html missing #${id}`);
   }

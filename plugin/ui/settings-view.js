@@ -276,6 +276,8 @@
     var confirm = $(o.confirm); var guildName = $(o.guildName); var guildAddress = $(o.guildAddress);
     var warning = $(o.warning); var joinBtn = $(o.joinBtn); var cancelBtn = $(o.cancelBtn); var leaveBtn = $(o.leaveBtn);
     var preflightBtn = $(o.preflightBtn); var preflightResult = $(o.preflightResult);
+    if (parseBtn && parseBtn.getAttribute('data-invite-bound') === '1') return;
+    if (parseBtn) parseBtn.setAttribute('data-invite-bound', '1');
     var parsed = null;
     if (preflightBtn && linkInput) preflightBtn.addEventListener('click', function () {
       var link = linkInput.value.trim();
@@ -320,7 +322,7 @@
         parsed = res;
         if (confirm) confirm.classList.remove('hidden');
         if (guildName) guildName.textContent = (T.inviteParsedPrefix || '') + (res.guild_name || (U.isZh() ? '联机公会' : 'Online guild'));
-        if (guildAddress) guildAddress.textContent = res.origin || '';
+        if (guildAddress) guildAddress.textContent = (res.origin || '') + ((res.max_uses && res.max_uses > 1) ? ((U.isZh() ? ' · 最多 ' : ' · up to ') + res.max_uses + (U.isZh() ? ' 人（每次入网仍需对方确认）' : ' joins')) : '');
         if (warning) {
           if (res.warning === 'PLAINTEXT_LAN_ONLY') { warning.textContent = T.lanWarning || ''; warning.classList.add('visible'); }
           else { warning.textContent = ''; warning.classList.remove('visible'); }
@@ -413,17 +415,13 @@
         U.showToast((e && e.message) || T.settingsDiagFailed || 'Diagnostics export failed');
       });
     });
-    var passportBtn = $('open-passport-from-settings');
-    if (passportBtn) passportBtn.addEventListener('click', function () {
-      window.dispatchEvent(new CustomEvent('guild-open-passport'));
-      if (document.body.classList.contains('settings-view')) U.showToast(T.settingsOutboundOpenHint || 'Open the outbound partner passport from the main view');
-    });
-    bindInvite({
-      link: 'settings-invite-link', code: 'settings-invite-code',
-      parseBtn: 'settings-invite-parse-btn', confirm: 'settings-invite-confirm',
-      guildName: 'settings-invite-guild-name', guildAddress: 'settings-invite-guild-address',
-      warning: 'settings-invite-warning', joinBtn: 'settings-invite-join-btn',
-      cancelBtn: 'settings-invite-cancel-btn', leaveBtn: 'settings-relay-leave-btn'
+    ['open-passport-from-settings', 'settings-open-passport-btn'].forEach(function (btnId) {
+      var passportBtn = $(btnId);
+      if (!passportBtn) return;
+      passportBtn.addEventListener('click', function () {
+        window.dispatchEvent(new CustomEvent('guild-open-passport'));
+        if (document.body.classList.contains('settings-view')) U.showToast(T.settingsOutboundOpenHint || '正在打开主界面护照与联机入口…');
+      });
     });
   }
   window.GuildSettingsView = { init: init, render: render, getState: function () { return lastMsg; }, bindInvite: bindInvite, autoSaveSettings: autoSaveSettings };

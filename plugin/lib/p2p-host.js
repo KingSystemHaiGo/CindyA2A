@@ -138,7 +138,9 @@ class P2PHost {
     if (!this.relay || !this.relay.tokens) return false;
     const t = this.relay.tokens.get(sha256HexString(token));
     if (!t) return false;
-    if (t.revoked || t.used) return false;
+    const maxUses = Number.isInteger(t.max_uses) && t.max_uses >= 1 ? t.max_uses : 1;
+    const uses = Number.isInteger(t.uses) ? t.uses : (t.used ? 1 : 0);
+    if (t.revoked || uses >= maxUses) return false;
     if (t.expires_at <= this.now()) return false;
     if (t.member_id && memberId && t.member_id !== memberId) return false;
     if (!memberId || !pubkey) return false;

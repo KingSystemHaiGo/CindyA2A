@@ -7,7 +7,7 @@
 // - Publishes 7 routineEvents with reference-only flat fields.
 // - Never exposes human_* event types or gesture nonces on the tool surface.
 (function () {
-  var PLUGIN_VERSION = '2.9.0';
+  var PLUGIN_VERSION = '2.9.1';
   var CHANNEL_NAME = 'cindy-a2a-ui';
   var GESTURE_TTL_MS = 30000;
   var TOOL_METHODS = {
@@ -442,6 +442,18 @@
     scheduleBroadcast();
     return rec;
   }
+  function isTimeoutConfirmCode(code) {
+    var c = String(code || '');
+    return /(?:^|_)(?:TIMEOUT|ETIMEDOUT|TIMED_OUT|ABORT|ABORTED|ABORT_ERR|DEADLINE_EXCEEDED|NO_RESPONSE)$/i.test(c) || /TIMEOUT|TIMED[_-]?OUT|NO_RESPONSE|DEADLINE_EXCEEDED/i.test(c);
+  }
+  function confirmFailureCode(code) {
+    if (isTimeoutConfirmCode(code)) return 'E_CONFIRM_TIMEOUT';
+    return 'E_CONFIRM_' + String(code || 'UNAVAILABLE').toUpperCase();
+  }
+  function confirmFailureMessage(code, action) {
+    if (confirmFailureCode(code) === 'E_CONFIRM_TIMEOUT') return '本机确认弹窗超时或无响应，已停止，未做任何更改（未' + action + '）；可稍后重试。';
+    return '未能完成本机确认（' + (code || 'UNAVAILABLE') + '），已停止，未做任何更改；可在主界面「待审批」中一键批准或拒绝。';
+  }
   async function nativeConfirm(body, opts) {
     opts = opts || {};
     var payload = { body: sanitizeConfirmLabel(body, 300) };
@@ -455,13 +467,15 @@
     }
     try {
       var r = await cindy.confirm(payload);
+      if (r && (r.timedOut === true || r.timeout === true || r.reason === 'timeout' || isTimeoutConfirmCode(r.errorCode || r.code))) return { ok: false, confirmed: false, timedOut: true, errorCode: String(r.errorCode || r.code || 'TIMEOUT') };
       if (r && r.ok === true && r.confirmed === true) return { ok: true, confirmed: true };
       if (r && r.ok === true && r.confirmed === false) return { ok: true, confirmed: false, declined: true };
       var code = (r && (r.errorCode || r.code)) || 'UNAVAILABLE';
-      return { ok: false, confirmed: false, errorCode: String(code) };
+      return { ok: false, confirmed: false, timedOut: isTimeoutConfirmCode(code), errorCode: String(code) };
     } catch (e) {
       var ec = (e && (e.code || e.errorCode)) || parseErrCode(e && e.message, 'UNAVAILABLE');
-      return { ok: false, confirmed: false, errorCode: String(ec || 'UNAVAILABLE') };
+      if (e && (e.name === 'AbortError' || e.name === 'TimeoutError' || /timeout|timed out|aborted/i.test(String(e.message || '')))) ec = 'TIMEOUT';
+      return { ok: false, confirmed: false, timedOut: isTimeoutConfirmCode(ec), errorCode: String(ec || 'UNAVAILABLE') };
     }
   }
   function pickHostArgs(rawArgs) {
@@ -469,6 +483,7 @@
     if (rawArgs && rawArgs.guild_name !== undefined) args.guild_name = rawArgs.guild_name;
     if (rawArgs && rawArgs.mode !== undefined) args.mode = rawArgs.mode;
     if (rawArgs && rawArgs.ttl_ms !== undefined) args.ttl_ms = rawArgs.ttl_ms;
+    if (rawArgs && rawArgs.max_uses !== undefined) args.max_uses = rawArgs.max_uses;
     if (rawArgs && rawArgs.as_companion !== undefined) args.as_companion = rawArgs.as_companion;
     if (rawArgs && Array.isArray(rawArgs.release_companions)) args.release_companions = rawArgs.release_companions.slice();
     if (rawArgs && rawArgs.origin !== undefined) args.origin = rawArgs.origin;
@@ -492,6 +507,7 @@
         mode: plan.mode || '',
         p2p: !!plan.p2p,
         ttl_ms: plan.ttl_ms || 0,
+        max_uses: plan.max_uses || 1,
         plaintext_lan: !!plan.plaintext_lan,
         relay_origin: plan.relay_origin || '',
         spki_fingerprint: plan.spki_fingerprint || null,
@@ -518,7 +534,8 @@
       ? (plan.plaintext_lan ? '自定义中继 ws 明文' : '自定义中继 wss 加密')
       : (plan.p2p || plan.mode === 'p2p' ? 'P2P 跨公网加密直连'
         : (plan.mode === 'tunnel' ? 'wss 隧道' : 'ws 局域网明文'));
-    return sanitizeConfirmLabel('开启联机：' + plan.guild_name + '（' + modeLabel +
+    var quota = (plan.max_uses || 1) > 1 ? ('；邀请名额 ' + plan.max_uses + ' 人') : '';
+    return sanitizeConfirmLabel('开启联机：' + plan.guild_name + '（' + modeLabel + quota +
       '；放行 ' + (names.length ? names.join('、') : '无') + '）', 200);
   }
   function joinSummary(plan) {
@@ -536,7 +553,8 @@
     } else {
       modeText = plan.mode === 'tunnel' ? 'wss:// 公网隧道（cloudflared 自动）' : 'ws:// 局域网明文';
     }
-    return '开启跨机联机并创建公会「' + sanitizeConfirmLabel(plan.guild_name, 40) + '」？托管方式：' + modeText +
+    var quotaText = (plan.max_uses || 1) > 1 ? ('；邀请名额 ' + plan.max_uses + ' 人（每次入网仍需受邀端本机确认）') : '';
+    return '开启跨机联机并创建公会「' + sanitizeConfirmLabel(plan.guild_name, 40) + '」？托管方式：' + modeText + quotaText +
       '；将放行本机伙伴：' + (names.length ? names.join('、') : '无') + '。';
   }
   function joinConfirmBody(plan) {
@@ -574,7 +592,8 @@
       // Plugin disabled/updated mid-confirm: this is NOT a refusal and must never enter the pending queue or retry.
       if (isLifecycleCode(c.errorCode)) return lifecycleInvalidatedResult();
       recordConfirmFallback('host', hostSummary(plan), c.errorCode, { plan_args: args, plan_fingerprint: planFingerprint('host', plan) });
-      return { ok: false, errorCode: 'E_CONFIRM_' + String(c.errorCode || 'UNAVAILABLE').toUpperCase(), message: '未能完成本机确认（' + (c.errorCode || 'UNAVAILABLE') + '），已停止，未做任何更改；可在主界面「待审批」中一键批准或拒绝。' };
+      var hcode = confirmFailureCode(c.errorCode);
+      return { ok: false, errorCode: hcode, timed_out: hcode === 'E_CONFIRM_TIMEOUT', message: confirmFailureMessage(c.errorCode, '开启联机') };
     }
     return workerRequest('tool/guild_host_invite', hostApplyArgs(plan, args));
   }
@@ -587,7 +606,8 @@
       if (c.declined) return { ok: false, declined: true, errorCode: 'E_CONFIRM_DECLINED', message: '用户已取消，未加入公会。' };
       if (isLifecycleCode(c.errorCode)) return lifecycleInvalidatedResult();
       recordConfirmFallback('join', joinSummary(plan), c.errorCode, { raw_args: args, plan_fingerprint: planFingerprint('join', plan), host_ctx: hostCtx || null });
-      return { ok: false, errorCode: 'E_CONFIRM_' + String(c.errorCode || 'UNAVAILABLE').toUpperCase(), message: '未能完成本机确认（' + (c.errorCode || 'UNAVAILABLE') + '），已停止，未做任何更改；可在主界面「待审批」中一键批准或拒绝。' };
+      var jcode = confirmFailureCode(c.errorCode);
+      return { ok: false, errorCode: jcode, timed_out: jcode === 'E_CONFIRM_TIMEOUT', message: confirmFailureMessage(c.errorCode, '加入公会') };
     }
     return workerRequest('tool/guild_join_invite', Object.assign(joinApplyArgs(args, hostCtx), { plan_token: plan.plan_token }));
   }
@@ -598,19 +618,41 @@
       throw Object.assign(new Error('E_INVALID_ARGS: origin and adminToken are required'), { code: 'E_INVALID_ARGS' });
     }
     var guildName = (p && p.guild_name) || (latestSnapshot && latestSnapshot.guild && latestSnapshot.guild.name) || '';
-    var body = '在自定义中继「' + sanitizeConfirmLabel(origin, 80) + '」上为公会「' + sanitizeConfirmLabel(guildName || '当前公会', 40) + '」生成一次性邀请链接？';
+    var mu = p && Number.isInteger(p.max_uses) && p.max_uses >= 1 && p.max_uses <= 5 ? p.max_uses : 1;
+    var body = '在自定义中继「' + sanitizeConfirmLabel(origin, 80) + '」上为公会「' + sanitizeConfirmLabel(guildName || '当前公会', 40) + '」生成' + (mu > 1 ? ('最多 ' + mu + ' 人可用、每次入网仍需对方确认的') : '一次性') + '邀请链接？';
     var c = await nativeConfirm(body, { confirmText: '生成邀请', cancelText: '暂不' });
     if (!c.confirmed) {
       if (c.declined) return { ok: false, declined: true, errorCode: 'E_CONFIRM_DECLINED', message: '用户已取消，未生成邀请。' };
       if (isLifecycleCode(c.errorCode)) return lifecycleInvalidatedResult();
-      return { ok: false, errorCode: 'E_CONFIRM_' + String(c.errorCode || 'UNAVAILABLE').toUpperCase(), message: '未能完成本机确认（' + (c.errorCode || 'UNAVAILABLE') + '），已停止，未做任何更改。' };
+      var mcode = confirmFailureCode(c.errorCode);
+      return { ok: false, errorCode: mcode, timed_out: mcode === 'E_CONFIRM_TIMEOUT', message: confirmFailureMessage(c.errorCode, '生成邀请') };
     }
     var mip = { adminToken: adminToken, origin: origin };
     if (p.spkiFingerprint !== undefined && p.spkiFingerprint !== '') mip.spkiFingerprint = p.spkiFingerprint;
     if (p.ttl_ms !== undefined) mip.ttl_ms = p.ttl_ms;
+    if (p.max_uses !== undefined) mip.max_uses = p.max_uses;
     if (p.guild_id !== undefined && p.guild_id !== '') mip.guild_id = p.guild_id;
     if (p.guild_name !== undefined && p.guild_name !== '') mip.guild_name = p.guild_name;
     return workerRequest('relay/mintInvite', mip);
+  }
+  async function runManagedGuildDelete(p) {
+    var gid = p && p.guild_id ? String(p.guild_id) : ((latestSnapshot && latestSnapshot.guild && latestSnapshot.guild.id) || '');
+    if (gid === 'local-guild') throw Object.assign(new Error('E_GUILD_PROTECTED: 默认本地公会 local-guild 不可删除'), { code: 'E_GUILD_PROTECTED' });
+    if (!p || p.confirmed !== true) {
+      var gname = '';
+      if (latestSnapshot && Array.isArray(latestSnapshot.guilds)) {
+        for (var gi = 0; gi < latestSnapshot.guilds.length; gi++) if (latestSnapshot.guilds[gi] && latestSnapshot.guilds[gi].id === gid) gname = latestSnapshot.guilds[gi].name || '';
+      }
+      if (!gname && latestSnapshot && latestSnapshot.guild && latestSnapshot.guild.id === gid) gname = latestSnapshot.guild.name || '';
+      var c = await nativeConfirm('删除公会「' + sanitizeConfirmLabel(gname || gid || '当前公会', 40) + '」？将停止联机/P2P 并清空本机该公会数据，不能恢复。', { confirmText: '删除公会', cancelText: '暂不' });
+      if (!c.confirmed) {
+        if (c.declined) return { ok: false, declined: true, errorCode: 'E_CONFIRM_DECLINED', message: '用户已取消，未删除公会。' };
+        if (isLifecycleCode(c.errorCode)) return lifecycleInvalidatedResult();
+        var dcode = confirmFailureCode(c.errorCode);
+        return { ok: false, errorCode: dcode, timed_out: dcode === 'E_CONFIRM_TIMEOUT', message: confirmFailureMessage(c.errorCode, '删除公会') };
+      }
+    }
+    return workerRequest('guild/delete', { guild_id: gid, confirmed: true });
   }
   async function approvePendingApproval(id) {
     var rec = null;
@@ -2667,7 +2709,17 @@
         var rpArgs = {};
         if (p.id !== undefined) rpArgs.id = p.id;
         if (p.limit !== undefined) rpArgs.limit = p.limit;
-        return workerRequest('wake/retryPending', rpArgs);
+        var rpRes = await workerRequest('wake/retryPending', rpArgs);
+        var rpItems = (rpRes && Array.isArray(rpRes.items)) ? rpRes.items : [];
+        var rpDispatched = 0;
+        for (var ri = 0; ri < rpItems.length; ri++) {
+          var rItem = rpItems[ri];
+          if (!rItem || rItem.companion_id === 'background') continue;
+          try { handleWakeEvent(pendingItemToEvent(rItem)); rpDispatched++; } catch (e) { /* keep pending on individual failure */ }
+        }
+        if (rpRes && typeof rpRes === 'object') rpRes.dispatched = rpDispatched;
+        scheduleBroadcast();
+        return rpRes;
       }
       case 'wake/projects': {
         var projects = await probeProjectTargets();
@@ -2811,6 +2863,14 @@
       case 'guild/switch': {
         return workerRequest('guild/switch', { guild_id: p.guild_id });
       }
+      case 'guild/rename': {
+        return workerRequest('guild/rename', { guild_id: p.guild_id, name: p.name });
+      }
+      case 'guild/archive': {
+        return workerRequest('guild/archive', { guild_id: p.guild_id, archived: p.archived !== false });
+      }
+      case 'guild/delete':
+        return runManagedGuildDelete(p);
       case 'squad/create': {
         var sqp = { name: p.name };
         if (p.guild_id !== undefined) sqp.guild_id = p.guild_id;
@@ -2845,7 +2905,7 @@
       }
       case 'relay/host': {
         // Legacy UI action must not bypass native confirmation: route through managed host with custom relay plan.
-        var legacyHost = { guild_name: p.guild_name, ttl_ms: p.ttl_ms, mode: (p.origin && p.adminToken) ? 'custom' : (p.mode || 'auto') };
+        var legacyHost = { guild_name: p.guild_name, ttl_ms: p.ttl_ms, max_uses: p.max_uses, mode: (p.origin && p.adminToken) ? 'custom' : (p.mode || 'auto') };
         if (p.origin !== undefined && p.origin !== '') legacyHost.origin = p.origin;
         if (p.adminToken !== undefined && p.adminToken !== '') legacyHost.adminToken = p.adminToken;
         if (p.spkiFingerprint !== undefined && p.spkiFingerprint !== '') legacyHost.spkiFingerprint = p.spkiFingerprint;
@@ -2855,7 +2915,7 @@
         return runManagedHost(legacyHost);
       }
       case 'relayHostManaged':
-        return runManagedHost({ guild_name: p.guild_name, mode: p.mode, ttl_ms: p.ttl_ms, as_companion: p.as_companion, release_companions: p.release_companions, origin: p.origin, adminToken: p.adminToken, spkiFingerprint: p.spkiFingerprint, guild_id: p.guild_id });
+        return runManagedHost({ guild_name: p.guild_name, mode: p.mode, ttl_ms: p.ttl_ms, max_uses: p.max_uses, as_companion: p.as_companion, release_companions: p.release_companions, origin: p.origin, adminToken: p.adminToken, spkiFingerprint: p.spkiFingerprint, guild_id: p.guild_id });
       case 'relayJoinManaged':
         return runManagedJoin({ link: p.link, spkiFingerprint: p.spkiFingerprint, as_companion: p.as_companion }, null);
       case 'relayHostStatus':
@@ -2997,6 +3057,8 @@
     sanitizeConfirmLabel: sanitizeConfirmLabel,
     runManagedHost: runManagedHost,
     runManagedJoin: runManagedJoin,
+    runManagedGuildDelete: runManagedGuildDelete,
+    confirmFailureCode: confirmFailureCode,
     runConfirmedMintInvite: runConfirmedMintInvite,
     onCompanionsChanged: onCompanionsChanged,
     handleCardAction: handleCardAction,

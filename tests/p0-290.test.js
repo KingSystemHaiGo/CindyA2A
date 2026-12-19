@@ -117,7 +117,7 @@ test('v2.9.0 M1-1 wake lease TTL expiry + boot orphan lock cleanup + boot_recove
       assert.equal(Object.keys(core2.wakeBudget.reservations).length, 0, 'orphan reservations cleaned at boot');
       const roster = await core2.handle('tool/guild_roster', {}, {});
       const br = roster.boot_recovery;
-      assert.equal(br.version, '2.9.0');
+      assert.equal(br.version, '2.9.1');
       assert.equal(br.guild_id, 'local-guild');
       assert.ok(br.cleaned_orphan_locks >= 1);
       assert.equal(br.active_quest_count, 1);
@@ -125,8 +125,8 @@ test('v2.9.0 M1-1 wake lease TTL expiry + boot orphan lock cleanup + boot_recove
       assert.equal(typeof br.sleeping_guilds, 'number');
       assert.ok(Array.isArray(br.restored_guilds));
       const diag = await core2.handle('diag/export', {}, {});
-      assert.equal(diag.diagnostics.version, '2.9.0');
-      assert.equal(diag.diagnostics.boot_recovery.version, '2.9.0');
+      assert.equal(diag.diagnostics.version, '2.9.1');
+      assert.equal(diag.diagnostics.boot_recovery.version, '2.9.1');
       assert.ok(diag.diagnostics.boot_recovery.cleaned_orphan_locks >= 1);
       // Fresh boot is not stuck busy from orphan reservation.
       const r3 = await core2.handle('wake/reserve', { guild_id: 'local-guild', event_id: 'evt_lease_4', quest_id: 'q_lease', companion_id: 'comp_a' }, {});
@@ -439,8 +439,8 @@ test('v2.9.0 M1-5 local wake diagnostics keep target_member_id and companion dis
     assert.equal(trace.companion_id, longId, 'local companion id not masked to <id>');
     assert.equal(JSON.stringify(trace).includes('"<id>"'), false, 'no opaque <id> masking for local target trace');
     const roster = await worker.rpc('tool/guild_roster', { include_diagnostics: true });
-    assert.equal(roster.boot_recovery.version, '2.9.0');
-    assert.ok(roster.diagnostics.boot_recovery.version === '2.9.0');
+    assert.equal(roster.boot_recovery.version, '2.9.1');
+    assert.ok(roster.diagnostics.boot_recovery.version === '2.9.1');
     assert.ok(roster.diagnostics.recent_traces.some((t) => t.component === 'wake' && t.target_member_id === mA && t.companion_name === '小王同学'));
     // Delivery ledger receipt retains target member id + companion display name.
     await waitFor(() => {

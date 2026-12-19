@@ -31,6 +31,7 @@ const EVENT_TYPES = new Set([
   'presence.status', 'ask.peer', 'round.advanced', 'draft.report', 'memory.put',
   'memory.verify', 'verification.receipt', 'artifact.published', 'guild.post',
   'adopt.proposed', 'agent.card', 'security.ban', 'memory.delete',
+  'guild.deleted',
 ]);
 const HUMAN_EVENT_TYPES = new Set(['human.decision', 'human.constraint', 'quest.abort', 'human.signoff']);
 
@@ -372,13 +373,19 @@ function createRelay(options = {}) {
       let rec;
       try { rec = JSON.parse(line); } catch { continue; }
       if (rec.t === 'token_issued') {
-        tokens.set(rec.hash, { hash: rec.hash, expires_at: rec.expires_at, created_at: rec.created_at, member_id: rec.member_id || null, used: false, revoked: false });
+        const mu = Number.isInteger(rec.max_uses) && rec.max_uses >= 1 && rec.max_uses <= 5 ? rec.max_uses : 1;
+        tokens.set(rec.hash, { hash: rec.hash, expires_at: rec.expires_at, created_at: rec.created_at, member_id: rec.member_id || null, used: false, revoked: false, max_uses: mu, uses: 0 });
       } else if (rec.t === 'token_revoked') {
         const t = tokens.get(rec.hash);
         if (t) t.revoked = true;
       } else if (rec.t === 'token_consumed') {
         const t = tokens.get(rec.hash);
-        if (t) { t.used = true; t.used_by = rec.member_id; }
+        if (t) {
+          const mu = t.max_uses || 1;
+          t.uses = Number.isInteger(rec.uses) ? rec.uses : ((t.uses || 0) + 1);
+          t.used = t.uses >= mu;
+          t.used_by = rec.member_id;
+        }
         if (rec.session_hash) sessions.set(rec.session_hash, { member_id: rec.member_id, pubkey: rec.pubkey });
         if (rec.member_id && rec.pubkey && !bindings.has(rec.member_id)) bindings.set(rec.member_id, rec.pubkey);
       } else if (rec.t === 'event') {
@@ -417,15 +424,16 @@ function createRelay(options = {}) {
     return out;
   }
 
-  function issueToken({ ttlMs, memberId = null } = {}) {
+  function issueToken({ ttlMs, memberId = null, maxUses = 1 } = {}) {
     const token = crypto.randomBytes(32).toString('base64url');
     const hash = sha256Hex(token);
     const now = opts.now();
     const expiresAt = now + (ttlMs === undefined ? opts.tokenTtlMs : ttlMs);
-    const rec = { hash, expires_at: expiresAt, created_at: now, member_id: memberId, used: false, revoked: false };
-    appendWal({ t: 'token_issued', hash, expires_at: expiresAt, created_at: now, member_id: memberId });
+    const mu = Number.isInteger(maxUses) && maxUses >= 1 && maxUses <= 5 ? maxUses : 1;
+    const rec = { hash, expires_at: expiresAt, created_at: now, member_id: memberId, used: false, revoked: false, max_uses: mu, uses: 0 };
+    appendWal({ t: 'token_issued', hash, expires_at: expiresAt, created_at: now, member_id: memberId, max_uses: mu });
     tokens.set(hash, rec);
-    return { join_token: token, token_hash: hash, expires_at: expiresAt };
+    return { join_token: token, token_hash: hash, expires_at: expiresAt, max_uses: mu };
   }
 
   function revokeToken(tokenOrHash) {
@@ -490,7 +498,12 @@ function createRelay(options = {}) {
     let payload = {};
     try { payload = body ? JSON.parse(body) : {}; } catch { payload = {}; }
     if (req.method === 'POST' && req.url === '/admin/token') {
-      const t = issueToken({ ttlMs: payload.ttl_ms, memberId: payload.member_id || null });
+      if (payload.max_uses !== undefined && (!Number.isInteger(payload.max_uses) || payload.max_uses < 1 || payload.max_uses > 5)) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'INVALID_MAX_USES' }));
+        return;
+      }
+      const t = issueToken({ ttlMs: payload.ttl_ms, memberId: payload.member_id || null, maxUses: payload.max_uses === undefined ? 1 : payload.max_uses });
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ ok: true, ...t, guild_id: opts.guildId, public_origin: opts.publicOrigin || null }));
       return;
@@ -633,16 +646,20 @@ function createRelay(options = {}) {
       const t = tokens.get(hash);
       if (!t) return sendError(conn, 'E_TOKEN_UNKNOWN');
       if (t.revoked) return sendError(conn, 'E_TOKEN_REVOKED');
-      if (t.used) return sendError(conn, 'E_TOKEN_USED');
+      const maxUses = Number.isInteger(t.max_uses) && t.max_uses >= 1 ? t.max_uses : 1;
+      const uses = Number.isInteger(t.uses) ? t.uses : (t.used ? 1 : 0);
+      if (uses >= maxUses) return sendError(conn, 'E_TOKEN_USED');
       if (t.expires_at <= now) return sendError(conn, 'E_TOKEN_EXPIRED');
       if (t.member_id && t.member_id !== msg.member_id) return sendError(conn, 'E_TOKEN_MEMBER_MISMATCH');
       const bound = bindings.get(msg.member_id);
       if (bound && bound !== msg.pubkey) return sendError(conn, 'E_PUBKEY_CONFLICT');
       sessionToken = crypto.randomBytes(32).toString('base64url');
       const sessionHash = sha256Hex(sessionToken);
-      // Atomic consume: WAL first, then in-memory state.
-      appendWal({ t: 'token_consumed', hash, member_id: msg.member_id, pubkey: msg.pubkey, session_hash: sessionHash, ts: now });
-      t.used = true;
+      // Atomic consume: WAL first, then in-memory state. Multi-use invites consume one quota slot per join.
+      const nextUses = uses + 1;
+      appendWal({ t: 'token_consumed', hash, member_id: msg.member_id, pubkey: msg.pubkey, session_hash: sessionHash, ts: now, uses: nextUses });
+      t.uses = nextUses;
+      t.used = nextUses >= maxUses;
       t.used_by = msg.member_id;
       sessions.set(sessionHash, { member_id: msg.member_id, pubkey: msg.pubkey });
       if (!bound) {

@@ -79,26 +79,10 @@
         <h3 id="group-connection-title">联机与自动响应</h3>
         <p id="group-connection-desc">粘贴邀请链接即可识别并加入公会；自动响应状态一目了然。</p>
       </div>
-      <div class="settings-row">
-        <div class="settings-row-label"><div class="title" id="label-invite">加入伙伴的公会</div><div class="desc" id="label-invite-desc">粘贴邀请链接后自动识别公会名称，确认后一键加入。</div></div>
+      <div class="settings-row" id="settings-connection-shortcut-row">
+        <div class="settings-row-label"><div class="title" id="label-invite">联机与邀请</div><div class="desc" id="label-invite-desc">在护照与外部联机面板中识别邀请、预检并加入公会。</div></div>
         <div class="settings-row-control">
-          <div class="invite-inline">
-            <input id="settings-invite-link" placeholder="粘贴邀请链接">
-            <button id="settings-invite-parse-btn">识别邀请</button>
-          </div>
-          <input id="settings-invite-code" class="hidden" placeholder="证书指纹（仅自签证书需要）">
-          <div class="invite-confirm hidden" id="settings-invite-confirm">
-            <div class="guild-name" id="settings-invite-guild-name">已识别的公会</div>
-            <div class="guild-address" id="settings-invite-guild-address"></div>
-            <div class="inline-warning" id="settings-invite-warning"></div>
-            <div class="inline-actions">
-              <button class="primary-btn" id="settings-invite-join-btn">一键加入</button>
-              <button id="settings-invite-cancel-btn">取消</button>
-            </div>
-          </div>
-          <div class="inline-actions">
-            <button class="secondary-btn" id="settings-relay-leave-btn">退出当前联机</button>
-          </div>
+          <button class="secondary-btn" id="settings-open-passport-btn">打开护照与联机入口</button>
         </div>
       </div>
       <div class="settings-row">

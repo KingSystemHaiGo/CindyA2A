@@ -29,9 +29,6 @@
             <span class="conn-label"><i class="conn-dot" id="connection-dot"></i><span id="connection-label">本机模式</span></span>
           </div>
         </div>
-        <button class="icon-btn" id="open-partners-btn" title="管理伙伴" aria-label="管理伙伴">
-          <svg class="icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M19 8v6"/><path d="M22 11h-6"/></svg>
-        </button>
       </header>
       <div class="channel-scroll">
         <div class="section-label">
@@ -69,7 +66,6 @@
         </div>
         <div class="topbar-actions">
           <button class="topbar-connection" id="topbar-connection" title="查看连接详情"><i class="conn-dot" id="topbar-connection-dot"></i><span id="topbar-connection-label">本机模式</span></button>
-          <button class="topbar-btn hidden" id="open-passport-topbar-btn" title="外出伙伴护照与外部联机" aria-hidden="true">外出护照</button>
           <button class="topbar-btn" id="manage-partners-topbar-btn" title="管理当前公会伙伴">管理伙伴</button>
           <button class="members-toggle" id="members-toggle" title="查看成员与伙伴" aria-label="查看成员与伙伴">
             <span class="avatar-cluster" id="members-avatar-cluster"></span>
@@ -87,7 +83,13 @@
       <div class="connection-popover hidden" id="connection-detail-panel" role="dialog" aria-label="连接详情">
         <div class="connection-popover-head"><strong id="connection-detail-title">连接与同步详情</strong><button class="icon-btn" id="connection-detail-close" title="关闭" aria-label="关闭"><svg class="icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button></div>
         <div id="connection-detail-body" class="connection-detail-body"></div>
-        <div class="inline-actions"><button class="secondary-btn" id="connection-detail-open">打开联机与护照</button><button class="secondary-btn" id="connection-detail-probe">重新检测能力</button></div>
+        <div class="inline-actions"><button class="secondary-btn" id="connection-detail-open">打开联机与护照</button><button class="secondary-btn" id="wake-probe-btn">重新检测能力</button></div>
+        <div class="inline-actions guild-lifecycle-actions">
+          <button class="secondary-btn" id="guild-rename-btn">重命名公会</button>
+          <button class="secondary-btn" id="guild-archive-btn">归档（休眠只读）</button>
+          <button class="secondary-btn danger" id="guild-delete-btn">删除公会</button>
+          <button class="secondary-btn" id="relay-leave-btn">断开联机</button>
+        </div>
       </div>
 
       <section class="stage-view active" id="view-main">
@@ -97,8 +99,7 @@
               <h2 id="welcome-title">欢迎来到伙伴公会</h2>
               <p id="welcome-desc">创建一个公会，或加入伙伴的公会，然后输入一句话就能让伙伴们开始协作。</p>
               <div class="empty-actions">
-                <button id="welcome-create-btn">创建公会</button>
-                <button class="secondary" id="welcome-join-btn">加入公会</button>
+                <span class="field-hint" id="welcome-hint">点击左侧「+」创建或加入公会。</span>
               </div>
             </div>
 
@@ -119,9 +120,6 @@
                   <button class="topic-card" id="topic-bug" data-topic="bug" title="发起代码问题联合排查"><strong id="topic-bug-title">代码问题联合排查</strong><span id="topic-bug-desc">定位复现路径、边界条件与修复验证</span></button>
                   <button class="topic-card" id="topic-memory" data-topic="memory" title="发起经验互通"><strong id="topic-memory-title">经验互通</strong><span id="topic-memory-desc">把已验证做法沉淀成可复用团队经验</span></button>
                 </div>
-              </div>
-              <div class="empty-actions">
-                <button id="empty-start-btn">新协作</button>
               </div>
             </div>
 
@@ -146,24 +144,26 @@
                 <div class="task-counterexample-evidence hidden" id="task-counterexample-evidence"></div>
               </header>
 
-              <section class="conclusion-canvas live-canvas" id="conclusion-canvas" aria-label="当前结论">
+              <section class="conclusion-canvas live-canvas" id="conclusion-canvas" aria-label="当前成果">
                 <div class="canvas-head">
                   <div class="canvas-title-group">
-                    <h2 id="canvas-label">活成果画布</h2>
+                    <h2 id="canvas-label">成果与交付</h2>
                     <span class="canvas-provenance" id="canvas-provenance"></span>
                   </div>
                   <div class="canvas-version-tools">
-                    <span class="canvas-status" id="conclusion-status">协作中</span>
+                    <span class="canvas-status" id="conclusion-status">分歧讨论</span>
                     <select id="artifact-version-select" class="artifact-version-select hidden" aria-label="版本"></select>
                     <button class="text-btn hidden" id="artifact-compare-btn">对比</button>
                     <button class="text-btn hidden" id="artifact-copy-btn">复制</button>
                     <button class="text-btn hidden" id="artifact-restore-btn">恢复</button>
                   </div>
                 </div>
+                <div class="human-outcome-summary" id="human-outcome-summary"></div>
                 <div class="canvas-meta-badges" id="artifact-meta-badges"></div>
-                <div class="canvas-summary md-content" id="conclusion-summary"></div>
                 <div class="canvas-artifact hidden" id="conclusion-artifact"></div>
                 <div class="artifact-diff-view hidden" id="artifact-diff-view"></div>
+                <div class="canvas-summary-label" id="conclusion-summary-label">结论说明（展开查看）</div>
+                <div class="canvas-summary md-content" id="conclusion-summary"></div>
                 <div class="canvas-meta-row hidden" id="conclusion-default-row">
                   <span class="label" id="default-label">默认采用</span>
                   <span class="value" id="conclusion-default"></span>
@@ -249,7 +249,6 @@
             </div>
             <div id="gate-wake-banner" class="wake-banner hidden">
               <div class="wake-banner-text"><strong id="gate-wake-title">自动唤醒状态</strong><span id="gate-wake-reason"></span><span id="gate-wake-hint"></span></div>
-              <button id="gate-wake-probe-btn" class="secondary-btn">重新检测宿主能力</button>
             </div>
             <div class="artifacts-section" id="gate-pending-section">
               <div class="memory-section-title"><h3 id="gate-pending-title">待确认唤醒队列</h3><span id="gate-pending-count">0</span></div>
@@ -270,7 +269,6 @@
         <span id="members-title">成员与伙伴</span>
         <div class="member-header-actions">
           <span class="count-text" id="member-count-label">0 位</span>
-          <button class="text-btn" id="add-partners-btn" title="添加本机伙伴到当前公会">添加伙伴</button>
         </div>
       </div>
       <div class="member-scroll">
@@ -333,11 +331,7 @@
           </div>
           <p class="field-hint" id="create-guild-hint">创建后可以立即勾选本机伙伴加入。</p>
         </div>
-        <div class="modal-section">
-          <h3 id="join-guild-heading">加入伙伴的公会</h3>
-          <button id="guild-go-join-btn">使用邀请链接加入</button>
-          <p class="field-hint" id="join-guild-hint">邀请链接在「管理伙伴 - 邀请好友」中识别并一键加入。</p>
-        </div>
+        <p class="field-hint" id="join-guild-hint">加入伙伴的公会：点击右上角「伙伴与联机 / 外出伙伴护照」，粘贴邀请链接即可识别并加入。</p>
       </div>
     </div>
   </div>
@@ -395,23 +389,10 @@
         </section>
         <section id="partners-pane-invite" class="partners-pane hidden">
           <p class="field-hint" id="partners-invite-desc"></p>
-          <div class="invite-inline">
-            <input id="partner-invite-link" placeholder="粘贴邀请链接">
-            <button id="partner-invite-parse-btn">识别邀请</button>
-          </div>
-          <input id="partner-invite-code" class="hidden" placeholder="证书指纹（仅自签证书需要）">
-          <div class="invite-confirm hidden" id="partner-invite-confirm">
-            <div class="guild-name" id="partner-invite-guild-name">已识别的公会</div>
-            <div class="guild-address" id="partner-invite-guild-address"></div>
-            <div class="inline-warning" id="partner-invite-warning"></div>
-            <div class="inline-actions">
-              <button class="primary-btn" id="partner-invite-join-btn">一键加入</button>
-              <button id="partner-invite-cancel-btn">取消</button>
-            </div>
-          </div>
           <div class="inline-actions">
-            <button class="secondary-btn" id="partner-relay-leave-btn">退出当前联机</button>
+            <button class="primary-btn" id="partners-open-passport-btn">打开护照与邀请入口</button>
           </div>
+          <p class="field-hint" id="partners-invite-single-hint">邀请链接统一在「外出伙伴护照与外部联机」中识别、预检、加入；每次入网都会在本机弹确认。</p>
         </section>
       </div>
     </div>
@@ -489,28 +470,12 @@
           <div class="settings-group">
             <div class="settings-group-head">
               <h3 id="group-connection-title">联机与自动响应</h3>
-              <p id="group-connection-desc">粘贴邀请链接即可识别并加入公会；自动响应状态一目了然。</p>
+              <p id="group-connection-desc">联机与邀请统一在「外出伙伴护照与外部联机」中管理；自动响应状态一目了然。</p>
             </div>
-            <div class="settings-row">
-              <div class="settings-row-label"><div class="title" id="label-invite">加入伙伴的公会</div><div class="desc" id="label-invite-desc">粘贴邀请链接后自动识别公会名称，确认后一键加入。</div></div>
+            <div class="settings-row" id="settings-connection-shortcut-row">
+              <div class="settings-row-label"><div class="title" id="label-invite">联机与邀请</div><div class="desc" id="label-invite-desc">在护照与外部联机面板中识别邀请、预检并加入公会。</div></div>
               <div class="settings-row-control">
-                <div class="invite-inline">
-                  <input id="settings-invite-link" placeholder="粘贴邀请链接">
-                  <button id="settings-invite-parse-btn">识别邀请</button>
-                </div>
-                <input id="settings-invite-code" class="hidden" placeholder="证书指纹（仅自签证书需要）">
-                <div class="invite-confirm hidden" id="settings-invite-confirm">
-                  <div class="guild-name" id="settings-invite-guild-name">已识别的公会</div>
-                  <div class="guild-address" id="settings-invite-guild-address"></div>
-                  <div class="inline-warning" id="settings-invite-warning"></div>
-                  <div class="inline-actions">
-                    <button class="primary-btn" id="settings-invite-join-btn">一键加入</button>
-                    <button id="settings-invite-cancel-btn">取消</button>
-                  </div>
-                </div>
-                <div class="inline-actions">
-                  <button class="secondary-btn" id="settings-relay-leave-btn">退出当前联机</button>
-                </div>
+                <button class="secondary-btn" id="settings-open-passport-btn">打开护照与联机入口</button>
               </div>
             </div>
             <div class="settings-row">
@@ -562,9 +527,15 @@
               <p class="field-hint" id="relay-managed-desc">免命令行：自动托管内置中继，检测到 cloudflared 时自动走 wss:// 加密隧道，否则局域网明文；只需在弹窗点一次同意。</p>
               <div class="invite-inline">
                 <input id="relay-managed-guild-input" placeholder="联机公会名称（可选）" autocomplete="off">
+                <select id="host-max-uses" aria-label="邀请名额上限">
+                  <option value="1">1 人（一次性邀请）</option>
+                  <option value="2">最多 2 人</option>
+                  <option value="3">最多 3 人</option>
+                  <option value="4">最多 4 人</option>
+                  <option value="5">最多 5 人</option>
+                </select>
                 <button class="primary-btn" id="relay-managed-host-btn">一键开启联机（免命令行）</button>
                 <button class="secondary-btn" id="relay-p2p-host-btn" title="通过 Hyperswarm 跨公网加密直连开房，无需 cloudflared 或中继服务器">P2P 直连开房（免 cloudflared）</button>
-                <button id="relay-managed-stop-btn" title="停止本机托管中继并释放端口">停止托管中继</button>
               </div>
             </div>
             <div class="relay-form">
@@ -581,7 +552,8 @@
               <div class="result-row"><span>公会名称</span><span id="relay-result-guild"></span></div>
               <div class="result-row"><span>中继地址</span><span id="relay-result-origin"></span></div>
               <div class="result-row"><span>公会指纹</span><span id="relay-result-fp"></span></div>
-              <div class="result-row"><span>一次性口令</span><span id="relay-result-token"></span></div>
+              <div class="result-row"><span>邀请口令</span><span id="relay-result-token"></span></div>
+              <div class="result-row"><span>邀请名额 / 剩余</span><span id="relay-result-quota"></span></div>
               <div class="invite-link" id="relay-result-link"></div>
               <div class="inline-actions">
                 <button class="primary-btn" id="relay-copy-btn">复制邀请链接</button>
@@ -608,7 +580,6 @@
                 <button id="passport-invite-cancel-btn">取消</button>
               </div>
             </div>
-            <div class="inline-actions"><button class="secondary-btn" id="passport-relay-leave-btn">退出当前联机</button></div>
           </section>
         </div>
       </div>

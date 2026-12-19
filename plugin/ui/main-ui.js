@@ -121,21 +121,27 @@
     if (k === 'other') return zh ? '其他' : 'Other';
     return k || (zh ? '笔记' : 'Note');
   }
+  function humanStageLabel(q) {
+    if (!q) return '';
+    if (q.phase === 'aborted') return zh ? '已暂停' : 'Paused';
+    if (q.phase === 'resolved') return zh ? '已收敛' : 'Resolved';
+    if (q.phase === 'awaiting_human') return zh ? '待你拍板' : 'Awaiting your call';
+    var acts = (state.snapshot && state.snapshot.activity) || [];
+    var hasCx = !!(q.conclusion && q.conclusion.counterexample) || acts.some(function (a) { return a.quest_id === q.quest_id && a.counterexample; });
+    var stage = String(q.stage || '').toLowerCase();
+    if (hasCx || stage === 'falsification' || stage === 'counterexample' || (q.round || 0) >= 3) return zh ? '反例检验' : 'Counterexample check';
+    return zh ? '分歧讨论' : 'Open discussion';
+  }
   function a2aStateLabel(q) {
     if (!q) return '';
-    var st = q.a2a_state || (q.phase === 'awaiting_human' ? 'input_required' : q.phase === 'resolved' ? 'completed' : q.phase === 'aborted' ? 'canceled' : 'working');
-    var map = {
-      submitted: zh ? '已接单，等待回应' : 'Submitted',
-      working: zh ? '执行中' : 'Working',
-      completed: zh ? '已完成 · 可取成果' : 'Completed',
-      failed: zh ? '失败 · 可重试' : 'Failed',
-      canceled: zh ? '已取消' : 'Canceled',
-      input_required: zh ? '等你补充' : 'Input required',
-      rejected: zh ? '未采纳' : 'Rejected',
-      auth_required: zh ? '需要授权' : 'Auth required',
-      unspecified: zh ? '待确认' : 'Pending',
-    };
-    return map[st] || (zh ? '执行中' : 'Working');
+    if (q.phase === 'resolved') return zh ? '已收敛 · 可取成果' : 'Resolved · deliverables ready';
+    if (q.phase === 'awaiting_human') return zh ? '待你拍板' : 'Awaiting your call';
+    if (q.phase === 'aborted') return zh ? '已暂停' : 'Paused';
+    var st = q.a2a_state || 'working';
+    if (st === 'failed') return zh ? '失败 · 可重试' : 'Failed';
+    if (st === 'auth_required') return zh ? '需要授权' : 'Auth required';
+    if (st === 'rejected') return zh ? '未采纳' : 'Rejected';
+    return humanStageLabel(q);
   }
   function levelLabel(level) {
     if (level === 'verified') return T.memStatusVerified;
@@ -349,10 +355,7 @@
   }
   function phaseText(q) {
     if (!q) return '';
-    if (q.phase === 'awaiting_human') return T.statusAwaiting;
-    if (q.phase === 'resolved') return T.statusResolved;
-    if (q.phase === 'aborted') return T.statusAborted;
-    return T.statusActive;
+    return humanStageLabel(q);
   }
   function conclusionStatusText(q) {
     if (!q) return '';
@@ -362,8 +365,8 @@
       if (q.remembered_card_id) return T.statusSaved || (zh ? '已保存' : 'Saved');
       return T.statusResolved || (zh ? '已收敛' : 'Resolved');
     }
-    if (q.phase === 'awaiting_human') return T.statusAwaiting || (zh ? '等你补充' : 'Waiting for you');
-    return a2aStateLabel(q);
+    if (q.phase === 'awaiting_human') return T.statusAwaiting || (zh ? '待你拍板' : 'Awaiting your call');
+    return humanStageLabel(q);
   }
   function compStatusText(c) {
     if (c && c.paused) return T.pausedStatus || '';
@@ -651,9 +654,15 @@
         if (evBox) {
           evBox.classList.toggle('hidden', !counterexampleOpen);
           clear(evBox);
-          evBox.appendChild(el('div', { className: 'kv-line', text: (zh ? '来源：' : 'Source: ') + (cxSource && cxSource.by ? cxSource.by : '') + (cxSource && cxSource.event_id ? ' · ' + String(cxSource.event_id).slice(0, 16) : '') }));
+          evBox.appendChild(el('div', { className: 'kv-line', text: (zh ? '来源：' : 'Source: ') + naturalMemberName(snap, cxSource && cxSource.by) }));
           var cp = cxSource && cxSource.text ? cxSource.text : cxText;
           evBox.appendChild(el('div', { className: 'md-content', text: cp }));
+          if (cxSource && cxSource.event_id) {
+            var cxTech = el('details', { className: 'tech-details' });
+            cxTech.appendChild(el('summary', { text: zh ? '技术详情' : 'Technical details' }));
+            cxTech.appendChild(el('pre', { text: JSON.stringify({ event_id: cxSource.event_id, epoch_id: q.epoch_id || null, attribution_basis: 'counterexample' }, null, 2) }));
+            evBox.appendChild(cxTech);
+          }
         }
       } else {
         cxBox.classList.add('hidden');
@@ -706,6 +715,24 @@
     done();
   }
 
+  function appendActivityTech(main, item) {
+    var details = el('details', { className: 'tech-details activity-tech' });
+    details.appendChild(el('summary', { text: zh ? '技术详情（复制/排错）' : 'Technical details' }));
+    var payload = {
+      event_id: item.id || null,
+      xdt_card_id: item.xdt_card_id || null,
+      attribution_basis: item.attribution_basis || item.basis || null,
+      epoch_id: item.epoch_id || (state.snapshot && state.snapshot.quests && (state.snapshot.quests.find(function (x) { return x.quest_id === item.quest_id; }) || {}).epoch_id) || null,
+      spk_fingerprint: item.spk_fingerprint || null,
+      member_id: item.member_id || null,
+      node_id: item.node_id || item.device_id || null
+    };
+    var clean = {};
+    Object.keys(payload).forEach(function (k) { if (payload[k] !== null && payload[k] !== undefined && payload[k] !== '') clean[k] = payload[k]; });
+    details.appendChild(el('pre', { className: 'activity-tech-json', text: JSON.stringify(clean, null, 2) }));
+    details.appendChild(el('button', { type: 'button', className: 'text-btn', text: zh ? '复制技术详情' : 'Copy technical details', onClick: function () { copyTextSafe(JSON.stringify(clean, null, 2), zh ? '已复制技术详情' : 'Copied'); } }));
+    main.appendChild(details);
+  }
   function renderActivity(snap, q) {
     var feed = $('activity-feed'); clear(feed);
     if (!q) return;
@@ -744,7 +771,7 @@
       var main = el('div', { className: 'activity-main' });
       if (item.kind !== 'pass') {
         var peerActor = !profile.is_human && !!(profile.is_local_companion || profile.is_remote_peer || profile.is_ai);
-        var name = profile.unverified_label || (profile.is_human ? (profile.display_name || (zh ? '你' : 'You')) : (profile.display_name || profile.agent_name || ''));
+        var name = profile.unverified_label || (profile.is_human ? (profile.display_name || (zh ? '你' : 'You')) : (profile.display_name || profile.agent_name || naturalMemberName(snap, item.member_id)));
         var sub = profile.is_human ? (zh ? '责任人' : 'Owner') : (profile.description || profile.agent_name || '');
         var actDev = null;
         if (!profile.is_human) {
@@ -789,8 +816,8 @@
         if (item.counterexample) {
           var evWrap = el('div', { className: 'activity-cx-evidence hidden' });
           var cxRef = typeof item.counterexample === 'object' ? item.counterexample : { text: item.counterexample };
-          evWrap.appendChild(el('div', { text: (zh ? '来源：' : 'Source: ') + (item.member_id || '') + (item.id ? ' · ' + String(item.id).slice(0, 16) : '') }));
-          if (cxRef.ref) evWrap.appendChild(el('div', { text: cxRef.ref }));
+          evWrap.appendChild(el('div', { text: (zh ? '来源：' : 'Source: ') + naturalMemberName(snap, (cxRef && cxRef.by) || item.member_id) }));
+          if (cxRef.ref) evWrap.appendChild(el('div', { text: plainText(cxRef.ref) }));
           (item.claims || []).forEach(function (c) { evWrap.appendChild(el('div', { text: c.text || '' })); });
           var cxToggle = el('button', { type: 'button', className: 'text-btn', text: zh ? '展开复现依据' : 'Show evidence', onClick: function () { evWrap.classList.toggle('hidden'); } });
           main.appendChild(cxToggle); main.appendChild(evWrap);
@@ -834,6 +861,7 @@
         mdRender(fallback, item.text || item.title || '');
         main.appendChild(fallback);
       }
+      appendActivityTech(main, item);
       row.appendChild(main);
       feed.appendChild(row);
     });
@@ -845,14 +873,145 @@
   }
 
 
+  function artifactKindKey(a) {
+    var k = String((a && (a.kind || a.artifact_kind)) || '').toLowerCase();
+    var name = String((a && (a.filename || a.name || a.title)) || '').toLowerCase();
+    if (/\.(html?|htm)$/.test(name)) return 'html';
+    if (/\.(apk|exe|msi|dmg|pkg|deb|rpm|zip|tar|gz|7z)$/.test(name)) return 'package';
+    if (k === 'html' || k === 'web' || k === 'webpage' || k === 'site') return 'html';
+    if (/apk|exe|binary|package|installer|zip|archive/.test(k)) return 'package';
+    if (k === 'code') return 'code';
+    if (k === 'diff') return 'diff';
+    if (k === 'report' || k === 'doc' || k === 'document') return 'markdown';
+    return 'markdown';
+  }
+  function safePreviewHtml(content) {
+    return String(content == null ? '' : content)
+      .replace(/<script[\s\S]*?<\/script>/gi, '')
+      .replace(/\son[a-z]+\s*=\s*(".*?"|'.*?'|[^\s>]+)/gi, '')
+      .replace(/javascript:/gi, '');
+  }
+  function renderCodeView(container, content, isDiff) {
+    var pre = el('pre', { className: 'artifact-code', id: 'artifact-content' });
+    var lines = String(content == null ? '' : content).split('\n');
+    if (lines.length > 2000) lines = lines.slice(0, 2000);
+    lines.forEach(function (line, idx) {
+      var cls = 'code-line';
+      var shown = line;
+      if (/^\s*\+/.test(line) || /^\+/.test(line)) cls += ' diff-add';
+      else if (/^\s*-/.test(line) || /^-/.test(line)) cls += ' diff-del';
+      else if (/^@@/.test(line)) cls += ' diff-hunk';
+      if (isDiff && !/^(\+|-|@@|\s)/.test(shown)) cls += ' diff-ctx';
+      pre.appendChild(el('span', { className: cls, 'data-line': String(idx + 1), text: shown + '\n' }));
+    });
+    container.appendChild(pre);
+  }
+  function renderPrimaryArtifact(box, snap, q, current, c) {
+    clear(box);
+    var kindKey = artifactKindKey(current);
+    var title = plainText(current.title || (c.artifact && c.artifact.title) || T.artifactKind || '');
+    var summary = plainText(current.summary || (c.artifact && c.artifact.summary) || '');
+    var content = current.content || (c.artifact && (c.artifact.content_preview || c.artifact.content)) || '';
+    var head = el('div', { className: 'artifact-hero-head' });
+    head.appendChild(el('strong', { className: 'artifact-hero-title', text: title || (zh ? '当前成果' : 'Current deliverable') }));
+    head.appendChild(el('span', { className: 'artifact-kind-pill', text: artifactKindLabel(current.kind || kindKey) }));
+    if (summary) head.appendChild(el('p', { className: 'artifact-hero-summary', text: summary }));
+    box.appendChild(head);
+    var isCode = kindKey === 'code' || kindKey === 'diff';
+    if (kindKey === 'html') {
+      var wrap = el('div', { className: 'artifact-html-preview' });
+      var frame = el('iframe', { className: 'artifact-html-frame', sandbox: '', title: zh ? '网页成果安全预览' : 'Safe HTML preview' });
+      frame.setAttribute('sandbox', '');
+      wrap.appendChild(frame);
+      box.appendChild(wrap);
+      setTimeout(function () { try { frame.srcdoc = safePreviewHtml(content); } catch (e) { /* ignore */ } }, 0);
+      var openBtn = el('button', { type: 'button', className: 'secondary-btn', text: zh ? '打开网页成果' : 'Open deliverable', onClick: function () {
+        try {
+          var blob = new Blob([safePreviewHtml(content)], { type: 'text/html;charset=utf-8' });
+          var url = URL.createObjectURL(blob);
+          window.open(url, '_blank', 'noopener');
+          setTimeout(function () { try { URL.revokeObjectURL(url); } catch (e) { /* ignore */ } }, 60000);
+        } catch (e) { window.open('data:text/html;charset=utf-8,' + encodeURIComponent(safePreviewHtml(content)), '_blank', 'noopener'); }
+      } });
+      box.appendChild(el('div', { className: 'artifact-actions' }, [openBtn]));
+    } else if (kindKey === 'package') {
+      var hash = current.sha256 || current.hash || current.content_hash || current.checksum || (c.artifact && c.artifact.hash) || '—';
+      var grid = el('div', { className: 'artifact-package-meta' });
+      [
+        [zh ? '名称' : 'Name', title || '—'],
+        [zh ? '类型' : 'Type', artifactKindLabel(current.kind || kindKey) + (current.filename ? ' · ' + current.filename : '')],
+        [zh ? '摘要' : 'Summary', summary || plainText(content).slice(0, 160) || '—'],
+        [zh ? '校验值' : 'Checksum', String(hash)]
+      ].forEach(function (pair) {
+        grid.appendChild(el('div', { className: 'artifact-package-row' }, [el('span', { className: 'artifact-package-key', text: pair[0] }), el('span', { className: 'artifact-package-val', text: pair[1] })]));
+      });
+      box.appendChild(grid);
+      if (content) {
+        var pv = el('details', { className: 'artifact-details' });
+        pv.appendChild(el('summary', { text: zh ? '查看产物文本内容' : 'View deliverable text' }));
+        var pre = el('pre', { className: 'artifact-text', id: 'artifact-content', text: String(content).slice(0, 4000) });
+        pv.appendChild(pre);
+        box.appendChild(pv);
+      }
+      var acceptBtn = el('button', { type: 'button', className: 'primary', id: 'artifact-accept-btn', text: zh ? '一键采纳' : 'Accept', onClick: function () {
+        var target = $('btn-accept-local'); if (target && !target.disabled) target.click();
+        else U.request('quest/acceptConclusion', { quest_id: q.quest_id }).then(refreshSnapshot).catch(showError);
+      } });
+      var copyHash = el('button', { type: 'button', className: 'secondary-btn', id: 'artifact-copy-checksum-btn', text: zh ? '复制校验值' : 'Copy checksum', onClick: function () { copyTextSafe(String(hash), zh ? '已复制校验值' : 'Checksum copied'); } });
+      box.appendChild(el('div', { className: 'artifact-actions' }, [acceptBtn, copyHash]));
+    } else if (isCode) {
+      renderCodeView(box, content, kindKey === 'diff');
+      box.appendChild(el('div', { className: 'artifact-actions' }, [
+        el('button', { type: 'button', className: 'secondary-btn', text: zh ? '复制代码 / 差异' : 'Copy code / diff', onClick: function () { copyTextSafe(String(content), zh ? '已复制代码 / 差异' : 'Copied'); } })
+      ]));
+    } else {
+      var body = el('div', { className: 'artifact-markdown md-content', id: 'artifact-content' });
+      mdRender(body, content, 'markdown');
+      box.appendChild(body);
+    }
+    var tech = el('details', { className: 'tech-details artifact-tech' });
+    tech.appendChild(el('summary', { text: zh ? '技术详情（校验/排错/复制）' : 'Technical details' }));
+    var meta = {
+      artifact_id: current.artifact_id || null,
+      kind: current.kind || kindKey,
+      version: current.version || 1,
+      sha256: current.sha256 || current.hash || current.content_hash || current.checksum || null,
+      author_member: current.author_member || null,
+      size_bytes: current.size_bytes || (String(content).length)
+    };
+    tech.appendChild(el('pre', { className: 'artifact-tech-json', text: JSON.stringify(meta, null, 2) }));
+    tech.appendChild(el('button', { type: 'button', className: 'text-btn', text: zh ? '复制技术详情' : 'Copy technical details', onClick: function () { copyTextSafe(JSON.stringify(meta, null, 2), zh ? '已复制技术详情' : 'Copied'); } }));
+    box.appendChild(tech);
+  }
+  function humanOutcomeSummary(snap, q, current) {
+    var c = q.conclusion || {};
+    var topic = plainText(q.topic || c.summary || '').slice(0, 48);
+    var author = '';
+    if (current) {
+      author = (current.author_profile && (current.author_profile.display_name || current.author_profile.name)) || naturalMemberName(snap, current.author_member || '');
+      if (!author || author === (zh ? '伙伴' : 'Partner')) author = '';
+    }
+    if (!author && c.counterexample && c.counterexample.by) author = naturalMemberName(snap, c.counterexample.by);
+    var outcome = '';
+    if (current) outcome = plainText(current.title || '').slice(0, 40);
+    if (!outcome && q.phase === 'resolved') outcome = plainText(c.summary || '').slice(0, 56);
+    if (!outcome) outcome = plainText(c.summary || q.topic || '').slice(0, 56);
+    var nextStep = q.phase === 'resolved'
+      ? (q.accepted_at ? (zh ? '已采纳，可查看或取用成果' : 'Accepted; view or take the deliverable') : (zh ? '下一步：查看并采纳成果' : 'Next: review and accept the deliverable'))
+      : q.phase === 'awaiting_human'
+        ? (zh ? '下一步：等你拍板' : 'Next: awaiting your decision')
+        : (zh ? '下一步：继续反例检验与收敛' : 'Next: counterexample checks and convergence');
+    var whoPart = author ? (author + (zh ? ' 做成了：' : ' delivered: ')) : (zh ? '当前成果：' : 'Deliverable: ');
+    return (zh ? '在做什么：' : 'Doing: ') + topic + ' → ' + whoPart + (outcome || (zh ? '进行中' : 'In progress')) + ' → ' + nextStep;
+  }
   function renderCanvas(snap, q) {
     var c = q.conclusion || {};
-    setText('canvas-label', zh ? '活成果画布' : 'Live artifact canvas');
+    setText('canvas-label', zh ? '成果与交付' : 'Deliverables');
     setText('conclusion-status', conclusionStatusText(q));
-    mdRender($('conclusion-summary'), c.summary || q.topic || '');
     var art = artifactForQuest(snap, q, c);
     var current = art.current;
-    var artBox = $('conclusion-artifact'); clear(artBox);
+    setText('human-outcome-summary', humanOutcomeSummary(snap, q, current));
+    var artBox = $('conclusion-artifact');
     var versionSel = $('artifact-version-select');
     var compareBtn = $('artifact-compare-btn');
     var copyBtn = $('artifact-copy-btn');
@@ -876,8 +1035,8 @@
       if (compareBtn) compareBtn.classList.toggle('hidden', art.arts.length < 2);
       if (copyBtn) copyBtn.classList.remove('hidden');
       if (restoreBtn) restoreBtn.classList.toggle('hidden', art.arts.length < 2);
-      var src = current.author_profile ? current.author_profile.display_name : profileForMember(snap, current.author_member);
-      var authorName = current.author_profile ? current.author_profile.display_name : ((src && (src.display_name || src.agent_name)) || current.author_member || '');
+      var srcProfile = current.author_profile || profileForMember(snap, current.author_member);
+      var authorName = (srcProfile && (srcProfile.display_name || srcProfile.agent_name)) || naturalMemberName(snap, current.author_member);
       badges.appendChild(el('span', { className: 'artifact-badge version', text: 'v' + (current.version || 1) + (current.parent_version ? ' ← v' + current.parent_version : '') }));
       badges.appendChild(el('span', { className: 'artifact-badge trust', text: current.verification_status === 'verified' ? (zh ? '已独立验证' : 'Independently verified') : (zh ? '未核实' : 'Unverified') }));
       if (authorName) badges.appendChild(el('span', { className: 'artifact-badge source', text: (zh ? '来源 ' : 'By ') + authorName }));
@@ -889,12 +1048,7 @@
           renderCanvas(snap, q);
         } }));
       }
-      if (c.artifact && c.artifact.title) artBox.appendChild(el('div', { className: 'artifact-title-row' }, [el('strong', { text: c.artifact.title || current.title || '' }), el('span', { className: 'field-hint', text: humanSize(current.size_bytes || c.artifact.size_bytes || 0) })]));
-      if (current.summary || (c.artifact && c.artifact.summary)) artBox.appendChild(el('div', { className: 'activity-content subtle', text: current.summary || c.artifact.summary }));
-      var body = el('div', { className: 'artifact-markdown md-content', id: 'artifact-content' });
-      var isDiff = current.kind === 'diff';
-      if (isDiff) mdRender(body, current.content || '', 'diff'); else mdRender(body, current.content || (c.artifact && c.artifact.content_preview) || '', 'markdown');
-      artBox.appendChild(body);
+      renderPrimaryArtifact(artBox, snap, q, current, c);
       if (diffView) {
         if (artifactSelection.compare && art.arts.length >= 2) {
           var idx = art.arts.findIndex(function (v) { return v.artifact_id === current.artifact_id; });
@@ -919,6 +1073,7 @@
       if (provenance) provenance.textContent = '';
       badges.appendChild(el('span', { className: 'artifact-badge version', text: zh ? '进行中草稿' : 'Draft in progress' }));
     }
+    mdRender($('conclusion-summary'), c.summary || q.topic || '');
     var defRow = $('conclusion-default-row');
     if (c.default_assumption) { defRow.classList.remove('hidden'); setText('default-label', T.defaultAssumption || (zh ? '默认采用' : 'Default')); setText('conclusion-default', c.default_assumption); }
     else defRow.classList.add('hidden');
@@ -938,8 +1093,9 @@
       var opts = $('decision-options'); clear(opts);
       var choices = (need.options && need.options.length) ? need.options : [T.chooseDefault || (zh ? '按默认假设继续' : 'Continue with default')];
       choices.forEach(function (choice, idx) {
-        opts.appendChild(el('button', { className: idx === 0 ? 'primary' : '', text: choice, onClick: function () {
-          U.request('quest/decision', { quest_id: q.quest_id, target: need.id, resolution: choice }).then(refreshSnapshot).catch(showError);
+        var label = typeof choice === 'string' ? choice : (choice && (choice.label || choice.text || choice.title)) || String(choice);
+        opts.appendChild(el('button', { className: 'decision-option-card' + (idx === 0 ? ' primary' : ''), text: label, onClick: function () {
+          U.request('quest/decision', { quest_id: q.quest_id, target: need.id, resolution: label }).then(refreshSnapshot).catch(showError);
         } }));
       });
     } else decisionBar.classList.add('hidden');
@@ -1032,9 +1188,10 @@
     var aw = snap.auto_wake || {};
     var st = conn.state || 'local';
     var labels = { local: zh ? '本机模式' : 'Local mode', connected: zh ? '已联机' : 'Connected', reconnecting: zh ? '重连中' : 'Reconnecting', disconnected: zh ? '未连接' : 'Disconnected' };
+    var activeMeta = (snap.guilds || []).find(function (g) { return g.id === (snap.active_guild_id || (snap.guild && snap.guild.id)); }) || {};
     var rows = [
       [zh ? '连接状态' : 'Connection', labels[st] || st],
-      [zh ? '当前公会' : 'Guild', (snap.guild && snap.guild.name) || ''],
+      [zh ? '当前公会' : 'Guild', ((snap.guild && snap.guild.name) || '') + (activeMeta.archived ? (zh ? '（已归档 · 休眠只读）' : ' (archived, read-only)') : '')],
       [zh ? '在线伙伴' : 'Online peers', String(peerCount(snap))],
       [zh ? '中继地址' : 'Relay', conn.relay_origin || (zh ? '未配置（本机使用）' : 'Not configured (local)')],
       [zh ? '自动响应' : 'Auto response', aw.ready ? (zh ? '可用' : 'Ready') : (aw.needs_permission_confirm ? (zh ? '需重新确认权限' : 'Permission re-confirm needed') : (zh ? '受限' : 'Limited'))],
@@ -1343,10 +1500,16 @@
           el('span', { text: fmt('gatePendingReason', { reason: item.reason || item.channel_attempted || '', code: item.error_code || '' }) }),
           el('span', { text: formatTime(item.created_at) })
         ]));
-        var btn = el('button', { className: 'text-btn', text: T.gatePendingAction || '', onClick: function () {
+        var actions = el('div', { className: 'wake-pending-actions' });
+        actions.appendChild(el('button', { className: 'text-btn primary-text', text: zh ? '重试' : 'Retry', onClick: function () {
+          U.request('wake/retryPending', { id: item.id, limit: 1 }).then(function () { return refreshSnapshot(); }).then(function () {
+            if (U.showToast) U.showToast(zh ? '已重新投递待续唤醒' : 'Pending wake retried');
+          }).catch(showError);
+        } }));
+        actions.appendChild(el('button', { className: 'text-btn', text: zh ? '忽略' : 'Ignore', onClick: function () {
           U.request('wake/dismissPending', { id: item.id }).then(refreshSnapshot).catch(showError);
-        } });
-        row.appendChild(btn);
+        } }));
+        row.appendChild(actions);
         plist.appendChild(row);
       });
     }
@@ -1929,6 +2092,12 @@
     setText('relay-result-origin', result.origin || result.http_origin || '');
     setText('relay-result-fp', result.guild_fingerprint || '');
     setText('relay-result-token', result.join_token_masked || '');
+    var quotaEl = $('relay-result-quota');
+    if (quotaEl) {
+      var maxU = result.max_uses || 1;
+      var rem = result.remaining_uses !== undefined ? result.remaining_uses : maxU;
+      quotaEl.textContent = (zh ? ('最多 ' + maxU + ' 人 · 剩余 ' + rem + ' 次') : ('max ' + maxU + ' · remaining ' + rem)) + (result.expires_at ? (' · ' + (zh ? '过期 ' : 'expires ') + new Date(result.expires_at).toLocaleString()) : '');
+    }
     setText('relay-result-link', result.link || '');
     var w = $('relay-warning');
     if (result.plaintext_lan || result.warning === 'PLAINTEXT_LAN_ONLY' || result.warning === 'TUNNEL_FAILED_FALLBACK_LAN') {
@@ -1986,6 +2155,9 @@
     var action = mode === 'mint' ? 'relay/mintInvite' : 'relayHostManaged';
     var payload = { origin: origin, adminToken: admin };
     if (mode !== 'mint') payload.mode = 'custom';
+    var muSel = $('host-max-uses');
+    var mu = muSel ? Number(muSel.value || 1) : 1;
+    if (Number.isInteger(mu) && mu >= 1 && mu <= 5) payload.max_uses = mu;
     if (spki) payload.spkiFingerprint = spki;
     U.request(action, payload).then(function (res) {
       if (!res || res.ok === false) { showError(new Error((res && res.message) || (res && res.errorCode) || T.actionFailed || '')); return; }
@@ -2038,18 +2210,13 @@
       btn.addEventListener('click', function () { closeModal(btn.getAttribute('data-close')); });
     });
     document.querySelectorAll('.modal-backdrop').forEach(function (bd) { bd.addEventListener('click', function (ev) { if (ev.target === bd) bd.classList.add('hidden'); }); });
-    $('open-guild-modal-btn').addEventListener('click', function () { openModal('modal-guild'); setTimeout(function () { var n = $('new-guild-name-input'); if (n) n.focus(); }, 30); });
-    $('welcome-create-btn').addEventListener('click', function () { openModal('modal-guild'); });
-    $('welcome-join-btn').addEventListener('click', function () { openPartnersModal('invite'); });
-    $('open-settings-btn').addEventListener('click', function () { openModal('modal-settings'); });
-    $('open-partners-btn').addEventListener('click', function () { openPartnersModal('companions'); });
-    $('manage-partners-topbar-btn').addEventListener('click', function () { openPartnersModal('companions'); });
-    $('add-partners-btn').addEventListener('click', function () { openPartnersModal('companions'); });
-    $('open-passport-btn').addEventListener('click', openPassportModal);
-    if ($('open-passport-topbar-btn')) $('open-passport-topbar-btn').addEventListener('click', openPassportModal);
+    if ($('open-guild-modal-btn')) $('open-guild-modal-btn').addEventListener('click', function () { openModal('modal-guild'); setTimeout(function () { var n = $('new-guild-name-input'); if (n) n.focus(); }, 30); });
+    if ($('open-settings-btn')) $('open-settings-btn').addEventListener('click', function () { openModal('modal-settings'); });
+    if ($('manage-partners-topbar-btn')) $('manage-partners-topbar-btn').addEventListener('click', function () { openPartnersModal('companions'); });
+    if ($('open-passport-btn')) $('open-passport-btn').addEventListener('click', openPassportModal);
     window.addEventListener('guild-open-passport', function () { closeModal('modal-settings'); openPassportModal(); });
-    $('open-quest-btn').addEventListener('click', function () { openModal('modal-quest'); setTimeout(function () { var inp = $('quest-start-input'); if (inp) inp.focus(); }, 30); });
-    $('empty-start-btn').addEventListener('click', function () { openModal('modal-quest'); });
+    if ($('partners-open-passport-btn')) $('partners-open-passport-btn').addEventListener('click', function () { closeModal('modal-partners'); openPassportModal(); });
+    if ($('open-quest-btn')) $('open-quest-btn').addEventListener('click', function () { openModal('modal-quest'); setTimeout(function () { var inp = $('quest-start-input'); if (inp) inp.focus(); }, 30); });
     $('open-squad-modal-btn').addEventListener('click', function () { openModal('modal-squad'); setTimeout(function () { var n = $('new-squad-name-input'); if (n) n.focus(); }, 30); });
     $('tab-memory').addEventListener('click', function () { activeView = 'memory'; renderAll(); });
     $('tab-gate').addEventListener('click', function () { activeView = 'gate'; renderAll(); });
@@ -2058,8 +2225,7 @@
       app.classList.toggle('members-open');
       renderTopbar(state.snapshot || {}, selectedQuest(state.snapshot));
     });
-    $('guild-go-join-btn').addEventListener('click', function () { closeModal('modal-guild'); openPartnersModal('invite'); });
-    $('create-local-guild-btn').addEventListener('click', function () {
+    if ($('create-local-guild-btn')) $('create-local-guild-btn').addEventListener('click', function () {
       var name = $('new-guild-name-input').value.trim();
       if (!name) { showError(new Error(T.inputRequired)); return; }
       U.request('guild/create', { name: name }).then(function (res) {
@@ -2139,6 +2305,9 @@
       var guildName = $('relay-managed-guild-input') ? $('relay-managed-guild-input').value.trim() : '';
       var payload = { mode: mode };
       if (guildName) payload.guild_name = guildName;
+      var maxUsesSel = $('host-max-uses');
+      var maxUses = maxUsesSel ? Number(maxUsesSel.value || 1) : 1;
+      if (Number.isInteger(maxUses) && maxUses >= 1 && maxUses <= 5) payload.max_uses = maxUses;
       U.request('relayHostManaged', payload).then(function (res) {
         if (!res || res.ok === false) { showError(new Error((res && res.message) || (res && res.errorCode) || T.actionFailed || '')); return; }
         relayInviteResult = res;
@@ -2161,12 +2330,44 @@
     if ($('topbar-connection')) $('topbar-connection').addEventListener('click', openConnectionDetails);
     if ($('connection-detail-close')) $('connection-detail-close').addEventListener('click', function () { $('connection-detail-panel').classList.add('hidden'); });
     if ($('connection-detail-open')) $('connection-detail-open').addEventListener('click', function () { $('connection-detail-panel').classList.add('hidden'); openPassportModal(); });
-    if ($('connection-detail-probe')) $('connection-detail-probe').addEventListener('click', function () {
+    function runWakeProbe() {
       U.request('wake/probe', {}).then(function () { return new Promise(function (r) { setTimeout(r, 180); }); }).then(function () { return refreshSnapshot(); }).then(function () { renderConnectionDetails(state.snapshot || {}); }).catch(showError);
+    }
+    if ($('wake-probe-btn')) $('wake-probe-btn').addEventListener('click', runWakeProbe);
+    if ($('relay-leave-btn')) $('relay-leave-btn').addEventListener('click', function () {
+      U.request('relay/leave', {}).then(function () { if (U.showToast) U.showToast(zh ? '已断开联机（本机记录保留）' : 'Disconnected'); return refreshSnapshot(); }).catch(showError);
+    });
+    if ($('guild-rename-btn')) $('guild-rename-btn').addEventListener('click', function () {
+      var snap = state.snapshot || {}; var cur = (snap.guild && snap.guild.name) || '';
+      var next = window.prompt(zh ? '重命名公会' : 'Rename guild', cur);
+      if (!next || !next.trim() || next.trim() === cur) return;
+      U.request('guild/rename', { guild_id: snap.active_guild_id || (snap.guild && snap.guild.id), name: next.trim() }).then(refreshSnapshot).catch(showError);
+    });
+    if ($('guild-archive-btn')) $('guild-archive-btn').addEventListener('click', function () {
+      var snap = state.snapshot || {};
+      var meta = (snap.guilds || []).find(function (g) { return g.id === (snap.active_guild_id || (snap.guild && snap.guild.id)); }) || {};
+      var nextArchived = !(meta.archived || (snap.guild && snap.guild.archived));
+      U.request('guild/archive', { guild_id: snap.active_guild_id || (snap.guild && snap.guild.id), archived: nextArchived }).then(function () {
+        if (U.showToast) U.showToast(nextArchived ? (zh ? '公会已归档为只读休眠' : 'Guild archived') : (zh ? '公会已恢复' : 'Guild restored'));
+        return refreshSnapshot();
+      }).catch(showError);
+    });
+    if ($('guild-delete-btn')) $('guild-delete-btn').addEventListener('click', function () {
+      var snap = state.snapshot || {};
+      U.request('guild/delete', { guild_id: snap.active_guild_id || (snap.guild && snap.guild.id) }).then(function (res) {
+        if (res && res.ok === false) {
+          if (res.errorCode === 'E_CONFIRM_DECLINED') { if (U.showToast) U.showToast(zh ? '已取消，未删除公会' : 'Cancelled'); return; }
+          if (res.errorCode === 'E_CONFIRM_TIMEOUT') { showError(new Error(res.message || (zh ? '确认弹窗超时，未删除公会' : 'Confirmation timed out'))); return; }
+          showError(new Error(res.message || res.errorCode || T.actionFailed || '')); return;
+        }
+        if (U.showToast) U.showToast(zh ? '公会已删除' : 'Guild deleted');
+        closeModal('connection-detail-panel');
+        refreshSnapshot();
+      }).catch(showError);
     });
     if ($('anomaly-action')) $('anomaly-action').addEventListener('click', function () {
       if (anomalyAction === 'probe') {
-        U.request('wake/probe', {}).then(function () { return new Promise(function (r) { setTimeout(r, 180); }); }).then(refreshSnapshot).catch(showError);
+        runWakeProbe();
       } else if (anomalyAction === 'gate') { activeView = 'gate'; renderAll(); }
       else { openConnectionDetails(); }
     });
@@ -2239,9 +2440,7 @@
         return refreshSnapshot();
       }).catch(showError);
     });
-    $('gate-wake-probe-btn').addEventListener('click', function () {
-      U.request('wake/probe', {}).then(function () { return new Promise(function (r) { setTimeout(r, 180); }); }).then(refreshSnapshot).catch(showError);
-    });
+    if ($('settings-open-passport-btn')) $('settings-open-passport-btn').addEventListener('click', function () { window.dispatchEvent(new CustomEvent('guild-open-passport')); });
     $('relay-revoke-btn').addEventListener('click', function () {
       var r = relayInviteResult || (state.snapshot && state.snapshot.demo_relay_invite);
       if (!r || !r.invite_id) { showError(new Error(T.relayMissingOrigin || T.inputRequired)); return; }
@@ -2298,16 +2497,6 @@
         U.request('quest/constraint', { quest_id: q.quest_id, constraint: val }).then(function () { closeModal('modal-constraint'); return refreshSnapshot(); }).catch(showError);
       }
     });
-    if (!inviteBound && window.GuildSettingsView && typeof window.GuildSettingsView.bindInvite === 'function') {
-      inviteBound = true;
-      window.GuildSettingsView.bindInvite({
-        link: 'partner-invite-link', code: 'partner-invite-code',
-        parseBtn: 'partner-invite-parse-btn', confirm: 'partner-invite-confirm',
-        guildName: 'partner-invite-guild-name', guildAddress: 'partner-invite-guild-address',
-        warning: 'partner-invite-warning', joinBtn: 'partner-invite-join-btn',
-        cancelBtn: 'partner-invite-cancel-btn', leaveBtn: 'partner-relay-leave-btn'
-      });
-    }
     if (!passportInviteBound && window.GuildSettingsView && typeof window.GuildSettingsView.bindInvite === 'function') {
       passportInviteBound = true;
       window.GuildSettingsView.bindInvite({
@@ -2315,7 +2504,7 @@
         parseBtn: 'passport-invite-parse-btn', confirm: 'passport-invite-confirm',
         guildName: 'passport-invite-guild-name', guildAddress: 'passport-invite-guild-address',
         warning: 'passport-invite-warning', joinBtn: 'passport-invite-join-btn',
-        cancelBtn: 'passport-invite-cancel-btn', leaveBtn: 'passport-relay-leave-btn',
+        cancelBtn: 'passport-invite-cancel-btn',
         preflightBtn: 'passport-invite-preflight-btn', preflightResult: 'passport-invite-preflight',
         onJoined: function () { refreshSnapshot(); }
       });
