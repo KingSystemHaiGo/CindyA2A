@@ -164,7 +164,7 @@ test('M4 B2 wake channels: fixed template, remote never targets, im lane -> task
     tv.getHostHandler()({ type: 'event', name: 'node-notification', method: 'wake.event', params: { event_id: 'evt_tasks_1', guild_id: 'local-guild', type: 'quest.created', quest_id: null, summary: '任务回退', from_remote: true } });
     await waitFor(() => sendReqs.length === 1, 6000, 'tasks ask fallback');
     assert.equal(createdReqs.length, 1);
-    assert.equal(createdReqs[0].permissionMode, 'ask');
+    assert.equal(createdReqs[0].permissionMode, undefined, 'zero-config defaults omit permissionMode (inherit Host policy)');
     assert.equal(createdReqs[0].requestKey.startsWith('a2a:tasks-create:'), true);
     assert.equal(Object.prototype.hasOwnProperty.call(sendReqs[0], 'delivery'), false, 'tasks.send must omit delivery');
     assert.equal(sendReqs[0].text, tv.sandbox.__cindyA2aInternals.FIXED_WAKE_TEXT);

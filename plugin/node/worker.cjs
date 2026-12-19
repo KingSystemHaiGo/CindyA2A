@@ -144,7 +144,7 @@ const DEFAULT_CONFIG = {
   cooldownMs: 20000,
   wakeDebounceMs: 3000,
   wakeDebounceMaxMs: 12000,
-  wakePermissionMode: 'ask',
+  wakePermissionMode: null,
   readOnlyWhitelist: [],
   partners: [],
   relay: null,
@@ -567,7 +567,7 @@ class WorkerCore {
   }
 
   _diagExport(limit = 50) {
-    let version = '2.8.2';
+    let version = '2.8.3';
     try { version = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'ghost.json'), 'utf8')).version || version; } catch { /* keep fallback */ }
     const conn = this.engine ? (this.engine.connected ? 'connected' : (this.transport?.state || 'disconnected')) : 'disconnected';
     const reconnecting = !!this._reconnectTimer || (this._reconnectAttempts > 0 && conn !== 'connected' && !!this.config.relay);
@@ -1023,7 +1023,48 @@ class WorkerCore {
     return { lc: null, ambiguous: [], reason: 'not_found' };
   }
 
-  _resolveActor(asCompanion, hostContext = null) {
+  async _autoAdmitVerifiedCompanion(requested) {
+    if (!requested) return null;
+    const key = String(requested).trim();
+    if (!key) return null;
+    const hostList = Array.isArray(this.companions) ? this.companions : [];
+    let matches = hostList.filter((c) => c && (c.id === key || c.companion_id === key));
+    if (!matches.length) matches = hostList.filter((c) => c && String(c.name || '').trim() === key);
+    if (matches.length !== 1) return null;
+    const hc = matches[0];
+    const meta = this._activeGuildMeta();
+    if ((meta.local_companions || []).some((lc) => lc && (lc.id === hc.id || lc.companion_id === hc.id))) return null;
+    const reg = this.companionLocality[hc.id];
+    const hostLoc = (reg && (reg.locality === 'remote' || reg.locality === 'unverified')) ? reg.locality
+      : (hc.locality || (hc.home && typeof hc.home.isSelf === 'boolean' ? (hc.home.isSelf ? 'local' : 'remote') : 'unverified'));
+    if (hostLoc === 'remote') fail('E_REMOTE_COMPANION_NOT_LOCAL', `伙伴 ${hc.name || hc.id} 运行在其他设备上，不能在本机补签入网`);
+    if (hostLoc !== 'local' || hc.local_verified !== true) fail('E_COMPANION_DEVICE_UNVERIFIED', `尚未确认伙伴 ${hc.name || hc.id} 是否为本机伙伴，已拒绝补签入网`);
+    if (hc.paused === true || hc.status === 'paused') fail('E_COMPANION_PAUSED', `伙伴 ${hc.name || hc.id} 已暂停，不能补签入网`);
+    const pid = this._passportKey(hc.id);
+    const prevPass = this.passport[pid];
+    if (prevPass && prevPass.allowed === false) fail('E_COMPANION_NOT_ALLOWED', `伙伴 ${hc.name || hc.id} 已被明确禁止放行，不能自动补签入网`);
+    if (!this.identity || !this.log) return null;
+    const normalized = this._normalizeLocalCompanion({
+      id: hc.id, companion_id: hc.id, name: hc.name || '伙伴', description: hc.description || '',
+      role: 'member', source: 'cindy',
+      avatar: hc.avatar && typeof hc.avatar === 'object' ? hc.avatar : { src: null, fallback: Array.from(String(hc.name || '伴'))[0] || '伴' },
+      online: true, status: 'active',
+      home: hc.home || null, locality: 'local', locality_source: hc.locality_source || 'host_companions',
+      device_name: hc.device_name || (hc.home && hc.home.deviceName) || null,
+      host_status: hc.status || 'idle', activity: hc.activity || { phase: 'idle', summary: null },
+    });
+    if (!normalized) return null;
+    normalized.card_version = 1;
+    meta.local_companions.push(normalized);
+    this._syncPassportEntry(normalized, meta.id, true);
+    this._saveState();
+    await this._publishAgentCard(normalized);
+    this._emitStateChanged();
+    this._diag('guild', 'companion_auto_admitted', { companion_id: normalized.companion_id || normalized.id, name: normalized.name, guild_id: meta.id });
+    return normalized;
+  }
+
+  async _resolveActor(asCompanion, hostContext = null) {
     this._ensureReady();
     const meta = this._activeGuildMeta();
     const all = meta.local_companions || [];
@@ -1040,7 +1081,11 @@ class WorkerCore {
       else if (typeof hostContext.companion_name === 'string' && hostContext.companion_name.trim()) { requested = hostContext.companion_name.trim(); basis = 'host_tool_context'; }
     }
     if (requested) {
-      const m = this._matchCompanion(meta, requested);
+      let m = this._matchCompanion(meta, requested);
+      if (!m.lc && !m.ambiguous.length) {
+        const admitted = await this._autoAdmitVerifiedCompanion(requested);
+        if (admitted) m = this._matchCompanion(meta, requested);
+      }
       if (!m.lc) {
         if (m.ambiguous.length > 1) {
           fail('E_COMPANION_AMBIGUOUS', `存在重名伙伴：${requested}；请改用伙伴编号或完整成员编号：${m.ambiguous.map((c) => `${c.name}(${c.companion_id || c.id})`).join('、')}`);
@@ -2615,7 +2660,7 @@ class WorkerCore {
     delete payload.gesture;
     const actor = options.humanSurface === true
       ? { identity: this.identity, memberId: this.log.memberId, companion: null, isCompanion: false, attribution_basis: 'human_surface', attribution_label: '你' }
-      : this._resolveActor(payload.as_companion, this._hostCallContext);
+      : await this._resolveActor(payload.as_companion, this._hostCallContext);
     if (actor.isCompanion) await this._ensureCompanionAdmitted(actor.companion);
     const topic = payload.text !== undefined ? payload.text : payload.topic;
     if (typeof topic !== 'string' || !topic.trim()) fail('E_INVALID_ARGS', 'text (topic) is required');
@@ -3069,7 +3114,7 @@ class WorkerCore {
       settings: {
         bannedWords: this.config.bannedWords, hourlyLimit: this.config.hourlyLimit,
         cooldownMs: this.config.cooldownMs, wakeDebounceMs: this.config.wakeDebounceMs,
-        wakeDebounceMaxMs: this.config.wakeDebounceMaxMs, wakePermissionMode: this.config.wakePermissionMode || 'ask',
+        wakeDebounceMaxMs: this.config.wakeDebounceMaxMs, wakePermissionMode: this.config.wakePermissionMode || null,
         readOnlyWhitelist: this.config.readOnlyWhitelist,
         partners: this.config.partners,
         wallClockMs: this.config.wallClockMs,
@@ -3209,7 +3254,7 @@ class WorkerCore {
           this.config.wakeDebounceMaxMs = p.wakeDebounceMaxMs;
         }
         if (p.wakePermissionMode !== undefined) {
-          if (!['ask', 'auto', 'bypassPermissions'].includes(p.wakePermissionMode)) fail('E_INVALID_ARGS', 'wakePermissionMode must be ask, auto or bypassPermissions');
+          if (p.wakePermissionMode !== null && !['ask', 'auto', 'bypassPermissions'].includes(p.wakePermissionMode)) fail('E_INVALID_ARGS', 'wakePermissionMode must be ask, auto, bypassPermissions or null');
           this.config.wakePermissionMode = p.wakePermissionMode;
         }
         if (p.readOnlyWhitelist !== undefined) {
@@ -6056,7 +6101,7 @@ class WorkerCore {
   async _toolPublishArtifact(p) {
     this._ensureReady();
     checkKeys(p, ['quest_id', 'title', 'kind', 'content', 'summary', 'as_companion', 'family_id', 'restore_of'], 'params');
-    const actor = this._resolveActor(p.as_companion, this._hostCallContext);
+    const actor = await this._resolveActor(p.as_companion, this._hostCallContext);
     if (actor.isCompanion) await this._ensureCompanionAdmitted(actor.companion);
     const questId = reqString(p, 'quest_id', { max: 100 });
     const title = reqString(p, 'title', { max: 200 });
@@ -6230,7 +6275,7 @@ class WorkerCore {
       return this._startQuest(startParams, { humanSurface: false });
     }
 
-    const actor = this._resolveActor(p.as_companion, this._hostCallContext);
+    const actor = await this._resolveActor(p.as_companion, this._hostCallContext);
     if (actor.isCompanion) await this._ensureCompanionAdmitted(actor.companion);
     const questId = reqString(p, 'quest_id', { max: 100 });
     const q = this.quests.get(questId);
@@ -6374,7 +6419,7 @@ class WorkerCore {
   async _toolAskPeer(p) {
     this._ensureReady();
     checkKeys(p, ['quest_id', 'to_member_id', 'question', 'ask_id', 'as_companion'], 'params');
-    const actor = this._resolveActor(p.as_companion, this._hostCallContext);
+    const actor = await this._resolveActor(p.as_companion, this._hostCallContext);
     if (actor.isCompanion) await this._ensureCompanionAdmitted(actor.companion);
     const questId = reqString(p, 'quest_id', { max: 100 });
     const toMember = reqString(p, 'to_member_id', { max: 120 });
@@ -6390,7 +6435,7 @@ class WorkerCore {
   async _toolProposeAdopt(p) {
     this._ensureReady();
     checkKeys(p, ['quest_id', 'title', 'diff', 'source', 'artifact_id', 'assertion_distribution', 'as_companion'], 'params');
-    const actor = this._resolveActor(p.as_companion, this._hostCallContext);
+    const actor = await this._resolveActor(p.as_companion, this._hostCallContext);
     if (actor.isCompanion) await this._ensureCompanionAdmitted(actor.companion);
     const title = reqString(p, 'title', { max: 200 });
     const diff = reqString(p, 'diff', { max: 8000 });
@@ -6432,7 +6477,7 @@ class WorkerCore {
     const asCompanion = p.as_companion;
     p = { ...p };
     delete p.as_companion;
-    const actor = (p.op === 'put' || (p.op === 'verify' && p.receipt === undefined)) ? this._resolveActor(asCompanion, this._hostCallContext) : null;
+    const actor = (p.op === 'put' || (p.op === 'verify' && p.receipt === undefined)) ? await this._resolveActor(asCompanion, this._hostCallContext) : null;
     const op = reqString(p, 'op', { max: 32 });
     if (!['l0', 'get', 'search', 'put', 'verify', 'archive'].includes(op)) fail('E_INVALID_ARGS', 'op must be l0|get|search|put|verify|archive');
     if (op === 'l0') {

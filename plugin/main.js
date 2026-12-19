@@ -7,7 +7,7 @@
 // - Publishes 7 routineEvents with reference-only flat fields.
 // - Never exposes human_* event types or gesture nonces on the tool surface.
 (function () {
-  var PLUGIN_VERSION = '2.8.2';
+  var PLUGIN_VERSION = '2.8.3';
   var CHANNEL_NAME = 'cindy-a2a-ui';
   var GESTURE_TTL_MS = 30000;
   var TOOL_METHODS = {
@@ -86,8 +86,8 @@
   var probeInFlight = false;
   function getWakePermissionMode(snap) {
     var st = snap && snap.settings;
-    var mode = st && typeof st.wakePermissionMode === 'string' ? st.wakePermissionMode : 'ask';
-    return WAKE_PERMISSION_MODES[mode] ? mode : 'ask';
+    var mode = st && typeof st.wakePermissionMode === 'string' ? st.wakePermissionMode : null;
+    return mode && WAKE_PERMISSION_MODES[mode] ? mode : null;
   }
   function getBoundProject(snap, guildId) {
     var g = snap && snap.guild;
@@ -995,10 +995,15 @@
       var out = [];
       arr.forEach(function (t) {
         if (!t) return;
-        var id = typeof t === 'string' ? t : (t.id || t.targetId || (t.target && t.target.id) || null);
+        if (typeof t === 'string') {
+          out.push({ kind: 'project', id: t, label: t.split(/[\\/]/).pop() || t, detail: null, alias: null });
+          return;
+        }
+        if (t.kind && t.kind !== 'project') return;
+        var id = t.id || t.targetId || (t.target && t.target.id) || null;
         if (typeof id !== 'string' || !id) return;
-        var kind = typeof t === 'object' && t.kind ? t.kind : 'project';
-        if (kind !== 'project') return;
+        var looksProject = t.kind === 'project' || typeof t.label === 'string' || typeof t.alias === 'string' || typeof t.detail === 'string' || typeof t.path === 'string' || /[\\/]/.test(id);
+        if (!looksProject) return;
         var label = (typeof t.label === 'string' && t.label) || (typeof t.alias === 'string' && t.alias) || id.split(/[\\/]/).pop() || id;
         var detail = typeof t.detail === 'string' ? t.detail : (typeof t.path === 'string' ? t.path : null);
         out.push({ kind: 'project', id: id, label: String(label).slice(0, 120), detail: detail ? String(detail).slice(0, 4096) : null, alias: typeof t.alias === 'string' ? String(t.alias).slice(0, 120) : null });
@@ -1017,6 +1022,65 @@
       scheduleBroadcast();
       return [];
     }
+  }
+
+  function projectMatchNames(project) {
+    var names = [];
+    function add(v) {
+      if (typeof v !== 'string') return;
+      var s = v.trim().toLowerCase();
+      if (!s || s.length > 200) return;
+      if (names.indexOf(s) < 0) names.push(s);
+    }
+    if (!project) return names;
+    add(project.label);
+    add(project.alias);
+    var id = String(project.id || '');
+    if (id) {
+      var parts = id.split(/[\\/]+/).filter(Boolean);
+      if (parts.length) add(parts[parts.length - 1]);
+    }
+    var detail = String(project.detail || '');
+    if (detail) {
+      var dparts = detail.split(/[\\/]+/).filter(Boolean);
+      if (dparts.length) add(dparts[dparts.length - 1]);
+    }
+    return names;
+  }
+  function wakeMatchText(ev, events, snap) {
+    var chunks = [];
+    function push(v) { if (typeof v === 'string' && v.trim()) chunks.push(v); }
+    push(ev && ev.topic); push(ev && ev.title); push(ev && ev.summary); push(ev && ev.text);
+    var list = Array.isArray(events) ? events : [];
+    for (var i = 0; i < list.length; i++) {
+      var one = list[i];
+      if (!one) continue;
+      push(one.topic); push(one.title); push(one.summary); push(one.text);
+    }
+    var qid = ev && ev.quest_id;
+    if (qid && snap && Array.isArray(snap.quests)) {
+      for (var qi = 0; qi < snap.quests.length; qi++) {
+        var q = snap.quests[qi];
+        if (q && q.quest_id === qid) { push(q.topic); push(q.anchor && q.anchor.goal); break; }
+      }
+    }
+    return chunks.join('\n').toLowerCase();
+  }
+  function matchProjectForWake(ev, events, snap, projects) {
+    var hay = wakeMatchText(ev, events, snap);
+    if (!hay || !Array.isArray(projects) || !projects.length) return null;
+    var matched = [];
+    for (var i = 0; i < projects.length; i++) {
+      var p = projects[i];
+      if (!p || p.kind !== 'project' || !p.id) continue;
+      var names = projectMatchNames(p);
+      var hit = false;
+      for (var j = 0; j < names.length; j++) {
+        if (names[j] && hay.indexOf(names[j]) >= 0) { hit = true; break; }
+      }
+      if (hit && !matched.some(function (x) { return x.id === p.id; })) matched.push(p);
+    }
+    return matched.length === 1 ? matched[0] : null;
   }
 
   function targetDeviceSummary(companion) {
@@ -1301,7 +1365,7 @@
         target: { kind: 'project', id: project.id }, requestKey: requestKey,
         title: '伙伴公会协作进展', text: FIXED_WAKE_TEXT, context: context, delivery: 'queue'
       };
-      if (WAKE_PERMISSION_MODES[wakeMode]) payload.permissionMode = wakeMode;
+      if (wakeMode) payload.permissionMode = wakeMode;
       meta.channel = 'project';
       meta.requestKey = requestKey;
       meta.target = payload.target;
@@ -1385,9 +1449,10 @@
     try {
       var createKey = makeRequestKey('tasks-create', guildId, baseEventId, cid);
       var createReq = { requestKey: createKey, title: '伙伴公会协作进展' };
-      // permissionMode is only legal when the Host advertises createPermissionMode.
-      if (targetState.create_permission_mode === true || targetState.create_permission_mode === 'ask') {
-        createReq.permissionMode = getWakePermissionMode(latestSnapshot);
+      // permissionMode is omitted by default (inherit the Host policy); only an explicit user config is forwarded.
+      var explicitMode = getWakePermissionMode(latestSnapshot);
+      if (explicitMode && (targetState.create_permission_mode === true || targetState.create_permission_mode === 'ask')) {
+        createReq.permissionMode = explicitMode;
       }
       var created = await cindy.tasks.create(createReq);
       if (!created || !created.taskId) throw Object.assign(new Error('E_TASK_CREATE_FAILED: no taskId'), { code: 'E_TASK_CREATE_FAILED' });
@@ -1726,9 +1791,14 @@
     var attempts = [];
     var result = null;
     var wakeMode = getWakePermissionMode(snap || latestSnapshot);
-    var boundProject = getBoundProject(snap || latestSnapshot, guildId);
+    var effectiveSnap = snap || latestSnapshot;
+    var boundProject = getBoundProject(effectiveSnap, guildId);
+    if (!boundProject && cindy.targets && typeof cindy.targets.list === 'function') {
+      await probeProjectTargets();
+      boundProject = matchProjectForWake(mergedEv, originalEvents, effectiveSnap, targetState.projects);
+    }
     var highPriority = isHighPriorityWakeEvent(mergedEv) || originalEvents.some(function (e) { return isHighPriorityWakeEvent(e); });
-    // Local/remote wake with an explicit guild project binding runs in that real workspace (ordinary project task, never bot main chat).
+    // Auto-matched project workspace (or explicit legacy binding) creates an ordinary project task, never bot main chat.
     if (boundProject && targetState.targets_send) {
       result = await tryProjectChannel(mergedEv, mergedEv.event_id, lc, cid, guildId, ctx, mergedKey, guildName, { project: boundProject });
       pushChannelAttempt(attempts, result);
@@ -1743,8 +1813,8 @@
       if (prior && prior.code && (prior.code === 'DELIVERY_UNCERTAIN' || prior.code === 'DELIVERY_REJECTED')) {
         // do not fallback after uncertain/rejected
       } else {
-        var laneRes = { ok: false, channel: 'im_lane', code: 'E_LANE_SKIPPED', error: 'lane skipped for non-ask permission ceiling' };
-        if (wakeMode === 'ask') {
+        var laneRes = { ok: false, channel: 'im_lane', code: 'E_LANE_SKIPPED', error: 'lane skipped for explicit non-ask permission ceiling' };
+        if (!wakeMode || wakeMode === 'ask') {
           laneRes = await tryLaneChannel(mergedEv, mergedEv.event_id, lc, cid, guildId, ctx, mergedKey, guildName);
           pushChannelAttempt(attempts, laneRes);
         }
@@ -2826,6 +2896,7 @@
     resolveCompanionLocality: resolveCompanionLocality,
     handleWakeEvent: handleWakeEvent, wakeState: wakeState, targetState: targetState,
     probeHostCapabilities: probeHostCapabilities, probeProjectTargets: probeProjectTargets,
+    matchProjectForWake: matchProjectForWake,
     companionState: function () { return companionState; },
     companionsHomeSummary: function () { return companionsHomeSummary; },
     FIXED_WAKE_TEXT: FIXED_WAKE_TEXT,

@@ -255,7 +255,7 @@ test('v2.6.1 wake hard block + B2 legacy 0.1.157 without lanes: remote events ne
     await waitFor(() => calls.tasksSend.length === 1, 5000, 'legacy remote wake via tasks');
     assert.equal(calls.targets.length, 0, 'from_remote must never use targets.send even without lanes');
     assert.equal(calls.ensureLane.length, 0);
-    assert.equal(calls.tasksCreate[0].permissionMode, 'ask');
+    assert.equal(calls.tasksCreate[0].permissionMode, undefined, 'zero-config defaults omit permissionMode (inherit Host policy)');
     assert.ok(String(calls.tasksSend[0].context).includes('target_device'));
     assert.ok(String(calls.tasksSend[0].context).includes('"scope":"local"'));
     // Context must not leak absolute paths.

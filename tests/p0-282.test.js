@@ -30,15 +30,27 @@ function fakeSwarmFactory(tracker) {
 function createMainVm(worker, opts = {}) {
   const { targetsList, targetsSend, tasks, companions } = opts;
   const calls = { targets: [], tasksCreate: [], tasksSend: [], ensureLane: [], projects: [] };
+  const pendingTimers = new Set();
   let hostHandler = null;
   class MockBC {
     constructor(name) { this.name = name; this.onmessage = null; }
     postMessage(data) { setTimeout(() => { try { if (this.onmessage) this.onmessage({ data }); } catch { /* ignore */ } }, 0); }
   }
+  function trackedSetTimeout(fn, ms) {
+    const delay = Math.min(Number(ms) || 0, 20);
+    const timer = setTimeout(() => { pendingTimers.delete(timer); try { fn(); } catch { /* ignore */ } }, delay);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+    pendingTimers.add(timer);
+    return timer;
+  }
+  function trackedClearTimeout(timer) {
+    pendingTimers.delete(timer);
+    clearTimeout(timer);
+  }
   const sandbox = {
     console,
-    setTimeout: (fn, ms) => setTimeout(fn, Math.min(Number(ms) || 0, 20)),
-    clearTimeout, TextEncoder, Date, Math, JSON, Object, Array, String, Number, Boolean, Error,
+    setTimeout: trackedSetTimeout,
+    clearTimeout: trackedClearTimeout, TextEncoder, Date, Math, JSON, Object, Array, String, Number, Boolean, Error,
     Map, Set, Uint8Array, Uint32Array, DataView, Buffer,
     BroadcastChannel: MockBC,
     fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
