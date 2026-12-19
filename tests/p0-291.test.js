@@ -207,5 +207,5 @@ test('v2.9.1 M2 static UI slimming + human-first view + invite quota + retry wir
   assert.ok(mainJs.includes("case 'guild/rename'") && mainJs.includes("case 'guild/archive'") && mainJs.includes("case 'guild/delete'"));
   assert.ok(mainJs.includes('runManagedGuildDelete') && mainJs.includes('E_CONFIRM_TIMEOUT'));
   const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, 'ghost.json'), 'utf8'));
-  assert.equal(manifest.version, '2.9.2');
+  assert.equal(manifest.version, '2.9.3');
 });

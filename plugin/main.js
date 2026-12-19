@@ -7,7 +7,7 @@
 // - Publishes 7 routineEvents with reference-only flat fields.
 // - Never exposes human_* event types or gesture nonces on the tool surface.
 (function () {
-  var PLUGIN_VERSION = '2.9.2';
+  var PLUGIN_VERSION = '2.9.3';
   var CHANNEL_NAME = 'cindy-a2a-ui';
   var GESTURE_TTL_MS = 30000;
   var TOOL_METHODS = {
@@ -66,6 +66,8 @@
   var companionsHomeSummary = [];
   var TARGETS_PROBE_RETRY_DELAYS = [1500, 4000, 8000];
   var latestSnapshot = null;
+  var linkTrustCache = { mode: 'confirm_each', trusted: [], loaded: false };
+  var CONFIRM_TIMEOUT_FALLBACK_MS = 80000;
   var wakeState = {
     eventsSeen: {}, inFlight: {}, followQueue: {}, cancelled: {}, requestMeta: {},
     debounce: {}, deferred: {}, followResumeTimers: {}, activeIsolatedTasks: {},
@@ -451,7 +453,7 @@
     return 'E_CONFIRM_' + String(code || 'UNAVAILABLE').toUpperCase();
   }
   function confirmFailureMessage(code, action) {
-    if (confirmFailureCode(code) === 'E_CONFIRM_TIMEOUT') return '本机确认弹窗超时或无响应，已停止，未做任何更改（未' + action + '）；可稍后重试。';
+    if (confirmFailureCode(code) === 'E_CONFIRM_TIMEOUT') return '本机确认弹窗超时或无响应（E_CONFIRM_TIMEOUT，疑似弹窗超时未操作），已停止，未做任何更改（未' + action + '）；可稍后重试。';
     return '未能完成本机确认（' + (code || 'UNAVAILABLE') + '），已停止，未做任何更改；可在主界面「待审批」中一键批准或拒绝。';
   }
   async function nativeConfirm(body, opts) {
@@ -465,17 +467,28 @@
     if (typeof cindy === 'undefined' || !cindy || typeof cindy.confirm !== 'function') {
       return { ok: false, confirmed: false, errorCode: 'UNAVAILABLE' };
     }
+    var startedAt = Date.now();
     try {
       var r = await cindy.confirm(payload);
-      if (r && (r.timedOut === true || r.timeout === true || r.reason === 'timeout' || isTimeoutConfirmCode(r.errorCode || r.code))) return { ok: false, confirmed: false, timedOut: true, errorCode: String(r.errorCode || r.code || 'TIMEOUT') };
-      if (r && r.ok === true && r.confirmed === true) return { ok: true, confirmed: true };
-      if (r && r.ok === true && r.confirmed === false) return { ok: true, confirmed: false, declined: true };
-      var code = (r && (r.errorCode || r.code)) || 'UNAVAILABLE';
-      return { ok: false, confirmed: false, timedOut: isTimeoutConfirmCode(code), errorCode: String(code) };
+      var elapsedMs = Math.max(0, Date.now() - startedAt);
+      if (r && (r.timedOut === true || r.timeout === true || r.reason === 'timeout' || isTimeoutConfirmCode(r.errorCode || r.code))) return { ok: false, confirmed: false, timedOut: true, errorCode: 'E_CONFIRM_TIMEOUT', elapsed_ms: elapsedMs };
+      if (r && r.ok === true && r.confirmed === true) return { ok: true, confirmed: true, elapsed_ms: elapsedMs };
+      var explicitCode = r && (r.errorCode || r.code);
+      if (r && r.ok === true && r.confirmed === false) {
+        if (explicitCode) {
+          return { ok: false, confirmed: false, timedOut: isTimeoutConfirmCode(explicitCode), errorCode: String(explicitCode), elapsed_ms: elapsedMs };
+        }
+        if (elapsedMs >= CONFIRM_TIMEOUT_FALLBACK_MS) {
+          return { ok: false, confirmed: false, timedOut: true, suspected_timeout: true, errorCode: 'E_CONFIRM_TIMEOUT', elapsed_ms: elapsedMs };
+        }
+        return { ok: true, confirmed: false, declined: true, elapsed_ms: elapsedMs };
+      }
+      var code = explicitCode || 'UNAVAILABLE';
+      return { ok: false, confirmed: false, timedOut: isTimeoutConfirmCode(code), errorCode: isTimeoutConfirmCode(code) ? 'E_CONFIRM_TIMEOUT' : String(code), elapsed_ms: elapsedMs };
     } catch (e) {
       var ec = (e && (e.code || e.errorCode)) || parseErrCode(e && e.message, 'UNAVAILABLE');
       if (e && (e.name === 'AbortError' || e.name === 'TimeoutError' || /timeout|timed out|aborted/i.test(String(e.message || '')))) ec = 'TIMEOUT';
-      return { ok: false, confirmed: false, timedOut: isTimeoutConfirmCode(ec), errorCode: String(ec || 'UNAVAILABLE') };
+      return { ok: false, confirmed: false, timedOut: isTimeoutConfirmCode(ec), errorCode: isTimeoutConfirmCode(ec) ? 'E_CONFIRM_TIMEOUT' : String(ec || 'UNAVAILABLE') };
     }
   }
   function pickHostArgs(rawArgs) {
@@ -583,33 +596,279 @@
     if (hostCtx) apply.__host_context = hostCtx;
     return apply;
   }
-  async function runManagedHost(rawArgs) {
-    var args = pickHostArgs(rawArgs);
-    var plan = await workerRequest('hosting/plan', args);
-    var c = await nativeConfirm(hostConfirmBody(plan), { confirmText: '开启联机', cancelText: '暂不' });
-    if (!c.confirmed) {
-      if (c.declined) return { ok: false, declined: true, errorCode: 'E_CONFIRM_DECLINED', message: '用户已取消，未开启联机。' };
-      // Plugin disabled/updated mid-confirm: this is NOT a refusal and must never enter the pending queue or retry.
-      if (isLifecycleCode(c.errorCode)) return lifecycleInvalidatedResult();
-      recordConfirmFallback('host', hostSummary(plan), c.errorCode, { plan_args: args, plan_fingerprint: planFingerprint('host', plan) });
-      var hcode = confirmFailureCode(c.errorCode);
-      return { ok: false, errorCode: hcode, timed_out: hcode === 'E_CONFIRM_TIMEOUT', message: confirmFailureMessage(c.errorCode, '开启联机') };
+  function normalizeTrustMode(v) {
+    return (v === 'trusted_hosts' || v === 'autonomous' || v === 'confirm_each') ? v : null;
+  }
+  function normalizeTrustFingerprint(v) {
+    if (typeof v !== 'string') return '';
+    var s = v.trim().toLowerCase();
+    if (!s || s.length > 128 || !/^[a-z0-9._:-]+$/.test(s)) return '';
+    return s;
+  }
+  function normalizeTrustFingerprints(list) {
+    if (!Array.isArray(list)) return [];
+    var seen = {}, out = [];
+    for (var i = 0; i < list.length; i++) {
+      var fp = normalizeTrustFingerprint(list[i]);
+      if (!fp || seen[fp]) continue;
+      seen[fp] = true;
+      out.push(fp);
+      if (out.length >= 50) break;
     }
-    return workerRequest('tool/guild_host_invite', hostApplyArgs(plan, args));
+    return out;
+  }
+  function trustModeRank(m) {
+    return m === 'autonomous' ? 2 : (m === 'trusted_hosts' ? 1 : 0);
+  }
+  function syncTrustCache(snap) {
+    if (!snap || typeof snap !== 'object') return;
+    var s = snap.settings && typeof snap.settings === 'object' ? snap.settings : null;
+    var lt = snap.link_trust && typeof snap.link_trust === 'object' ? snap.link_trust : null;
+    var m = null, list = null;
+    if (s && typeof s.linkTrustMode === 'string') m = normalizeTrustMode(s.linkTrustMode);
+    if (s && Array.isArray(s.trustedHostFingerprints)) list = normalizeTrustFingerprints(s.trustedHostFingerprints);
+    if (lt && typeof lt.mode === 'string') m = normalizeTrustMode(lt.mode) || m;
+    if (lt && Array.isArray(lt.trusted_host_fingerprints)) list = normalizeTrustFingerprints(lt.trusted_host_fingerprints);
+    if (m) { linkTrustCache.mode = m; linkTrustCache.loaded = true; }
+    if (list) { linkTrustCache.trusted = list; linkTrustCache.loaded = true; }
+  }
+  function trustStateForPlan(plan) {
+    var mode = linkTrustCache.mode || 'confirm_each';
+    var trusted = (linkTrustCache.trusted || []).slice();
+    if (plan && plan.trust && typeof plan.trust === 'object') {
+      var pm = normalizeTrustMode(plan.trust.mode);
+      if (pm) mode = pm;
+      if (Array.isArray(plan.trust.trusted_host_fingerprints)) trusted = normalizeTrustFingerprints(plan.trust.trusted_host_fingerprints);
+    }
+    if (plan && plan.link_trust && typeof plan.link_trust === 'object') {
+      var lm = normalizeTrustMode(plan.link_trust.mode);
+      if (lm) mode = lm;
+      if (Array.isArray(plan.link_trust.trusted_host_fingerprints)) trusted = normalizeTrustFingerprints(plan.link_trust.trusted_host_fingerprints);
+    }
+    if (plan && typeof plan.link_trust_mode === 'string') {
+      var lm2 = normalizeTrustMode(plan.link_trust_mode);
+      if (lm2) mode = lm2;
+    }
+    if (plan && Array.isArray(plan.trusted_host_fingerprints)) trusted = normalizeTrustFingerprints(plan.trusted_host_fingerprints);
+    return { mode: mode, trusted: trusted };
+  }
+  function planEncrypted(action, plan) {
+    if (!plan || typeof plan !== 'object') return false;
+    if (plan.plaintext_lan === true) return false;
+    if (typeof plan.encrypted === 'boolean') return plan.encrypted === true;
+    if (action === 'join') {
+      if (plan.p2p === true) return true;
+      return typeof plan.relay_origin === 'string' && /^wss:\/\//i.test(plan.relay_origin);
+    }
+    if (plan.p2p === true || plan.mode === 'p2p' || plan.mode === 'tunnel') return true;
+    if (plan.mode === 'custom') return typeof plan.relay_origin === 'string' && /^wss:\/\//i.test(plan.relay_origin);
+    return false;
+  }
+  function planTrustEligible(action, plan) {
+    if (!plan || typeof plan !== 'object') return false;
+    if (typeof plan.trust_eligible === 'boolean') return plan.trust_eligible === true;
+    if (action === 'host') {
+      var comps = Array.isArray(plan.companions) ? plan.companions : [];
+      if (!comps.length) return false;
+      return comps.every(function (c) {
+        if (!c || typeof c !== 'object') return false;
+        if (c.locality && c.locality !== 'local') return false;
+        if (c.paused === true || c.allowed === false) return false;
+        if (c.remote === true || c.remote_peer === true || c.wrong_device === true || c.device_unverified === true) return false;
+        return true;
+      });
+    }
+    var comp = plan.companion;
+    if (!comp) return true;
+    if (comp.locality && comp.locality !== 'local') return false;
+    if (comp.paused === true || comp.allowed === false) return false;
+    if (comp.remote === true || comp.remote_peer === true || comp.wrong_device === true || comp.device_unverified === true) return false;
+    return true;
+  }
+  async function ensureTrustCacheLoaded(plan) {
+    if (plan && plan.trust && typeof plan.trust === 'object') syncTrustCache({ link_trust: plan.trust });
+    if (linkTrustCache.loaded) return;
+    try {
+      var st = await workerRequest('linkTrust/state', {});
+      if (st && typeof st === 'object') syncTrustCache({ link_trust: st });
+    } catch (e) { /* older worker fallback below */ }
+    if (linkTrustCache.loaded) return;
+    try {
+      var snap = await workerRequest('state/snapshot', {});
+      syncTrustCache(snap);
+    } catch (e) { /* default confirm_each */ }
+  }
+  function decideLinkTrust(action, plan) {
+    var st = trustStateForPlan(plan);
+    if (!planEncrypted(action, plan) || !planTrustEligible(action, plan)) {
+      return { mode: st.mode, approval: null, reason: !planEncrypted(action, plan) ? 'plaintext_requires_confirm' : 'not_eligible' };
+    }
+    if (st.mode === 'autonomous') return { mode: st.mode, approval: 'autonomous', reason: 'autonomous' };
+    if (st.mode === 'trusted_hosts') {
+      if (action === 'host') return { mode: st.mode, approval: 'trusted_hosts', reason: 'trusted_hosts_host' };
+      var fp = normalizeTrustFingerprint(plan && plan.host_fingerprint || '');
+      if (fp && st.trusted.indexOf(fp) >= 0) return { mode: st.mode, approval: 'trusted_hosts', reason: 'trusted_host_whitelisted' };
+      return { mode: st.mode, approval: null, reason: 'host_not_trusted' };
+    }
+    return { mode: st.mode, approval: null, reason: 'confirm_each' };
+  }
+  function trustModeLabel(m) {
+    if (m === 'trusted_hosts') return '受信任房主免确认';
+    if (m === 'autonomous') return '无人值守全权托管';
+    return '每次确认';
+  }
+  function buildTrustEscalationBody(curMode, newMode, added) {
+    var parts = [];
+    if (trustModeRank(newMode) > trustModeRank(curMode)) {
+      parts.push('将联机授权切换为「' + trustModeLabel(newMode) + '」（' + newMode + '）');
+    }
+    if (added && added.length) {
+      parts.push('新增受信任房主 ' + added.slice(0, 3).join('、') + (added.length > 3 ? (' 等 ' + added.length + ' 个') : ''));
+    }
+    return sanitizeConfirmLabel('确认授予联机免弹窗权限：' + parts.join('；') + '。仅加密 P2P/wss 可免弹窗；明文联机、删除公会与本地写入仍需逐次人工确认。', 300);
+  }
+  function trustConfirmFailure(c) {
+    if (c && c.declined) return { ok: false, declined: true, errorCode: 'E_CONFIRM_DECLINED', message: '用户已取消，未变更联机授权模式。' };
+    if (c && isLifecycleCode(c.errorCode)) return lifecycleInvalidatedResult();
+    var code = confirmFailureCode(c && c.errorCode);
+    return { ok: false, errorCode: code, timed_out: code === 'E_CONFIRM_TIMEOUT', message: confirmFailureMessage(c && c.errorCode, '变更联机授权模式') };
+  }
+  function buildSettingsWorkerParams(p) {
+    var s = {};
+    if (p.bannedWords !== undefined) s.bannedWords = p.bannedWords;
+    if (p.hourlyLimit !== undefined) s.hourlyLimit = p.hourlyLimit;
+    if (p.cooldownMs !== undefined) s.cooldownMs = p.cooldownMs;
+    if (p.readOnlyWhitelist !== undefined) s.readOnlyWhitelist = p.readOnlyWhitelist;
+    if (p.partners !== undefined) s.partners = p.partners;
+    if (p.wallClockMs !== undefined) s.wallClockMs = p.wallClockMs;
+    if (p.wakePermissionMode !== undefined) s.wakePermissionMode = p.wakePermissionMode;
+    if (p.memoryConfirm !== undefined) s.memoryConfirm = p.memoryConfirm;
+    return s;
+  }
+  async function applyLinkTrustUpdate(payload, includeSettings) {
+    var p = payload && typeof payload === 'object' ? payload : {};
+    if (!linkTrustCache.loaded && latestSnapshot) syncTrustCache(latestSnapshot);
+    var curMode = linkTrustCache.mode || 'confirm_each';
+    var curList = (linkTrustCache.trusted || []).slice();
+    var modeGiven = p.linkTrustMode !== undefined ? p.linkTrustMode : (p.mode !== undefined ? p.mode : undefined);
+    var listGiven = p.trustedHostFingerprints !== undefined ? p.trustedHostFingerprints : (p.hosts !== undefined ? p.hosts : undefined);
+    var addFp = p.host_fingerprint !== undefined ? p.host_fingerprint : p.fingerprint;
+    var newMode = curMode;
+    if (modeGiven !== undefined) {
+      var nm = normalizeTrustMode(modeGiven);
+      if (!nm) throw Object.assign(new Error('E_INVALID_ARGS: linkTrustMode must be confirm_each|trusted_hosts|autonomous'), { code: 'E_INVALID_ARGS' });
+      newMode = nm;
+    }
+    var newList = curList.slice();
+    if (listGiven !== undefined) {
+      if (!Array.isArray(listGiven) || listGiven.some(function (x) { return typeof x !== 'string'; })) {
+        throw Object.assign(new Error('E_INVALID_ARGS: trustedHostFingerprints must be an array of strings'), { code: 'E_INVALID_ARGS' });
+      }
+      if (listGiven.length > 50) throw Object.assign(new Error('E_INVALID_ARGS: trustedHostFingerprints max 50'), { code: 'E_INVALID_ARGS' });
+      if (listGiven.some(function (x) { return x.trim() && !normalizeTrustFingerprint(x); })) {
+        throw Object.assign(new Error('E_INVALID_ARGS: trustedHostFingerprints contains an invalid fingerprint'), { code: 'E_INVALID_ARGS' });
+      }
+      newList = normalizeTrustFingerprints(listGiven);
+    }
+    if (addFp !== undefined) {
+      var fpOne = normalizeTrustFingerprint(addFp);
+      if (!fpOne) throw Object.assign(new Error('E_INVALID_ARGS: invalid host fingerprint'), { code: 'E_INVALID_ARGS' });
+      if (newList.indexOf(fpOne) < 0) newList.push(fpOne);
+    }
+    if (newList.length > 50) throw Object.assign(new Error('E_INVALID_ARGS: trustedHostFingerprints max 50'), { code: 'E_INVALID_ARGS' });
+    var added = newList.filter(function (x) { return curList.indexOf(x) < 0; });
+    var escalated = trustModeRank(newMode) > trustModeRank(curMode) || added.length > 0;
+    if (escalated) {
+      var c = await nativeConfirm(buildTrustEscalationBody(curMode, newMode, added), { confirmText: '确认授权', cancelText: '暂不' });
+      if (!c.confirmed) return trustConfirmFailure(c);
+    }
+    var params = buildSettingsWorkerParams(includeSettings || {});
+    params.linkTrustMode = newMode;
+    params.trustedHostFingerprints = newList;
+    var res = await workerRequest('settings/save', params);
+    var rs = res && res.settings && typeof res.settings === 'object' ? res.settings : null;
+    linkTrustCache.mode = (rs && normalizeTrustMode(rs.linkTrustMode)) || newMode;
+    linkTrustCache.trusted = (rs && Array.isArray(rs.trustedHostFingerprints)) ? normalizeTrustFingerprints(rs.trustedHostFingerprints) : newList;
+    linkTrustCache.loaded = true;
+    if (res && typeof res === 'object') {
+      res.trust_confirmed = escalated;
+      if (!res.link_trust) res.link_trust = { mode: linkTrustCache.mode, trusted_host_fingerprints: linkTrustCache.trusted.slice() };
+    }
+    diagLog('link', 'trust_updated', { mode: linkTrustCache.mode, trusted_count: linkTrustCache.trusted.length, confirmed: escalated });
+    return res;
+  }
+  function attachApprovalReceipt(res, action, approval, plan, args) {
+    if (!res || typeof res !== 'object') res = { ok: true };
+    if (res.ok === false) return res;
+    if (!res.approval) res.approval = approval;
+    if (!res.receipt) {
+      var fp = plan && plan.host_fingerprint ? normalizeTrustFingerprint(plan.host_fingerprint) : null;
+      res.receipt = {
+        id: 'lr_' + randomHex(6), at: Date.now(), action: action, approval: approval,
+        mode: plan && plan.mode ? plan.mode : null,
+        guild_id: (plan && plan.guild_id) || res.guild_id || null,
+        guild_name: (plan && plan.guild_name) || res.guild_name || null,
+        host_fingerprint: fp, encrypted: true, plaintext_lan: false, popup_skipped: true
+      };
+    }
+    diagLog('link', action === 'host' ? 'autonomous_host' : 'autonomous_join', {
+      approval: approval, action: action,
+      guild_id: (plan && plan.guild_id) || res.guild_id || null,
+      guild_name: (plan && plan.guild_name) || res.guild_name || null,
+      host_fingerprint: (plan && plan.host_fingerprint) || (res.receipt && res.receipt.host_fingerprint) || null,
+      mode: plan && plan.mode ? plan.mode : null, popup_skipped: true, receipt_id: res.receipt.id || null
+    });
+    return res;
+  }
+  async function runManagedHost(rawArgs, hostCtx) {
+    var args = pickHostArgs(rawArgs);
+    var planArgs = pickHostArgs(rawArgs);
+    if (hostCtx) planArgs.__host_context = hostCtx;
+    var plan = await workerRequest('hosting/plan', planArgs);
+    await ensureTrustCacheLoaded(plan);
+    var trust = decideLinkTrust('host', plan);
+    var approval = trust.approval;
+    if (!approval) {
+      var c = await nativeConfirm(hostConfirmBody(plan), { confirmText: '开启联机', cancelText: '暂不' });
+      if (!c.confirmed) {
+        if (c.declined) return { ok: false, declined: true, errorCode: 'E_CONFIRM_DECLINED', message: '用户已取消，未开启联机。' };
+        // Plugin disabled/updated mid-confirm: this is NOT a refusal and must never enter the pending queue or retry.
+        if (isLifecycleCode(c.errorCode)) return lifecycleInvalidatedResult();
+        recordConfirmFallback('host', hostSummary(plan), c.errorCode, { plan_args: args, plan_fingerprint: planFingerprint('host', plan) });
+        var hcode = confirmFailureCode(c.errorCode);
+        return { ok: false, errorCode: hcode, timed_out: hcode === 'E_CONFIRM_TIMEOUT', message: confirmFailureMessage(c.errorCode, '开启联机') };
+      }
+    }
+    var applyArgs = hostApplyArgs(plan, args);
+    if (hostCtx) applyArgs.__host_context = hostCtx;
+    if (approval) applyArgs.__approval = approval;
+    var hres = await workerRequest('tool/guild_host_invite', applyArgs);
+    if (approval) hres = attachApprovalReceipt(hres, 'host', approval, plan, args);
+    return hres;
   }
   async function runManagedJoin(rawArgs, hostCtx) {
     var args = pickJoinArgs(rawArgs);
     var planArgs = joinApplyArgs(args, hostCtx);
     var plan = await workerRequest('join/plan', planArgs);
-    var c = await nativeConfirm(joinConfirmBody(plan), { confirmText: '允许并加入', cancelText: '暂不' });
-    if (!c.confirmed) {
-      if (c.declined) return { ok: false, declined: true, errorCode: 'E_CONFIRM_DECLINED', message: '用户已取消，未加入公会。' };
-      if (isLifecycleCode(c.errorCode)) return lifecycleInvalidatedResult();
-      recordConfirmFallback('join', joinSummary(plan), c.errorCode, { raw_args: args, plan_fingerprint: planFingerprint('join', plan), host_ctx: hostCtx || null });
-      var jcode = confirmFailureCode(c.errorCode);
-      return { ok: false, errorCode: jcode, timed_out: jcode === 'E_CONFIRM_TIMEOUT', message: confirmFailureMessage(c.errorCode, '加入公会') };
+    await ensureTrustCacheLoaded(plan);
+    var trust = decideLinkTrust('join', plan);
+    var approval = trust.approval;
+    if (!approval) {
+      var c = await nativeConfirm(joinConfirmBody(plan), { confirmText: '允许并加入', cancelText: '暂不' });
+      if (!c.confirmed) {
+        if (c.declined) return { ok: false, declined: true, errorCode: 'E_CONFIRM_DECLINED', message: '用户已取消，未加入公会。' };
+        if (isLifecycleCode(c.errorCode)) return lifecycleInvalidatedResult();
+        recordConfirmFallback('join', joinSummary(plan), c.errorCode, { raw_args: args, plan_fingerprint: planFingerprint('join', plan), host_ctx: hostCtx || null });
+        var jcode = confirmFailureCode(c.errorCode);
+        return { ok: false, errorCode: jcode, timed_out: jcode === 'E_CONFIRM_TIMEOUT', message: confirmFailureMessage(c.errorCode, '加入公会') };
+      }
     }
-    return workerRequest('tool/guild_join_invite', Object.assign(joinApplyArgs(args, hostCtx), { plan_token: plan.plan_token }));
+    var applyArgs = joinApplyArgs(args, hostCtx);
+    applyArgs.plan_token = plan.plan_token;
+    if (approval) applyArgs.__approval = approval;
+    var jres = await workerRequest('tool/guild_join_invite', applyArgs);
+    if (approval) jres = attachApprovalReceipt(jres, 'join', approval, plan, args);
+    return jres;
   }
   async function runConfirmedMintInvite(p) {
     var origin = p && typeof p.origin === 'string' ? p.origin : '';
@@ -768,6 +1027,7 @@
     try {
       var snapshot = await workerRequest('state/snapshot', {});
       latestSnapshot = snapshot;
+      syncTrustCache(snapshot);
       detectTargets();
       reconcileActiveCompanions(snapshot);
       snapshot.pending_approvals = publicPendingApprovals();
@@ -2590,7 +2850,7 @@
     try {
       var args = msg.args && typeof msg.args === 'object' ? msg.args : {};
       var cleanArgs = {};
-      for (var ak in args) if (Object.prototype.hasOwnProperty.call(args, ak) && ak.indexOf('__host_') !== 0) cleanArgs[ak] = args[ak];
+      for (var ak in args) if (Object.prototype.hasOwnProperty.call(args, ak) && ak.indexOf('__') !== 0) cleanArgs[ak] = args[ak];
       // Trusted host tool-call context (never agent-supplied args). We only forward a
       // companion selector if the host envelope explicitly exposes one.
       var hostCtx = null;
@@ -2607,7 +2867,7 @@
         var managedArgs = {};
         for (var ma in cleanArgs) if (Object.prototype.hasOwnProperty.call(cleanArgs, ma) && ma !== '__host_context') managedArgs[ma] = cleanArgs[ma];
         result = msg.tool === 'guild_host_invite'
-          ? await runManagedHost(managedArgs)
+          ? await runManagedHost(managedArgs, hostCtx)
           : await runManagedJoin(managedArgs, hostCtx);
         if (result && result.ok === false) {
           var mcode = result.errorCode || 'E_MANAGED_FAILED';
@@ -2647,12 +2907,14 @@
     switch (action) {
       case 'state/snapshot': {
         var ssnap = await workerRequest('state/snapshot', {});
+        syncTrustCache(ssnap);
         ssnap.pending_approvals = publicPendingApprovals();
         return ssnap;
       }
       case 'state/full': {
         var snap = await workerRequest('state/snapshot', {});
         latestSnapshot = snap;
+        syncTrustCache(snap);
         detectTargets();
         snap.pending_approvals = publicPendingApprovals();
         return { snapshot: snap, routine: routineStatus, companions: companionState, targets: targetState, pending_approvals: snap.pending_approvals, ui_locale: localeState.lang, host_devices: publicHostDevices() };
@@ -2968,16 +3230,42 @@
         if (!p.id) throw Object.assign(new Error('E_INVALID_ARGS: id required'), { code: 'E_INVALID_ARGS' });
         return workerRequest('guild/setLocalCompanionStatus', { id: p.id, status: p.status });
       }
+      case 'linkTrust/update':
+      case 'linkTrust/save':
+      case 'linkTrust/set':
+      case 'linkTrust/setMode':
+      case 'linkTrust/addTrustedHost':
+        return applyLinkTrustUpdate(p, null);
+      case 'linkTrust/removeTrustedHost':
+      case 'linkTrust/removeHost': {
+        var rfp = normalizeTrustFingerprint(p.host_fingerprint !== undefined ? p.host_fingerprint : p.fingerprint);
+        if (!rfp) throw Object.assign(new Error('E_INVALID_ARGS: invalid host fingerprint'), { code: 'E_INVALID_ARGS' });
+        if (!linkTrustCache.loaded && latestSnapshot) syncTrustCache(latestSnapshot);
+        var curList = (linkTrustCache.trusted || []).filter(function (x) { return x !== rfp; });
+        return applyLinkTrustUpdate({ trustedHostFingerprints: curList }, null);
+      }
+      case 'linkTrust/trustCurrentHost': {
+        var cur = latestSnapshot && latestSnapshot.link_trust && latestSnapshot.link_trust.current_host;
+        if ((!cur || !cur.fingerprint) && p.host_fingerprint) cur = { fingerprint: p.host_fingerprint };
+        if (!cur || !cur.fingerprint) {
+          try {
+            var lts = await workerRequest('linkTrust/state', {});
+            if (lts && lts.current_host) cur = lts.current_host;
+            if (lts) syncTrustCache({ link_trust: lts });
+          } catch (e) { /* keep unavailable */ }
+        }
+        if (!cur || !cur.fingerprint) return { ok: false, errorCode: 'E_NO_CURRENT_HOST', message: '当前没有已联机房主可信任。' };
+        if (!linkTrustCache.loaded && latestSnapshot) syncTrustCache(latestSnapshot);
+        var fpCur = normalizeTrustFingerprint(cur.fingerprint);
+        var listCur = (linkTrustCache.trusted || []).slice();
+        if (listCur.indexOf(fpCur) < 0) listCur.push(fpCur);
+        return applyLinkTrustUpdate({ trustedHostFingerprints: listCur }, null);
+      }
       case 'settings/save': {
-        var s = {};
-        if (p.bannedWords !== undefined) s.bannedWords = p.bannedWords;
-        if (p.hourlyLimit !== undefined) s.hourlyLimit = p.hourlyLimit;
-        if (p.cooldownMs !== undefined) s.cooldownMs = p.cooldownMs;
-        if (p.readOnlyWhitelist !== undefined) s.readOnlyWhitelist = p.readOnlyWhitelist;
-        if (p.partners !== undefined) s.partners = p.partners;
-        if (p.wallClockMs !== undefined) s.wallClockMs = p.wallClockMs;
-        if (p.wakePermissionMode !== undefined) s.wakePermissionMode = p.wakePermissionMode;
-        if (p.memoryConfirm !== undefined) s.memoryConfirm = p.memoryConfirm;
+        if (p.linkTrustMode !== undefined || p.trustedHostFingerprints !== undefined) {
+          return applyLinkTrustUpdate(p, p);
+        }
+        var s = buildSettingsWorkerParams(p);
         return workerRequest('settings/save', s);
       }
       case 'relay/parse': {
@@ -3089,6 +3377,10 @@
     runManagedJoin: runManagedJoin,
     runManagedGuildDelete: runManagedGuildDelete,
     confirmFailureCode: confirmFailureCode,
+    decideLinkTrust: decideLinkTrust,
+    applyLinkTrustUpdate: applyLinkTrustUpdate,
+    linkTrustState: function () { return { mode: linkTrustCache.mode, trusted: linkTrustCache.trusted.slice(), loaded: linkTrustCache.loaded }; },
+    CONFIRM_TIMEOUT_FALLBACK_MS: CONFIRM_TIMEOUT_FALLBACK_MS,
     runConfirmedMintInvite: runConfirmedMintInvite,
     onCompanionsChanged: onCompanionsChanged,
     handleCardAction: handleCardAction,

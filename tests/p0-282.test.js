@@ -269,7 +269,7 @@ test('v2.8.2 P0-2 self-wake filter + control-plane member table dedupe', { timeo
     assert.ok(compact.members.length >= 1, 'compact control-plane response still has a single member table');
     assert.equal(Object.prototype.hasOwnProperty.call(compact.guild, 'members'), false);
     assert.equal(compact.guild.members_count, compact.members.length);
-    assert.equal(compact.members[0].profile.member_id, compact.members[0].member_id);
+    assert.equal(compact.members[0].profile, undefined, 'compact snapshot member no longer duplicates nested profile');
   } finally {
     try { await core.handle('relay/hostStop', {}, {}); } catch { /* ignore */ }
     try { await core.handle('relay/leave', {}, {}); } catch { /* ignore */ }

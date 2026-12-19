@@ -913,3 +913,11 @@ body.main-view ::-webkit-scrollbar-corner, body.settings-view ::-webkit-scrollba
 .decision-option-card { text-align: left; cursor: pointer; }
 .wake-pending-actions { display: inline-flex; gap: 8px; align-items: center; }
 details.tech-details > summary { cursor: pointer; }
+
+/* v2.9.3 link trust settings */
+#settings-link-trust-mode { min-width: 180px; max-width: 100%; }
+.trusted-hosts-list { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; max-width: 100%; }
+.trusted-host-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 8px; border: 1px solid var(--cg-border-default, #ddd); border-radius: 8px; font-size: 12px; }
+.trusted-host-item code { overflow-wrap: anywhere; }
+.link-trust-audit { display: flex; flex-direction: column; gap: 3px; font-size: 12px; max-width: 100%; }
+.trust-audit-item { overflow-wrap: anywhere; color: var(--cg-text-secondary, #666); }

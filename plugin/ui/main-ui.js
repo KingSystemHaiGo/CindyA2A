@@ -1189,9 +1189,18 @@
     var st = conn.state || 'local';
     var labels = { local: zh ? '本机模式' : 'Local mode', connected: zh ? '已联机' : 'Connected', reconnecting: zh ? '重连中' : 'Reconnecting', disconnected: zh ? '未连接' : 'Disconnected' };
     var activeMeta = (snap.guilds || []).find(function (g) { return g.id === (snap.active_guild_id || (snap.guild && snap.guild.id)); }) || {};
+    var lt = snap.link_trust || {};
+    var ltSettings = snap.settings || {};
+    var ltMode = lt.mode || ltSettings.linkTrustMode || 'confirm_each';
+    var ltModeText = ltMode === 'trusted_hosts' ? (zh ? '受信任房主免确认' : 'Trusted hosts') : (ltMode === 'autonomous' ? (zh ? '无人值守全权托管' : 'Autonomous') : (zh ? '每次确认' : 'Confirm each time'));
+    var ltTrusted = Array.isArray(lt.trusted_host_fingerprints) ? lt.trusted_host_fingerprints : (Array.isArray(ltSettings.trustedHostFingerprints) ? ltSettings.trustedHostFingerprints : []);
+    var ltAudit = Array.isArray(lt.recent_audit) ? lt.recent_audit.slice(-3).reverse() : [];
+    var ltAuditText = ltAudit.length ? ltAudit.map(function (r) { return (r.action === 'host' ? (zh ? '开房' : 'Host') : (zh ? '入网' : 'Join')) + ':' + (r.guild_name || r.guild_id || '') + '[' + r.approval + ']'; }).join(' | ') : (zh ? '暂无' : 'None');
     var rows = [
       [zh ? '连接状态' : 'Connection', labels[st] || st],
       [zh ? '当前公会' : 'Guild', ((snap.guild && snap.guild.name) || '') + (activeMeta.archived ? (zh ? '（已归档 · 休眠只读）' : ' (archived, read-only)') : '')],
+      [zh ? '联机授权模式' : 'Link trust mode', ltModeText + (ltTrusted.length ? (' · ' + ltTrusted.length + (zh ? ' 个受信任房主' : ' trusted hosts')) : '')],
+      [zh ? '最近自主联机' : 'Recent autonomous links', ltAuditText],
       [zh ? '在线伙伴' : 'Online peers', String(peerCount(snap))],
       [zh ? '中继地址' : 'Relay', conn.relay_origin || (zh ? '未配置（本机使用）' : 'Not configured (local)')],
       [zh ? '自动响应' : 'Auto response', aw.ready ? (zh ? '可用' : 'Ready') : (aw.needs_permission_confirm ? (zh ? '需重新确认权限' : 'Permission re-confirm needed') : (zh ? '受限' : 'Limited'))],

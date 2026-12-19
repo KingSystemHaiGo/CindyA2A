@@ -1118,7 +1118,7 @@ test('v2.7 wake health single source: auto_wake.ready and diagnostics.wake.ready
 
 test('v2.7 manifest/manual contract: confirm declaration, plain Markdown MANUAL.md, 9 tools + locales complete', () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, 'ghost.json'), 'utf8'));
-  assert.equal(manifest.version, '2.9.2');
+  assert.equal(manifest.version, '2.9.3');
   assert.equal(manifest.confirm, true);
   assert.match(manifest.minCindyVersion, /^0\.1\.\d+$/);
   assert.ok(Array.isArray(manifest.manual && manifest.manual.items) && manifest.manual.items.length >= 1);

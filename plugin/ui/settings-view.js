@@ -227,6 +227,108 @@
     }
   }
 
+  function linkTrustModeLabel(mode) {
+    if (mode === 'trusted_hosts') return U.isZh() ? '受信任房主免确认' : 'Trusted hosts';
+    if (mode === 'autonomous') return U.isZh() ? '无人值守全权托管' : 'Autonomous';
+    return U.isZh() ? '每次确认' : 'Confirm each time';
+  }
+  function trustedListFromState() {
+    var snap = lastMsg && lastMsg.snapshot ? lastMsg.snapshot : {};
+    var s = snap.settings || {};
+    var lt = snap.link_trust || {};
+    if (Array.isArray(lt.trusted_host_fingerprints)) return lt.trusted_host_fingerprints.slice();
+    if (Array.isArray(s.trustedHostFingerprints)) return s.trustedHostFingerprints.slice();
+    return [];
+  }
+  function renderLinkTrust(snap) {
+    snap = snap || {};
+    var s = snap.settings || {};
+    var lt = snap.link_trust || {};
+    var mode = lt.mode || s.linkTrustMode || 'confirm_each';
+    var sel = $('settings-link-trust-mode');
+    if (sel && document.activeElement !== sel) sel.value = mode;
+    var list = Array.isArray(lt.trusted_host_fingerprints) ? lt.trusted_host_fingerprints.slice()
+      : (Array.isArray(s.trustedHostFingerprints) ? s.trustedHostFingerprints.slice() : []);
+    var listRoot = $('settings-trusted-hosts-list');
+    if (listRoot) {
+      clear(listRoot);
+      if (!list.length) listRoot.appendChild(el('div', { className: 'field-hint', text: U.isZh() ? '尚未信任任何房主指纹' : 'No trusted host fingerprints yet' }));
+      list.forEach(function (fp) {
+        var row = el('div', { className: 'trusted-host-item' });
+        row.appendChild(el('code', { text: fp }));
+        var rm = el('button', { type: 'button', className: 'text-btn trusted-host-remove', text: U.isZh() ? '移除' : 'Remove' });
+        rm.addEventListener('click', function () {
+          var next = trustedListFromState().filter(function (x) { return x !== fp; });
+          runTrustRequest('linkTrust/update', { trustedHostFingerprints: next });
+        });
+        row.appendChild(rm);
+        listRoot.appendChild(row);
+      });
+    }
+    var btn = $('settings-trust-current-host-btn');
+    var cur = lt.current_host || null;
+    if (btn) {
+      if (cur && cur.fingerprint) {
+        var trusted = cur.trusted === true || list.indexOf(cur.fingerprint) >= 0;
+        btn.disabled = trusted;
+        btn.textContent = trusted ? (U.isZh() ? '已信任此房主' : 'Host trusted') : (U.isZh() ? '信任此房主' : 'Trust this host');
+        btn.title = (U.isZh() ? '房主指纹 ' : 'Host fingerprint ') + String(cur.fingerprint).slice(0, 16);
+      } else {
+        btn.disabled = true;
+        btn.textContent = U.isZh() ? '信任此房主' : 'Trust this host';
+        btn.title = U.isZh() ? '当前未联机到外部房主' : 'Not connected to a remote host';
+      }
+    }
+    var auditRoot = $('settings-link-trust-audit');
+    if (auditRoot) {
+      clear(auditRoot);
+      var audit = Array.isArray(lt.recent_audit) ? lt.recent_audit.slice(-5).reverse() : [];
+      if (!audit.length) {
+        auditRoot.appendChild(el('div', { className: 'field-hint', text: U.isZh() ? '暂无免弹窗自主联机记录' : 'No autonomous link events yet' }));
+      } else {
+        audit.forEach(function (rec) {
+          var actionLabel = rec.action === 'host' ? (U.isZh() ? '开房' : 'Host') : (U.isZh() ? '入网' : 'Join');
+          var when = rec.at ? new Date(rec.at).toLocaleString() : '';
+          var line = actionLabel + ' · ' + (rec.guild_name || rec.guild_id || '') + ' · ' + rec.approval + (rec.host_fingerprint ? (' · ' + String(rec.host_fingerprint).slice(0, 12)) : '') + (when ? (' · ' + when) : '');
+          auditRoot.appendChild(el('div', { className: 'trust-audit-item', text: line }));
+        });
+      }
+    }
+  }
+  function applyTrustResultLocal(res) {
+    if (!lastMsg || !lastMsg.snapshot) return;
+    var snap = lastMsg.snapshot;
+    if (res && res.settings && typeof res.settings === 'object') snap.settings = Object.assign({}, snap.settings || {}, res.settings);
+    if (res && res.link_trust && typeof res.link_trust === 'object') {
+      snap.link_trust = Object.assign({}, snap.link_trust || {}, res.link_trust);
+      if (res.link_trust.mode) {
+        snap.settings = Object.assign({}, snap.settings || {});
+        snap.settings.linkTrustMode = res.link_trust.mode;
+      }
+      if (Array.isArray(res.link_trust.trusted_host_fingerprints)) {
+        snap.settings = Object.assign({}, snap.settings || {});
+        snap.settings.trustedHostFingerprints = res.link_trust.trusted_host_fingerprints.slice();
+      }
+    }
+  }
+  function runTrustRequest(action, payload) {
+    return U.request(action, payload || {}).then(function (res) {
+      if (res && res.ok === false) {
+        if (U.showToast) U.showToast(res.message || res.errorCode || T.actionFailed || '');
+        if (lastMsg) renderLinkTrust(lastMsg.snapshot);
+        return res;
+      }
+      applyTrustResultLocal(res);
+      if (lastMsg) render(lastMsg);
+      if (U.showToast) U.showToast(T.saved || (U.isZh() ? '已保存' : 'Saved'));
+      return res;
+    }).catch(function (e) {
+      if (U.showToast) U.showToast((e && e.message) || T.actionFailed || '');
+      if (lastMsg) renderLinkTrust(lastMsg.snapshot);
+      return { ok: false, errorCode: e && e.code };
+    });
+  }
+
   function render(msg) {
     if (!msg || !msg.snapshot) return;
     lastMsg = msg;
@@ -269,6 +371,7 @@
       }
     }
     renderOutboundSummary(snap);
+    renderLinkTrust(snap);
   }
   function bindInvite(opts) {
     var o = opts || {};
@@ -414,6 +517,28 @@
       }).catch(function (e) {
         U.showToast((e && e.message) || T.settingsDiagFailed || 'Diagnostics export failed');
       });
+    });
+    var trustModeSel = $('settings-link-trust-mode');
+    if (trustModeSel) trustModeSel.addEventListener('change', function () {
+      var val = trustModeSel.value;
+      runTrustRequest('linkTrust/update', { linkTrustMode: val }).then(function (res) {
+        if (res && res.ok === false && lastMsg) renderLinkTrust(lastMsg.snapshot);
+      });
+    });
+    var trustedInput = $('settings-trusted-host-input');
+    var trustedAdd = $('settings-trusted-host-add-btn');
+    if (trustedAdd) trustedAdd.addEventListener('click', function () {
+      var fp = trustedInput ? trustedInput.value.trim() : '';
+      if (!fp) { if (U.showToast) U.showToast(T.inputRequired || (U.isZh() ? '请输入房主指纹' : 'Enter host fingerprint')); return; }
+      var next = trustedListFromState().slice();
+      if (next.indexOf(fp.toLowerCase()) < 0) next.push(fp.toLowerCase());
+      runTrustRequest('linkTrust/update', { trustedHostFingerprints: next }).then(function (res) {
+        if ((!res || res.ok !== false) && trustedInput) trustedInput.value = '';
+      });
+    });
+    var trustCurrentBtn = $('settings-trust-current-host-btn');
+    if (trustCurrentBtn) trustCurrentBtn.addEventListener('click', function () {
+      runTrustRequest('linkTrust/trustCurrentHost', {});
     });
     ['open-passport-from-settings', 'settings-open-passport-btn'].forEach(function (btnId) {
       var passportBtn = $(btnId);

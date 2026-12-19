@@ -156,6 +156,8 @@ const DEFAULT_CONFIG = {
   relay: null,
   wallClockMs: 30 * 60 * 1000,
   memoryConfirm: { enabled: false, guilds: [], sources: [] },
+  linkTrustMode: 'confirm_each',
+  trustedHostFingerprints: [],
 };
 
 function resolveDataDir(options = {}) {
@@ -182,6 +184,27 @@ function fail(code, message, extra = {}) {
 
 function normalizeMaxUses(v, fallback = 1) {
   return Number.isInteger(v) && v >= 1 && v <= 5 ? v : fallback;
+}
+
+const LINK_TRUST_MODES = Object.freeze(['confirm_each', 'trusted_hosts', 'autonomous']);
+function normalizeTrustFingerprint(v) {
+  if (typeof v !== 'string') return '';
+  const s = v.trim().toLowerCase();
+  if (!s || s.length > 128 || !/^[a-z0-9._:-]+$/.test(s)) return '';
+  return s;
+}
+function normalizeTrustFingerprints(list, fallback = []) {
+  if (!Array.isArray(list)) return fallback.slice();
+  const seen = new Set();
+  const out = [];
+  for (const x of list) {
+    const fp = normalizeTrustFingerprint(x);
+    if (!fp || seen.has(fp)) continue;
+    seen.add(fp);
+    out.push(fp);
+    if (out.length >= 50) break;
+  }
+  return out;
 }
 
 function isPlainObject(v) {
@@ -425,6 +448,10 @@ class WorkerCore {
       guilds: Array.isArray(this.config.memoryConfirm.guilds) ? this.config.memoryConfirm.guilds.slice() : [],
       sources: Array.isArray(this.config.memoryConfirm.sources) ? this.config.memoryConfirm.sources.slice() : [],
     };
+    this.config.linkTrustMode = LINK_TRUST_MODES.includes(this.config.linkTrustMode) ? this.config.linkTrustMode : 'confirm_each';
+    this.config.trustedHostFingerprints = normalizeTrustFingerprints(this.config.trustedHostFingerprints);
+    this.linkAudit = Array.isArray(this.state.linkAudit) ? this.state.linkAudit.slice(-50) : [];
+    this._approvalContext = null;
     this.identity = null;
     this.identitySource = null;
     this.identityBoundary = null;
@@ -684,7 +711,7 @@ class WorkerCore {
   }
 
   _pluginVersion() {
-    try { return JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'ghost.json'), 'utf8')).version || '2.9.2'; } catch { return '2.9.1'; }
+    try { return JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'ghost.json'), 'utf8')).version || '2.9.3'; } catch { return '2.9.3'; }
   }
 
   _bootRecoverySummary() {
@@ -708,6 +735,99 @@ class WorkerCore {
       sleeping_guilds: sleepingIds.length,
       sleeping_guild_ids: sleepingIds,
     };
+  }
+
+  _linkTrustStatus() {
+    return {
+      mode: LINK_TRUST_MODES.includes(this.config.linkTrustMode) ? this.config.linkTrustMode : 'confirm_each',
+      trusted_host_fingerprints: (this.config.trustedHostFingerprints || []).slice(),
+    };
+  }
+
+  _currentHostFingerprint() {
+    const rl = this.config.relay;
+    if (!rl) return null;
+    if (rl.mode === 'p2p-host') return null;
+    let fp = null;
+    if (rl.p2p && rl.p2p.host_fingerprint) fp = rl.p2p.host_fingerprint;
+    else if (rl.hostFingerprint) fp = rl.hostFingerprint;
+    const norm = normalizeTrustFingerprint(fp);
+    return norm || null;
+  }
+
+  _currentLinkEncrypted() {
+    const rl = this.config.relay;
+    if (!rl) return false;
+    if (rl.p2p || rl.mode === 'p2p' || rl.mode === 'p2p-host') return true;
+    return typeof rl.origin === 'string' && rl.origin.startsWith('wss://');
+  }
+
+  _linkTrustSnapshot() {
+    const st = this._linkTrustStatus();
+    const fp = this._currentHostFingerprint();
+    const meta = this._activeGuildMeta();
+    const currentHost = fp ? {
+      fingerprint: fp,
+      short: fp.slice(0, 8),
+      guild_id: this.config.guildId,
+      guild_name: meta && meta.name ? meta.name : this.config.guildName,
+      encrypted: this._currentLinkEncrypted(),
+      trusted: st.trusted_host_fingerprints.includes(fp),
+    } : null;
+    return {
+      mode: st.mode,
+      trusted_host_fingerprints: st.trusted_host_fingerprints,
+      current_host: currentHost,
+      recent_audit: this.linkAudit.slice(-10),
+      audit_count: this.linkAudit.length,
+    };
+  }
+
+  _recordLinkAudit(action, approval, info = {}) {
+    const now = this.now();
+    const rec = {
+      id: `la_${crypto.randomBytes(6).toString('hex')}`,
+      at: now,
+      action,
+      approval,
+      mode: info.mode || null,
+      guild_id: info.guild_id || this.config.guildId,
+      guild_name: info.guild_name || (this._activeGuildMeta().name || ''),
+      host_fingerprint: info.host_fingerprint ? normalizeTrustFingerprint(info.host_fingerprint) : null,
+      encrypted: true,
+      plaintext_lan: false,
+      popup_skipped: true,
+    };
+    if (Array.isArray(info.companion_ids) && info.companion_ids.length) rec.companion_ids = info.companion_ids.slice(0, 20);
+    if (Array.isArray(info.companion_names) && info.companion_names.length) rec.companion_names = info.companion_names.slice(0, 20);
+    if (info.host_origin) rec.host_origin = String(info.host_origin).slice(0, 200);
+    this.linkAudit.push(rec);
+    if (this.linkAudit.length > 50) this.linkAudit = this.linkAudit.slice(-50);
+    this._diag('link', action === 'host' ? 'autonomous_host' : 'autonomous_join', {
+      approval,
+      action,
+      guild_id: rec.guild_id,
+      guild_name: rec.guild_name,
+      host_fingerprint: rec.host_fingerprint,
+      mode: rec.mode,
+      receipt_id: rec.id,
+      popup_skipped: true,
+      encrypted: true,
+      plaintext_lan: false,
+    });
+    this._saveState();
+    this._emitStateChanged();
+    return { ...rec };
+  }
+
+  _finalizeLinkApproval(result, action, info = {}) {
+    const approval = this._approvalContext;
+    if (!approval) return result;
+    if (!result || result.plaintext_lan || result.encrypted === false) {
+      fail('E_CONFIRM_REQUIRED', '明文联机仍需经本机确认，不能免弹窗');
+    }
+    const receipt = this._recordLinkAudit(action, approval, info);
+    return { ...result, approval, receipt };
   }
 
   _aggregateDiagTraces(limit = 50) {
@@ -748,7 +868,7 @@ class WorkerCore {
   }
 
   _diagExport(limit = 50) {
-    let version = '2.9.2';
+    let version = '2.9.3';
     try { version = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'ghost.json'), 'utf8')).version || version; } catch { /* keep fallback */ }
     const conn = this.engine ? (this.engine.connected ? 'connected' : (this.transport?.state || 'disconnected')) : 'disconnected';
     const reconnecting = !!this._reconnectTimer || (this._reconnectAttempts > 0 && conn !== 'connected' && !!this.config.relay);
@@ -812,6 +932,7 @@ class WorkerCore {
           topic_counts: topicCounts,
         },
         boot_recovery: this._bootRecoverySummary(),
+        link_trust: this._linkTrustSnapshot(),
         ...this._diagTraceView(limit),
       },
     };
@@ -1980,6 +2101,7 @@ class WorkerCore {
       memoryCandidates: this.memoryCandidates,
       pipelineRuns: this.pipelineRuns,
       diagStats: this.diagStats,
+      linkAudit: this.linkAudit,
     };
     try {
       const info = writeJsonAtomic(this.statePath, data, 0o600);
@@ -3440,6 +3562,8 @@ class WorkerCore {
         guild_id: this.config.guildId,
         relay_origin: relayDisplayOrigin,
         spki_fingerprint: this.config.relay?.spkiFingerprint || null,
+        host_fingerprint: this._currentHostFingerprint() || null,
+        encrypted: this._currentLinkEncrypted(),
         warning: this.config.relay?.warning || null,
         reconnecting: reconnecting,
         reconnect_attempt: this._reconnectAttempts || 0,
@@ -3493,7 +3617,10 @@ class WorkerCore {
         partners: this.config.partners,
         wallClockMs: this.config.wallClockMs,
         memoryConfirm: this.config.memoryConfirm ? { enabled: !!this.config.memoryConfirm.enabled, guilds: (this.config.memoryConfirm.guilds || []).slice(), sources: (this.config.memoryConfirm.sources || []).slice() } : { enabled: false, guilds: [], sources: [] },
+        linkTrustMode: this.config.linkTrustMode,
+        trustedHostFingerprints: (this.config.trustedHostFingerprints || []).slice(),
       },
+      link_trust: this._linkTrustSnapshot(),
       routine: { ...this.routineStatus },
       auto_wake: this._autoWakeSnapshot(),
       security: {
@@ -3534,6 +3661,13 @@ class WorkerCore {
 
   async _handleInner(method, params = {}, request = {}) {
     let p = params && typeof params === 'object' ? params : {};
+    this._approvalContext = null;
+    if (p && Object.prototype.hasOwnProperty.call(p, '__approval')) {
+      const av = p.__approval;
+      p = { ...p };
+      delete p.__approval;
+      this._approvalContext = (av === 'trusted_hosts' || av === 'autonomous') ? av : null;
+    }
     if (typeof method === 'string' && (method.startsWith('tool/') || method === 'join/plan' || method === 'hosting/plan')) {
       const hc = p && Object.prototype.hasOwnProperty.call(p, '__host_context') ? p.__host_context : null;
       if (p && Object.prototype.hasOwnProperty.call(p, '__host_context')) { p = { ...p }; delete p.__host_context; }
@@ -3610,7 +3744,7 @@ class WorkerCore {
         return { ok: true, quests: [...this.quests.entries()].map(([id, q]) => this._questSummary(id, q)) };
       }
       case 'settings/save': {
-        checkKeys(p, ['bannedWords', 'hourlyLimit', 'cooldownMs', 'wakeDebounceMs', 'wakeDebounceMaxMs', 'wakePermissionMode', 'readOnlyWhitelist', 'partners', 'wallClockMs', 'memoryConfirm'], 'params');
+        checkKeys(p, ['bannedWords', 'hourlyLimit', 'cooldownMs', 'wakeDebounceMs', 'wakeDebounceMaxMs', 'wakePermissionMode', 'readOnlyWhitelist', 'partners', 'wallClockMs', 'memoryConfirm', 'linkTrustMode', 'trustedHostFingerprints'], 'params');
         if (p.bannedWords !== undefined) {
           if (!Array.isArray(p.bannedWords) || p.bannedWords.some((x) => typeof x !== 'string')) fail('E_INVALID_ARGS', 'bannedWords must be an array of strings');
           this.config.bannedWords = p.bannedWords.filter((x) => x.trim().length > 0).slice(0, 100);
@@ -3660,9 +3794,27 @@ class WorkerCore {
             sources: mc.sources ? mc.sources.slice(0, 20) : (this.config.memoryConfirm.sources || []),
           };
         }
+        if (p.linkTrustMode !== undefined) {
+          if (!LINK_TRUST_MODES.includes(p.linkTrustMode)) fail('E_INVALID_ARGS', 'linkTrustMode must be confirm_each|trusted_hosts|autonomous');
+          if (p.linkTrustMode !== this.config.linkTrustMode) {
+            const prevMode = this.config.linkTrustMode;
+            this.config.linkTrustMode = p.linkTrustMode;
+            this._diag('link', 'trust_mode_changed', { from: prevMode, to: p.linkTrustMode });
+          }
+        }
+        if (p.trustedHostFingerprints !== undefined) {
+          if (!Array.isArray(p.trustedHostFingerprints) || p.trustedHostFingerprints.some((x) => typeof x !== 'string')) fail('E_INVALID_ARGS', 'trustedHostFingerprints must be an array of strings');
+          if (p.trustedHostFingerprints.length > 50) fail('E_INVALID_ARGS', 'trustedHostFingerprints max 50');
+          if (p.trustedHostFingerprints.some((x) => x.trim() && !normalizeTrustFingerprint(x))) fail('E_INVALID_ARGS', 'trustedHostFingerprints contains an invalid fingerprint');
+          const nextList = normalizeTrustFingerprints(p.trustedHostFingerprints);
+          this.config.trustedHostFingerprints = nextList;
+        }
         this._saveState();
         this._emitStateChanged();
-        return { ok: true, settings: this._snapshot().settings };
+        return { ok: true, settings: this._snapshot().settings, link_trust: this._linkTrustSnapshot() };
+      }
+      case 'linkTrust/state': {
+        return { ok: true, ...this._linkTrustSnapshot() };
       }
       case 'guild/list': {
         this._ensureReady();
@@ -5248,6 +5400,7 @@ class WorkerCore {
       await this._flushPendingCards().catch(() => {});
       this.config.relay = {
         origin: inv.origin, guildId: inv.guildId, spkiFingerprint: inv.spkiFingerprint || null,
+        hostFingerprint: inv.hostFingerprint || null,
         warning: inv.warning || null, sessionToken: transport.sessionToken || null, memberId: log.memberId,
       };
       this._diag('relay', 'join_ok', { duration_ms: Math.max(0, this.now() - joinStarted) });
@@ -5839,7 +5992,7 @@ class WorkerCore {
 
   _compactToolSnapshot(snap) {
     if (!snap || typeof snap !== 'object') return snap;
-    const members = ((snap.guild && snap.guild.members) || []).map((m) => this._compactMemberForTool(m, { includeProfile: true }));
+    const members = ((snap.guild && snap.guild.members) || []).map((m) => this._compactMemberForTool(m));
     const c = snap.connection || {};
     return {
       identity: snap.identity ? { member_id: snap.identity.member_id, fingerprint: snap.identity.fingerprint } : null,
@@ -5925,6 +6078,7 @@ class WorkerCore {
         traceLimit = Math.min(50, p.trace_limit);
       }
       out.diagnostics = this._diagExport(traceLimit).diagnostics;
+      if (out.diagnostics && typeof out.diagnostics === 'object') delete out.diagnostics.boot_recovery;
     }
     return this._stripToolSkeleton(out);
   }
@@ -6241,6 +6395,11 @@ class WorkerCore {
     checkKeys(p, ['guild_name', 'mode', 'ttl_ms', 'max_uses', 'as_companion', 'release_companions', 'origin', 'adminToken', 'spkiFingerprint', 'guild_id'], 'params');
     const mode = optString(p, 'mode', { max: 16 }) || 'auto';
     if (!['auto', 'lan', 'tunnel', 'custom', 'p2p'].includes(mode)) fail('E_INVALID_ARGS', 'mode must be auto|lan|tunnel|custom|p2p');
+    let hostP = p;
+    if (p.as_companion === undefined && p.release_companions === undefined && this._hostCallContext && typeof this._hostCallContext === 'object') {
+      const hc = this._hostCallContext.companion_id || this._hostCallContext.companionId || this._hostCallContext.as_companion || this._hostCallContext.agent_id || this._hostCallContext.bot_id || this._hostCallContext.botId || this._hostCallContext.companion_name || null;
+      if (typeof hc === 'string' && hc.trim()) hostP = { ...p, as_companion: hc.trim() };
+    }
     const ttlMs = p.ttl_ms === undefined ? 24 * 3600 * 1000 : p.ttl_ms;
     if (!Number.isInteger(ttlMs) || ttlMs < 1000 || ttlMs > 30 * 24 * 3600 * 1000) fail('E_INVALID_ARGS', 'ttl_ms must be 1000..2592000000');
     const maxUses = p.max_uses === undefined ? 1 : p.max_uses;
@@ -6263,7 +6422,7 @@ class WorkerCore {
       const reqGuildId = optString(p, 'guild_id', { max: 120 });
       if (reqGuildId && reqGuildId !== this.config.guildId) fail('E_GUILD_MISMATCH', 'relay guild id must match current guild id for hosting');
       guildName = optString(p, 'guild_name', { max: 60 }) || this._activeGuildMeta().name;
-      selected = this._resolveHostCompanions(p);
+      selected = this._resolveHostCompanions(hostP);
       effective = 'custom';
       plaintextLan = check.origin.startsWith('ws://');
       warning = plaintextLan ? 'PLAINTEXT_LAN_ONLY' : null;
@@ -6280,7 +6439,7 @@ class WorkerCore {
         fail('E_INVALID_ARGS', '自定义中继参数需要 mode: "custom"');
       }
       guildName = optString(p, 'guild_name', { max: 60 }) || '联机公会';
-      selected = this._resolveHostCompanions(p);
+      selected = this._resolveHostCompanions(hostP);
       effective = 'p2p';
       guidance = '将通过 Hyperswarm 公网打洞直连，无需 cloudflared 或中继服务器；失败会明确报错，不静默降级为明文 ws://。';
       transport = '跨公网 P2P 直连（Hyperswarm 加密）';
@@ -6295,7 +6454,7 @@ class WorkerCore {
       const planned = mgr.planMode(mode);
       if (planned.missing) fail('E_CLOUDFLARED_MISSING', planned.guidance || '未检测到 cloudflared', { guidance: planned.guidance });
       guildName = optString(p, 'guild_name', { max: 60 }) || '联机公会';
-      selected = this._resolveHostCompanions(p);
+      selected = this._resolveHostCompanions(hostP);
       effective = planned.effective_mode;
       guidance = planned.guidance || null;
       if (effective === 'lan') {
@@ -6308,6 +6467,10 @@ class WorkerCore {
       warning = plaintextLan ? 'PLAINTEXT_LAN_ONLY' : null;
       planExtra = { cloudflared_detected: !!planned.cloudflared };
     }
+    const encryptedHost = !!(effective === 'p2p' || effective === 'tunnel' || (effective === 'custom' && !plaintextLan));
+    const companionsAllowed = selected.length > 0 && selected.every((c) => c && c.locality === 'local' && !c.paused);
+    const trustEligible = !!(encryptedHost && companionsAllowed);
+    const trustReason = !encryptedHost ? 'plaintext_requires_confirm' : (!selected.length ? 'no_local_companion' : (!companionsAllowed ? 'companion_not_released' : null));
     this._pruneHostPlans();
     const planToken = `hp_${crypto.randomBytes(16).toString('base64url')}`;
     const expiresAt = this.now() + 120000;
@@ -6322,6 +6485,7 @@ class WorkerCore {
     this.hostPlans.set(planToken, {
       token: planToken, created_at: this.now(), expires_at: expiresAt,
       guild_name: guildName, requested_mode: mode, mode: effective, ttl_ms: ttlMs, max_uses: maxUses,
+      encrypted: encryptedHost, trust_eligible: trustEligible, trust_reason: trustReason,
       as_companion: p.as_companion !== undefined ? p.as_companion : null,
       release_companions: p.release_companions !== undefined ? p.release_companions.slice() : null,
       companions: snapshotCandidates,
@@ -6342,6 +6506,10 @@ class WorkerCore {
       relay_origin: planExtra.origin || null,
       spki_fingerprint: planExtra.spki_fingerprint || null,
       plaintext_lan: plaintextLan,
+      encrypted: encryptedHost,
+      trust_eligible: trustEligible,
+      trust_reason: trustReason,
+      trust: this._linkTrustStatus(),
       warning,
       companions: snapshotCandidates.map((c) => ({ id: c.id, companion_id: c.companion_id, name: c.name })),
       companion_count: snapshotCandidates.length,
@@ -6380,6 +6548,8 @@ class WorkerCore {
     const maxUses = planned.max_uses || 1;
     const guildName = planned.guild_name;
     const candidates = planned.companions;
+    const approval = this._approvalContext;
+    if (approval && (!planned.trust_eligible || planned.plaintext_lan)) fail('E_CONFIRM_REQUIRED', '当前联机方案不符合免确认条件；明文联机或非本机已放行伙伴仍需本机确认');
     this._loadLocalIdentity();
     this._ensureReady();
 
@@ -6400,17 +6570,22 @@ class WorkerCore {
         await this._flushPendingCards().catch(() => {});
         this._saveState();
         this._emitStateChanged();
-        return {
+        return this._finalizeLinkApproval({
           ...hosted,
           hosted: true,
           managed: true,
           approved_mode: 'custom',
           mode: 'custom',
+          encrypted: !planned.origin.startsWith('ws://'),
           transport: planned.origin.startsWith('ws://') ? '自定义中继 ws:// 明文' : '自定义中继 wss:// 加密',
           public_origin: planned.origin,
           released_companions: released,
           guidance: null,
-        };
+        }, 'host', {
+          mode: 'custom', guild_id: hosted.guild_id, guild_name: hosted.guild_name || guildName,
+          host_fingerprint: hosted.host_fingerprint || this._hostFingerprintShort(), host_origin: planned.origin,
+          companion_ids: released.map((c) => c.id), companion_names: released.map((c) => c.name),
+        });
       } catch (e) {
         await this._rollbackToSnapshot(snap).catch(() => {});
         fail(e.code || 'E_RELAY_HOST', e.message);
@@ -6472,7 +6647,7 @@ class WorkerCore {
         }
         this._saveState();
         this._emitStateChanged();
-        return {
+        return this._finalizeLinkApproval({
           ...hosted,
           hosted: true, managed: true, approved_mode: 'p2p', mode: 'p2p', p2p: true,
           transport: '跨公网 P2P 直连（Hyperswarm 加密）',
@@ -6482,7 +6657,11 @@ class WorkerCore {
           snapshot: this._snapshot(),
           hosted_relay: null,
           p2p_host: p2pHost.snapshot(),
-        };
+        }, 'host', {
+          mode: 'p2p', guild_id: newId, guild_name: guildName,
+          host_fingerprint: hosted.host_fingerprint || this._hostFingerprintShort(),
+          companion_ids: released.map((c) => c.id), companion_names: released.map((c) => c.name),
+        });
       } catch (e) {
         if (this.p2pHost === p2pHost) this.p2pHost = null;
         if (p2pHost) await p2pHost.stop().catch(() => {});
@@ -6525,18 +6704,24 @@ class WorkerCore {
       await this._flushPendingCards().catch(() => {});
       this._saveState();
       this._emitStateChanged();
-      return {
+      return this._finalizeLinkApproval({
         ...hosted,
         hosted: true,
         managed: true,
         approved_mode: mode,
         mode: hostedStart.mode,
+        encrypted: hostedStart.mode === 'tunnel',
         transport: hostedStart.mode === 'tunnel' ? 'wss:// 公网隧道（cloudflared 自动）' : 'ws:// 局域网明文',
         public_origin: hostedStart.public_origin,
         hosted_relay: mgr.snapshot(),
         released_companions: released,
         guidance: hostedStart.guidance || null,
-      };
+      }, 'host', {
+        mode: hostedStart.mode, guild_id: hosted.guild_id, guild_name: hosted.guild_name || guildName,
+        host_fingerprint: hosted.host_fingerprint || this._hostFingerprintShort(),
+        host_origin: hosted.origin || null,
+        companion_ids: released.map((c) => c.id), companion_names: released.map((c) => c.name),
+      });
     } catch (e) {
       await mgr.stop().catch(() => {});
       await this._rollbackToSnapshot(snap).catch(() => {});
@@ -6577,6 +6762,10 @@ class WorkerCore {
     let relayHost = '';
     if (isP2P) relayHost = 'P2P 直连（Hyperswarm）';
     else { try { relayHost = new URL(inv.origin).host; } catch { relayHost = inv.origin; } }
+    const encryptedJoin = isP2P ? true : inv.origin.startsWith('wss://');
+    const companionEligible = companion ? (companion.locality === 'local' && !companion.paused) : true;
+    const trustEligibleJoin = !!(encryptedJoin && companionEligible);
+    const trustReasonJoin = !encryptedJoin ? 'plaintext_requires_confirm' : (companion && !companionEligible ? 'companion_not_released' : null);
     this._pruneJoinPlans();
     const planToken = `jp_${crypto.randomBytes(16).toString('base64url')}`;
     const expiresAt = this.now() + 120000;
@@ -6605,6 +6794,7 @@ class WorkerCore {
       companion_name: companion ? (companion.name || '伙伴') : null,
       companion: companionSnapshot,
       requires_companion_release: needsRelease,
+      encrypted: encryptedJoin, trust_eligible: trustEligibleJoin, trust_reason: trustReasonJoin,
       as_companion: p.as_companion !== undefined ? p.as_companion : null,
     });
     return {
@@ -6619,6 +6809,10 @@ class WorkerCore {
       relay_host: relayHost,
       encrypted: isP2P ? true : inv.origin.startsWith('wss://'),
       plaintext_lan: isP2P ? false : inv.origin.startsWith('ws://'),
+      encrypted: encryptedJoin,
+      trust_eligible: trustEligibleJoin,
+      trust_reason: trustReasonJoin,
+      trust: this._linkTrustStatus(),
       warning: isP2P ? null : (inv.warning || pre.warning || null),
       p2p: isP2P,
       transport: isP2P ? '跨公网 P2P 直连（Hyperswarm 加密）' : null,
@@ -6685,9 +6879,30 @@ class WorkerCore {
     if (!calc || calc.slice(0, inv.hostFingerprint.length) !== inv.hostFingerprint) {
       fail('E_HOST_FINGERPRINT_MISMATCH', '邀请中的房主指纹与房主公钥不一致，已拒绝入网');
     }
+    const approval = this._approvalContext;
+    if (approval && (!planned.trust_eligible || planned.plaintext_lan)) fail('E_CONFIRM_REQUIRED', '当前入网方案不符合免确认条件；明文联机或非本机已放行伙伴仍需本机确认');
+    const joinAuditInfo = {
+      mode: isP2P ? 'p2p' : 'relay', guild_id: planned.guild_id, guild_name: planned.guild_name,
+      host_fingerprint: planned.host_fingerprint, encrypted: !planned.plaintext_lan,
+      companion_ids: planned.companion ? [planned.companion.id] : [],
+      companion_names: planned.companion ? [planned.companion.name] : [],
+    };
     const release = planned.companion ? [planned.companion] : [];
     if (isP2P) {
-      return await this._toolP2PJoin(planned, inv, release);
+      const p2pRes = await this._toolP2PJoin(planned, inv, release);
+      return this._finalizeLinkApproval({
+        ...p2pRes,
+        managed: true,
+        guild_name: p2pRes.guild_name || planned.guild_name,
+        relay_origin: planned.relay_origin,
+        host_fingerprint: planned.host_fingerprint,
+        approved_mode: 'p2p',
+        mode: 'p2p',
+        encrypted: true,
+        companion_released: release.length > 0 ? { id: planned.companion.id, name: planned.companion.name } : null,
+        plaintext_lan: false,
+        warning: null,
+      }, 'join', joinAuditInfo);
     }
     const res = await this._relayJoin({
       link,
@@ -6697,16 +6912,19 @@ class WorkerCore {
       copyPassport: false,
       release_companions: release,
     });
-    return {
+    return this._finalizeLinkApproval({
       ...res,
       managed: true,
       guild_name: planned.guild_name,
       relay_origin: planned.relay_origin,
       host_fingerprint: planned.host_fingerprint,
+      approved_mode: isP2P ? 'p2p' : (planned.encrypted ? 'wss' : 'ws'),
+      mode: isP2P ? 'p2p' : 'relay',
+      encrypted: !planned.plaintext_lan,
       companion_released: release.length > 0 ? { id: planned.companion.id, name: planned.companion.name } : null,
       plaintext_lan: planned.plaintext_lan,
       warning: planned.warning || res.warning || null,
-    };
+    }, 'join', joinAuditInfo);
   }
 
   async _toolP2PJoin(planned, inv, release) {
@@ -6744,6 +6962,7 @@ class WorkerCore {
         ...(this.config.relay || {}),
         origin: `p2p://${inv.guildId}`,
         guildId: inv.guildId,
+        hostFingerprint: inv.hostFingerprint || null,
         spkiFingerprint: null,
         warning: null,
         sessionToken: (this.transport && this.transport.sessionToken) || (this.config.relay && this.config.relay.sessionToken) || null,

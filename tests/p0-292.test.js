@@ -233,7 +233,7 @@ test('v2.9.2 M3-2 guild_post compact receipt/include_quest, ask wake slim, routi
 test('v2.9.2 M3-3 ghost.json schema slimming + static contract', () => {
   const raw = fs.readFileSync(path.join(PLUGIN_DIR, 'ghost.json'));
   const manifest = JSON.parse(raw.toString('utf8'));
-  assert.equal(manifest.version, '2.9.2');
+  assert.equal(manifest.version, '2.9.3');
   assert.ok(raw.length <= 14000, `ghost.json must shrink >=45% (was 25720B), got ${raw.length}`);
   assert.equal(manifest.agent.companions, true);
   assert.equal(manifest.confirm, true);

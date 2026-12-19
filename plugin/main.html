@@ -478,6 +478,31 @@
                 <button class="secondary-btn" id="settings-open-passport-btn">打开护照与联机入口</button>
               </div>
             </div>
+            <div class="settings-row" id="settings-link-trust-row">
+              <div class="settings-row-label"><div class="title" id="label-link-trust">联机授权模式</div><div class="desc" id="label-link-trust-desc">每次确认 / 受信任房主免确认 / 无人值守全权托管；仅加密 P2P 或 wss:// 可免弹窗，明文与删除公会始终确认。Agent 无法修改本设置。</div></div>
+              <div class="settings-row-control">
+                <select id="settings-link-trust-mode" aria-label="联机授权模式">
+                  <option value="confirm_each">每次确认（默认）</option>
+                  <option value="trusted_hosts">受信任房主免确认</option>
+                  <option value="autonomous">无人值守全权托管</option>
+                </select>
+              </div>
+            </div>
+            <div class="settings-row" id="settings-trusted-hosts-row">
+              <div class="settings-row-label"><div class="title" id="label-trusted-hosts">受信任房主指纹</div><div class="desc" id="label-trusted-hosts-desc">命中名单且加密入网时免弹窗；新增或提权需本机确认，移除即时生效。</div></div>
+              <div class="settings-row-control">
+                <div class="invite-inline">
+                  <input id="settings-trusted-host-input" placeholder="粘贴房主指纹，例如 e8981036abcdef12" autocomplete="off">
+                  <button id="settings-trusted-host-add-btn" class="secondary-btn" type="button">新增受信任房主</button>
+                  <button id="settings-trust-current-host-btn" class="secondary-btn" type="button">信任此房主</button>
+                </div>
+                <div id="settings-trusted-hosts-list" class="trusted-hosts-list"></div>
+              </div>
+            </div>
+            <div class="settings-row" id="settings-link-trust-audit-row">
+              <div class="settings-row-label"><div class="title" id="label-link-trust-audit">最近自主联机审计</div><div class="desc" id="label-link-trust-audit-desc">免弹窗开房或入网会记录 approval 与房主指纹，便于追溯。</div></div>
+              <div class="settings-row-control"><div id="settings-link-trust-audit" class="link-trust-audit"></div></div>
+            </div>
             <div class="settings-row">
               <div class="settings-row-label"><div class="title" id="label-autowake">自动响应</div><div class="desc" id="label-autowake-desc">新动态会自动唤醒本机伙伴继续协作。</div></div>
               <div class="settings-row-control">
