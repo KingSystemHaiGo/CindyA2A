@@ -7,7 +7,7 @@
 // - Publishes 7 routineEvents with reference-only flat fields.
 // - Never exposes human_* event types or gesture nonces on the tool surface.
 (function () {
-  var PLUGIN_VERSION = '2.8.4';
+  var PLUGIN_VERSION = '2.9.0';
   var CHANNEL_NAME = 'cindy-a2a-ui';
   var GESTURE_TTL_MS = 30000;
   var TOOL_METHODS = {
@@ -69,8 +69,11 @@
   var wakeState = {
     eventsSeen: {}, inFlight: {}, followQueue: {}, cancelled: {}, requestMeta: {},
     debounce: {}, deferred: {}, followResumeTimers: {}, activeIsolatedTasks: {},
+    pendingRetryDone: false,
     totalSent: 0, totalSkipped: 0, totalPending: 0, totalMerged: 0, totalSteered: 0
   };
+  var EVENTS_SEEN_TTL_MS = 24 * 60 * 60 * 1000;
+  var EVENTS_SEEN_MAX = 500;
   var ISOLATED_TASK_ACTIVE_TTL_MS = 10 * 60 * 1000;
   function unrefTimer(t) {
     try { if (t && typeof t === 'object' && typeof t.unref === 'function') t.unref(); } catch (e) { /* ignore */ }
@@ -81,6 +84,37 @@
     if (!rec || !rec.taskId) return null;
     if (Date.now() - (rec.updatedAt || 0) > ISOLATED_TASK_ACTIVE_TTL_MS) { delete wakeState.activeIsolatedTasks[cid]; return null; }
     return rec;
+  }
+  function pruneEventsSeen(now) {
+    now = now || Date.now();
+    var map = wakeState.eventsSeen || {};
+    var keys = Object.keys(map);
+    for (var i = 0; i < keys.length; i++) {
+      if (!Number.isFinite(map[keys[i]]) || now - map[keys[i]] > EVENTS_SEEN_TTL_MS) delete map[keys[i]];
+    }
+    keys = Object.keys(map);
+    if (keys.length > EVENTS_SEEN_MAX) {
+      keys.sort(function (a, b) { return map[a] - map[b]; });
+      for (var j = 0; j < keys.length - EVENTS_SEEN_MAX; j++) delete map[keys[j]];
+    }
+  }
+  function wakeSeenKey(guildId, eventId) { return String(guildId || '') + ':' + normalizeEventId(eventId); }
+  function isWakeSeen(guildId, eventId) {
+    pruneEventsSeen();
+    return !!wakeState.eventsSeen[wakeSeenKey(guildId, eventId)];
+  }
+  function markWakeSeen(guildId, eventId) {
+    if (!eventId) return;
+    pruneEventsSeen();
+    wakeState.eventsSeen[wakeSeenKey(guildId, eventId)] = Date.now();
+  }
+  function wakeTraceTarget(lc, cid) {
+    return {
+      companion_id: cid || (lc && (lc.companion_id || lc.id)) || null,
+      target_member_id: lc && lc.member_id ? lc.member_id : null,
+      companion_name: lc && lc.name ? lc.name : null,
+      target_display_name: lc && lc.name ? lc.name : null
+    };
   }
   var lastPersistedWakeStatus = '';
   var probeInFlight = false;
@@ -1507,6 +1541,7 @@
         guild_id: guildId, event_id: baseEventId, quest_id: questId || null,
         companion_id: companion.companion_id || companion.id,
         companion_name: companion.name || '',
+        target_member_id: companion.member_id || undefined,
         request_key: requestKey, text: fixedText, context: context,
         channel_attempted: channelAttempted || 'none', reason: reason || 'unavailable',
         error_code: code || 'E_WAKE_PENDING', error: String(error || '').slice(0, 500),
@@ -1656,22 +1691,23 @@
       for (var i = 0; i < built.ids.length; i++) {
         await workerRequest('wake/record', {
           guild_id: guildId, event_id: built.ids[i], channel: 'steer', status: 'sent',
-          delivery: actual, companions: [cid], request_keys: [requestKey]
+          delivery: actual, companions: [cid], request_keys: [requestKey],
+          target_member_id: lc && lc.member_id || undefined, companion_name: lc && lc.name || undefined
         }).catch(function () {});
+        markWakeSeen(guildId, built.ids[i]);
       }
-      diagLog('wake', 'steer_ok', {
+      diagLog('wake', 'steer_ok', Object.assign({
         channel: 'steer', target_kind: target.kind, delivery: actual,
-        events: built.ids.length, companion_id: cid, from_remote: fromRemote
-      });
+        events: built.ids.length, from_remote: fromRemote
+      }, wakeTraceTarget(lc, cid)));
       persistWakeStatus(true);
       scheduleBroadcast();
       return true;
     } catch (e) {
       var code = (e && e.code) || parseErrCode(e && e.message, 'E_STEER_FAILED');
-      diagLog('wake', 'steer_failed', {
-        channel: 'steer', target_kind: target.kind, error_code: code,
-        companion_id: cid, from_remote: fromRemote
-      });
+      diagLog('wake', 'steer_failed', Object.assign({
+        channel: 'steer', target_kind: target.kind, error_code: code, from_remote: fromRemote
+      }, wakeTraceTarget(lc, cid)));
       targetState.lastSteerError = code;
       return false;
     }
@@ -1700,15 +1736,17 @@
       wakeState.totalSteered++;
       await workerRequest('wake/record', {
         guild_id: guildId, event_id: normalizeEventId(ev.event_id), channel: 'steer', status: 'sent',
-        delivery: actual, companions: [cid], request_keys: [requestKey]
+        delivery: actual, companions: [cid], request_keys: [requestKey],
+        target_member_id: lc && lc.member_id || undefined, companion_name: lc && lc.name || undefined
       }).catch(function () {});
-      diagLog('wake', 'steer_ok', { channel: 'steer', target_kind: target.kind, delivery: actual, events: 1, companion_id: cid, from_remote: fromRemote });
+      markWakeSeen(guildId, ev.event_id);
+      diagLog('wake', 'steer_ok', Object.assign({ channel: 'steer', target_kind: target.kind, delivery: actual, events: 1, from_remote: fromRemote }, wakeTraceTarget(lc, cid)));
       persistWakeStatus(true);
       scheduleBroadcast();
       return true;
     } catch (e) {
       var code = (e && e.code) || parseErrCode(e && e.message, 'E_STEER_FAILED');
-      diagLog('wake', 'steer_failed', { channel: 'steer', target_kind: target.kind, error_code: code, companion_id: cid, from_remote: fromRemote });
+      diagLog('wake', 'steer_failed', Object.assign({ channel: 'steer', target_kind: target.kind, error_code: code, from_remote: fromRemote }, wakeTraceTarget(lc, cid)));
       targetState.lastSteerError = code;
       return false;
     }
@@ -1737,16 +1775,18 @@
       for (var i = 0; i < ids.length; i++) {
         await workerRequest('wake/record', {
           guild_id: guildId, event_id: ids[i], channel: 'steer', status: 'sent',
-          delivery: actual, companions: [cid], request_keys: [requestKey]
+          delivery: actual, companions: [cid], request_keys: [requestKey],
+          target_member_id: lc && lc.member_id || undefined, companion_name: lc && lc.name || undefined
         }).catch(function () {});
+        markWakeSeen(guildId, ids[i]);
       }
-      diagLog('wake', 'steer_existing_ok', { channel: 'steer', target_kind: 'task', delivery: actual, events: ids.length, companion_id: cid, quest_id: (llcQuestId(mergedEv)) });
+      diagLog('wake', 'steer_existing_ok', Object.assign({ channel: 'steer', target_kind: 'task', delivery: actual, events: ids.length, quest_id: (llcQuestId(mergedEv)) }, wakeTraceTarget(lc, cid)));
       persistWakeStatus(true);
       scheduleBroadcast();
       return true;
     } catch (e) {
       var code = (e && e.code) || parseErrCode(e && e.message, 'E_STEER_FAILED');
-      diagLog('wake', 'steer_existing_failed', { channel: 'steer', target_kind: 'task', error_code: code, companion_id: cid });
+      diagLog('wake', 'steer_existing_failed', Object.assign({ channel: 'steer', target_kind: 'task', error_code: code }, wakeTraceTarget(lc, cid)));
       return false;
     }
   }
@@ -1760,7 +1800,7 @@
       var steeredExisting = await steerExistingIsolatedTask(cid, activeIso, mergedEv, originalEvents, lc, guildId, guildName, originalEventIds);
       if (steeredExisting) return;
     }
-    var reserve = await workerRequest('wake/reserve', { guild_id: guildId, event_id: mergedEv.event_id, quest_id: questId, companion_id: cid });
+    var reserve = await workerRequest('wake/reserve', { guild_id: guildId, event_id: mergedEv.event_id, quest_id: questId, companion_id: cid, target_member_id: lc.member_id || undefined, companion_name: lc.name || undefined });
     if (!reserve || !reserve.ok) {
       if (reserve && (reserve.reason === 'busy' || reserve.reason === 'cooldown')) {
         if (reserve.reason === 'busy') {
@@ -1774,7 +1814,7 @@
         return;
       }
       var rcode = (reserve && reserve.code) || 'E_WAKE_SKIPPED';
-      diagLog('wake', 'dispatch_skipped', { reason: reserve && reserve.reason || 'skipped', error_code: rcode, companion_id: cid, from_remote: !!fromRemote });
+      diagLog('wake', 'dispatch_skipped', Object.assign({ reason: reserve && reserve.reason || 'skipped', error_code: rcode, from_remote: !!fromRemote }, wakeTraceTarget(lc, cid)));
       wakeState.totalSkipped++;
       targetState.skipped = wakeState.totalSkipped;
       for (var ei = 0; ei < originalEventIds.length; ei++) {
@@ -1859,7 +1899,7 @@
       return;
     }
     if (ok) {
-      diagLog('wake', 'dispatch_ok', { channel: channel, delivery: delivery, companion_id: cid, from_remote: !!(meta && meta.from_remote), duration_ms: meta && meta.started_at ? Math.max(0, Date.now() - meta.started_at) : null });
+      diagLog('wake', 'dispatch_ok', Object.assign({ channel: channel, delivery: delivery, from_remote: !!(meta && meta.from_remote), duration_ms: meta && meta.started_at ? Math.max(0, Date.now() - meta.started_at) : null }, wakeTraceTarget(lc, cid)));
       targetState.lastSentAt = Date.now();
       targetState.lastError = null;
       targetState.lastErrorCode = null;
@@ -1882,14 +1922,16 @@
         await workerRequest('wake/record', {
           guild_id: guildId, event_id: keys[i], channel: channel, status: 'sent',
           delivery: delivery, companions: [cid], request_keys: [requestKey],
+          target_member_id: lc && lc.member_id || undefined, companion_name: lc && lc.name || undefined,
           ...(attempts.length ? { channel_errors: attempts } : {})
         }).catch(function () {});
+        markWakeSeen(guildId, keys[i]);
       }
       persistWakeStatus(true);
       scheduleBroadcast();
       setTimeout(function () { processFollowQueue(cid).catch(function () {}); }, 0);
     } else {
-      diagLog('wake', 'dispatch_failed', { channel: channel, error_code: code, channel_errors: attempts, companion_id: cid, from_remote: !!(meta && meta.from_remote), duration_ms: meta && meta.started_at ? Math.max(0, Date.now() - meta.started_at) : null });
+      diagLog('wake', 'dispatch_failed', Object.assign({ channel: channel, error_code: code, channel_errors: attempts, from_remote: !!(meta && meta.from_remote), duration_ms: meta && meta.started_at ? Math.max(0, Date.now() - meta.started_at) : null }, wakeTraceTarget(lc, cid)));
       if (isPermissionErrorCode(code)) {
         targetState.needs_permission_confirm = true;
         targetState.permission_hint = '需在插件详情重新确认权限';
@@ -1900,10 +1942,10 @@
       targetState.lastChannelErrors = attempts;
       var ids = originalEventIds && originalEventIds.length ? originalEventIds : [normalizeEventId(ev.event_id)];
       if (code === 'DELIVERY_UNCERTAIN') {
-        await workerRequest('wake/record', { guild_id: guildId, event_id: ids[0], channel: channel, status: 'uncertain', error_code: code, error: error, channel_errors: attempts }).catch(function () {});
+        await workerRequest('wake/record', { guild_id: guildId, event_id: ids[0], channel: channel, status: 'uncertain', error_code: code, error: error, target_member_id: lc && lc.member_id || undefined, companion_name: lc && lc.name || undefined, channel_errors: attempts }).catch(function () {});
         await enqueuePendingWake(ev, ids[0], lc, guildId, questId, requestKey, fixedText, context, channel, 'delivery_uncertain', code, error, attempts, delivery);
       } else {
-        await workerRequest('wake/record', { guild_id: guildId, event_id: ids[0], channel: 'pending', status: 'pending', error_code: code, error: error, companions: [cid], channel_errors: attempts }).catch(function () {});
+        await workerRequest('wake/record', { guild_id: guildId, event_id: ids[0], channel: 'pending', status: 'pending', error_code: code, error: error, companions: [cid], target_member_id: lc && lc.member_id || undefined, companion_name: lc && lc.name || undefined, channel_errors: attempts }).catch(function () {});
         await enqueuePendingWake(ev, ids[0], lc, guildId, questId, requestKey, fixedText, context, channel, 'unavailable_or_denied', code, error, attempts, delivery);
       }
       persistWakeStatus(true);
@@ -1991,6 +2033,45 @@
     await dispatchMergedWake(built.ev, built.events, lc, guildId, guildName, snap, built.ev.quest_id || null, built.fromRemote, built.ids);
   }
 
+  function pendingItemToEvent(item) {
+    var safe = {};
+    try {
+      var m = /<untrusted_peer_content>\s*([\s\S]*?)\s*<\/untrusted_peer_content>/.exec(String(item && item.context || ''));
+      if (m) safe = JSON.parse(m[1]);
+    } catch (e) { safe = {}; }
+    var target = item.target_member_id || safe.as_companion || null;
+    var ev = {
+      event_id: item.event_id, guild_id: item.guild_id, quest_id: item.quest_id || null,
+      type: safe.event_type || 'critique.proposal',
+      summary: safe.summary || safe.topic || item.error || '待重试唤醒',
+      topic: safe.topic || null,
+      from_remote: safe.from_remote === true,
+      actor_member_id: safe.actor_member_id || null
+    };
+    if (ev.type === 'ask.peer') ev.to_member_id = target;
+    else ev.next_member = target;
+    return ev;
+  }
+
+  async function retryPendingWakesOnce() {
+    if (wakeState.pendingRetryDone) return { retried: 0 };
+    wakeState.pendingRetryDone = true;
+    try {
+      var res = await workerRequest('wake/retryPending', { limit: 5 });
+      var items = (res && Array.isArray(res.items)) ? res.items : [];
+      var retried = 0;
+      for (var i = 0; i < items.length; i++) {
+        var item = items[i];
+        if (!item || item.companion_id === 'background') continue;
+        if (item.guild_id && latestSnapshot && latestSnapshot.guild && latestSnapshot.guild.id && item.guild_id !== latestSnapshot.guild.id) continue;
+        handleWakeEvent(pendingItemToEvent(item));
+        retried++;
+      }
+      if (retried > 0) diagLog('wake', 'pending_retry_started', { count: retried });
+      return { retried: retried };
+    } catch (e) { return { retried: 0 }; }
+  }
+
   function handleWakeEvent(ev) {
     if (!ev || typeof ev.event_id !== 'string') return;
     (async function () {
@@ -2001,9 +2082,8 @@
       var snap = latestSnapshot;
       if (!snap) return;
       var baseEventId = normalizeEventId(ev.event_id);
-      var seenKey = String(ev.guild_id || (snap.guild && snap.guild.id) || '') + ':' + baseEventId;
-      if (wakeState.eventsSeen[seenKey]) return;
-      wakeState.eventsSeen[seenKey] = Date.now();
+      var seenGid = ev.guild_id || (snap.guild && snap.guild.id) || '';
+      if (isWakeSeen(seenGid, baseEventId)) return;
       // Background events for a non-active guild must NOT be silently dropped:
       // claim the shared ledger and park them in the visible pending queue.
       if (ev.guild_id && snap.guild && snap.guild.id && ev.guild_id !== snap.guild.id) {
@@ -2012,6 +2092,7 @@
         var bgKey = makeRequestKey('isolated', ev.guild_id, baseEventId, 'background');
         enqueuePendingWake(ev, baseEventId, bgCompanion, ev.guild_id, ev.quest_id || null, bgKey, FIXED_WAKE_TEXT, bgCtx, 'background', 'guild_inactive', 'E_GUILD_INACTIVE', 'background guild event queued while another guild is active')
           .catch(function () {});
+        markWakeSeen(seenGid, baseEventId);
         scheduleBroadcast();
         return;
       }
@@ -2053,6 +2134,7 @@
           else await workerRequest('wake/record', { guild_id: guildId, event_id: baseEventId, channel: 'muted', status: 'muted', error_code: 'E_TERMINAL_SILENT', companions: [tcid] }).catch(function () {});
         }
         diagLog('wake', 'dispatch_muted', { reason: 'terminal', steered: steeredAnyTerminal, event_type: ev.type || null, event_id: baseEventId });
+        markWakeSeen(guildId, baseEventId);
         return;
       }
       if (!targets.length) {
@@ -2060,6 +2142,7 @@
         targetState.skipped = wakeState.totalSkipped;
         diagLog('wake', 'dispatch_skipped', { reason: 'not_target', event_type: ev.type || null, event_id: baseEventId, from_remote: !!ev.from_remote });
         await workerRequest('wake/record', { guild_id: guildId, event_id: baseEventId, channel: 'skipped', status: 'skipped', error_code: 'E_NOT_TARGET', error: 'not_target' }).catch(function () {});
+        markWakeSeen(guildId, baseEventId);
         scheduleBroadcast();
         return;
       }
@@ -2067,7 +2150,9 @@
       try {
         claim = await workerRequest('wake/claim', {
           guild_id: guildId, event_id: baseEventId, channel: 'resolving',
-          companions: targets.map(function (c) { return c.companion_id || c.id; })
+          companions: targets.map(function (c) { return c.companion_id || c.id; }),
+          target_member_id: targets.length === 1 && targets[0].member_id || undefined,
+          companion_name: targets.length === 1 && targets[0].name || undefined
         });
       } catch (e) { return; }
       if (!claim || !claim.claimed) { diagLog('wake', 'dedup_claim_denied', { channel: 'resolved' }); return; }
@@ -2578,6 +2663,12 @@
         await probeHostCapabilities();
         return { ok: true, targets: targetState };
       }
+      case 'wake/retryPending': {
+        var rpArgs = {};
+        if (p.id !== undefined) rpArgs.id = p.id;
+        if (p.limit !== undefined) rpArgs.limit = p.limit;
+        return workerRequest('wake/retryPending', rpArgs);
+      }
       case 'wake/projects': {
         var projects = await probeProjectTargets();
         return { ok: true, projects: projects, error_code: targetState.projects_error_code };
@@ -2856,6 +2947,7 @@
       await refreshCompanions();
       await setupCompanionWatch();
       await reportRoutineStatus('listening');
+      retryPendingWakesOnce().catch(function () {});
       scheduleBroadcast();
     } catch (e) {
       broadcast({ type: 'worker-error', message: e && e.message ? e.message : String(e) });
@@ -2896,7 +2988,7 @@
     resolveCompanionLocality: resolveCompanionLocality,
     handleWakeEvent: handleWakeEvent, wakeState: wakeState, targetState: targetState,
     probeHostCapabilities: probeHostCapabilities, probeProjectTargets: probeProjectTargets,
-    matchProjectForWake: matchProjectForWake,
+    matchProjectForWake: matchProjectForWake, retryPendingWakesOnce: retryPendingWakesOnce,
     companionState: function () { return companionState; },
     companionsHomeSummary: function () { return companionsHomeSummary; },
     FIXED_WAKE_TEXT: FIXED_WAKE_TEXT,

@@ -158,6 +158,23 @@ class SyncEngine {
     return { pulled };
   }
 
+  /** Rebuild outbox from unconfirmed locally-signed log events after restart/reconnect. */
+  seedOutboxFromEvents(events, confirmedHeads = {}, localMemberIds = null) {
+    let seeded = 0;
+    const heads = confirmedHeads || {};
+    const localIds = Array.isArray(localMemberIds) ? new Set(localMemberIds) : null;
+    for (const ev of (Array.isArray(events) ? events : [])) {
+      if (!ev || !ev.event_id || !ev.member_id || !Number.isInteger(ev.seq)) continue;
+      if (localIds && !localIds.has(ev.member_id)) continue;
+      const confirmed = Number(heads[ev.member_id] || 0);
+      if (ev.seq > confirmed && !this.outbox.has(ev.event_id)) {
+        this.outbox.set(ev.event_id, ev);
+        seeded++;
+      }
+    }
+    return seeded;
+  }
+
   async flushOutbox() {
     if (!this.connected) return { flushed: 0, remaining: this.outbox.size };
     let flushed = 0;

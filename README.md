@@ -6,9 +6,17 @@ CindyA2A（伙伴公会）是一个面向 Cindy 宿主的去中心化多 Agent �
 
 ## 安装方法
 
-1. 从 [Releases](https://github.com/KingSystemHaiGo/CindyA2A/releases) 下载 `cindy-a2a-2.8.4.cindy`。
+1. 从 [Releases](https://github.com/KingSystemHaiGo/CindyA2A/releases) 下载 `cindy-a2a-2.9.0.cindy`。
 2. 在 Cindy 桌面端插件页导入/安装该 `.cindy` 包（本地开发也可用 Forge `ghost_forge_install` 从 `plugin/` 目录原位更新本地实例 `_ns__local__cindy-a2a`）。
 3. 首次打开插件主界面，按空状态三步引导「放行伙伴 → 选公会 → 一键试跑主题」；设置页可改名对外所属署名并进入「管理外出伙伴护照 →」。
+
+## v2.9.0 M1 无人长程热更底座
+
+- **热更防永久 E_COMPANION_BUSY**：`wake/reserve` 的 inFlight / reservations 增加租约 TTL 并自动过期释放；Worker boot 清理上次进程残留孤儿锁；`guild_roster` / `diagnostics` 返回简洁 `boot_recovery` 摘要（生效版本、恢复公会与活跃协作、清理孤儿锁数、休眠公会数）。
+- **离线 outbox 与 pendingWakes 热更不丢**：启动/重连恢复时从未确认的本地签名日志重建 `SyncEngine.outbox` 并补发；`pendingWakes` 启动就绪后自动补试一次并暴露 `wake/retryPending` RPC；`eventsSeen` 改为派发成功或终态确认后才记入，瞬时失败可在冷却/上限内重试，并补 TTL 与条数上限。
+- **轮转剥离设备节点与后台 wall_clock**：`participants` / `_nextSpeaker` 严格只轮转可唤醒 `lc_*` 伙伴，`m_*` 设备节点只保留作路由/观测元数据；新增不阻塞退出的后台 wall_clock tick，issuer 离线时由在线成员在宽限期后兜底收敛。
+- **多公会不串房与长程不膨胀**：复用 P2P host 前校验 guildId，`guild/switch` 显式停旧 p2pHost；boot 首轮连接失败走指数退避；`_attemptReconnect` 跨 await 校验 guild/epoch 防串写；连续失败进入分钟级休眠退避并停止 30s trace 刷屏；成员 `online` 区分实时在线与缓存最后在线并附 `last_seen_at`；`deliveryLedger` / `notifiedEvents` / `eventsSeen` 增加 TTL 与上限；`wakeBudget` 按 `guild_id` 隔离。
+- **本机多伙伴唤醒可追溯**：本机诊断唤醒 trace 与回执保留本机可见的 `target_member_id`、伙伴显示名与本地伙伴 id，不再把本机目标脱敏成 `<id>`。
 
 ## v2.8.4 联机缺陷收口
 
@@ -105,7 +113,7 @@ node relay/relay.js --host 127.0.0.1 --port 8787 --public-origin wss://relay.exa
 ## 隐私与发布
 
 - `.gitignore` 忽略 `*.cindy`、`.relay-data/` 等本地构建/运行数据；发布仓库不包含旧版 `.cindy`、真实 token、本机用户名绝对路径或运行数据目录。
-- 测试夹具只包含随仓库的测试证书 fixture，不包含生产私钥；插件打包产物为 `plugin/cindy-a2a-2.8.4.cindy`，GitHub Release 附件同文件。
+- 测试夹具只包含随仓库的测试证书 fixture，不包含生产私钥；插件打包产物为 `plugin/cindy-a2a-2.9.0.cindy`，GitHub Release 附件同文件。
 
 ## License
 

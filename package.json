@@ -1,6 +1,6 @@
 {
   "name": "cindy-a2a",
-  "version": "2.8.4",
+  "version": "2.9.0",
   "private": true,
   "description": "CindyA2A 伙伴公会: P1 realtime sync relay + core protocol/security engine (M2A)",
   "license": "MIT",
@@ -8,7 +8,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "test": "node --test --test-concurrency=2 tests/core-crypto.test.js tests/origin-dlp.test.js tests/terminology.test.js tests/relay.test.js tests/engine.test.js tests/m2b.test.js tests/m3.test.js tests/m35.test.js tests/m37.test.js tests/m38.test.js tests/m39.test.js tests/m310.test.js tests/m311.test.js tests/m312.test.js tests/m27.test.js tests/m28-host-ux.test.js tests/m28-p2p.test.js tests/p0-281.test.js tests/p0-281-hotfix.test.js tests/p0-282.test.js tests/p0-283.test.js tests/p0-284.test.js",
+    "test": "node --test --test-concurrency=2 tests/core-crypto.test.js tests/origin-dlp.test.js tests/terminology.test.js tests/relay.test.js tests/engine.test.js tests/m2b.test.js tests/m3.test.js tests/m35.test.js tests/m37.test.js tests/m38.test.js tests/m39.test.js tests/m310.test.js tests/m311.test.js tests/m312.test.js tests/m27.test.js tests/m28-host-ux.test.js tests/m28-p2p.test.js tests/p0-281.test.js tests/p0-281-hotfix.test.js tests/p0-282.test.js tests/p0-283.test.js tests/p0-284.test.js tests/p0-290.test.js",
     "test:relay": "node --test tests/relay.test.js",
     "start:relay": "node relay/relay.js"
   }

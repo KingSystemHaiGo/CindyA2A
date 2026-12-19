@@ -41,7 +41,9 @@ const DIAG_SENSITIVE_KEY_RE = /(private|secret|token|password|passphrase|authori
 const DIAG_BODY_KEY_RE = /^(text|content|body|message|topic|question|summary|diff|context|prompt|command|args|payload|raw|note|constraint|resolution|title|description|card|proof|sig|signature|pubkey|private_key|privateKey|identity_key|key)$/i;
 const DIAG_PATH_KEY_RE = /(^|_)(path|dir|directory|file|cwd|home)$/i;
 
-function sanitizeDiagString(input, extra = {}) {
+const DIAG_KEEP_LOCAL_ID_KEYS = new Set(['target_member_id', 'target_companion_id', 'companion_id', 'member_id', 'actor_member_id', 'to_member_id', 'next_member', 'sender_member_id', 'companion_name', 'target_companion_name', 'target_display_name', 'display_name']);
+
+function sanitizeDiagString(input, extra = {}, opts = {}) {
   let s = String(input == null ? '' : input);
   if (s.length > 500) s = s.slice(0, 500) + '…';
   const paths = [extra.dataDir, extra.home].filter((x) => typeof x === 'string' && x.length >= 3);
@@ -62,9 +64,9 @@ function sanitizeDiagString(input, extra = {}) {
   s = s.replace(/[A-Za-z]:[\\\/][^\s"'`<>|]+/g, '<path>');
   s = s.replace(/\\\\[^\s"'`<>|]+/g, '<path>');
   s = s.replace(/\/(?:Users|home|root|tmp|var|etc|private\/var|opt|mnt)\/[^\s"'`<>|]+/g, '<path>');
-  // Long opaque IDs/tokens/hashes are not needed for diagnostics.
+  // Long opaque IDs/tokens/hashes are not needed for diagnostics; keep local-visible companion target ids/names.
   s = s.replace(/\b[a-f0-9]{64}\b/gi, '<hash>');
-  s = s.replace(/\b[A-Za-z0-9_-]{28,}={0,2}\b/g, '<id>');
+  if (!opts.keepLocalId) s = s.replace(/\b[A-Za-z0-9_-]{28,}={0,2}\b/g, '<id>');
   s = s.replace(/[\r\n\t]+/g, ' ').trim();
   return s;
 }
@@ -82,6 +84,10 @@ function sanitizeDiagFields(value, extra = {}, depth = 0) {
       if (DIAG_SENSITIVE_KEY_RE.test(k)) continue;
       if (DIAG_BODY_KEY_RE.test(k)) continue;
       if (DIAG_PATH_KEY_RE.test(k)) { out[k] = '<path>'; continue; }
+      if (typeof value[k] === 'string' && DIAG_KEEP_LOCAL_ID_KEYS.has(k)) {
+        out[k] = sanitizeDiagString(value[k], extra, { keepLocalId: true });
+        continue;
+      }
       out[k] = sanitizeDiagFields(value[k], extra, depth + 1);
     }
     return out;
@@ -490,6 +496,96 @@ class WorkerCore {
     this._ensureGuildRegistry();
     this._migratePassport();
     this._migrateCustomCompanions();
+    // ---- v2.9.0 M1: hot-reload recovery, leases, sleep state, background ticker ----
+    this._bootedAt = this.now();
+    this._wakeLeaseTtlMs = Math.max(50, Number(options.wakeLeaseTtlMs || process.env.CINDY_A2A_WAKE_LEASE_TTL_MS || 120000));
+    this._sleepingGuilds = {};
+    this._reconnectFailures = 0;
+    this._relayEpoch = 0;
+    this._bootOrphanLocksCleaned = this._cleanupBootOrphanLocks();
+    this._pruneDeliveryLedger();
+    this._pruneNotifiedEvents();
+    this._normalizeWakeBudgetForGuilds();
+    this._memberLastSeen = this.state.memberLastSeen && typeof this.state.memberLastSeen === 'object' ? { ...this.state.memberLastSeen } : {};
+    const tickMs = Math.max(25, Number(options.wallClockTickMs || process.env.CINDY_A2A_WALL_CLOCK_TICK_MS || 1000));
+    this._wallClockTimer = setInterval(() => { this._wallClockTick().catch(() => {}); }, tickMs);
+    if (this._wallClockTimer && typeof this._wallClockTimer.unref === 'function') this._wallClockTimer.unref();
+  }
+
+  stopBackgroundTimers() {
+    if (this._wallClockTimer) { try { clearInterval(this._wallClockTimer); } catch { /* ignore */ } this._wallClockTimer = null; }
+    if (this._reconnectTimer) { try { clearTimeout(this._reconnectTimer); } catch { /* ignore */ } this._reconnectTimer = null; }
+  }
+
+  _cleanupBootOrphanLocks() {
+    const wb = this.wakeBudget || {};
+    const resCount = Object.keys(wb.reservations || {}).length;
+    const inflightKeys = Object.keys(wb.inFlight || {});
+    let cleaned = resCount;
+    for (const k of inflightKeys) {
+      const rid = wb.inFlight[k];
+      if (!rid || !(wb.reservations || {})[rid]) cleaned++;
+    }
+    wb.reservations = {};
+    wb.inFlight = {};
+    return cleaned;
+  }
+
+  _pruneWakeReservations(now = this.now()) {
+    const wb = this.wakeBudget || {};
+    let pruned = 0;
+    const ttl = this._wakeLeaseTtlMs || 120000;
+    for (const [resId, res] of Object.entries(wb.reservations || {})) {
+      const created = Number(res && res.created_at) || 0;
+      if (!created || now - created >= ttl) {
+        delete wb.reservations[resId];
+        if (res && wb.inFlight && wb.inFlight[res.companion_id] === resId) delete wb.inFlight[res.companion_id];
+        pruned++;
+      }
+    }
+    for (const [k, rid] of Object.entries(wb.inFlight || {})) {
+      if (!rid || !wb.reservations || !wb.reservations[rid]) { delete wb.inFlight[k]; pruned++; }
+    }
+    if (pruned) this._diag('wake', 'lease_expired', { count: pruned, ttl_ms: ttl });
+    return pruned;
+  }
+
+  _pruneDeliveryLedger(now = this.now()) {
+    if (!this.deliveryLedger || typeof this.deliveryLedger !== 'object') return 0;
+    const ttl = Math.max(1000, Number(process.env.CINDY_A2A_DELIVERY_LEDGER_TTL_MS || 7 * 24 * 3600 * 1000));
+    const max = Math.max(10, Number(process.env.CINDY_A2A_DELIVERY_LEDGER_MAX || 1000));
+    let removed = 0;
+    for (const [k, rec] of Object.entries(this.deliveryLedger)) {
+      const ts = Number(rec && (rec.updated_at || rec.created_at)) || 0;
+      if (!ts || now - ts > ttl) { delete this.deliveryLedger[k]; removed++; }
+    }
+    const keys = Object.keys(this.deliveryLedger);
+    if (keys.length > max) {
+      keys.sort((a, b) => (Number(this.deliveryLedger[a] && (this.deliveryLedger[a].updated_at || this.deliveryLedger[a].created_at)) || 0) - (Number(this.deliveryLedger[b] && (this.deliveryLedger[b].updated_at || this.deliveryLedger[b].created_at)) || 0));
+      for (const k of keys.slice(0, keys.length - max)) { delete this.deliveryLedger[k]; removed++; }
+    }
+    return removed;
+  }
+
+  _pruneNotifiedEvents(now = this.now()) {
+    if (!this.notifiedEvents) return;
+    const ttl = 7 * 24 * 3600 * 1000;
+    for (const [id, ts] of this.notifiedEvents) if (!Number.isFinite(ts) || now - ts > ttl) this.notifiedEvents.delete(id);
+    const max = Math.max(50, Number(process.env.CINDY_A2A_NOTIFIED_EVENTS_MAX || 1000));
+    if (this.notifiedEvents.size > max) {
+      const sorted = [...this.notifiedEvents.entries()].sort((a, b) => a[1] - b[1]);
+      for (const [id] of sorted.slice(0, sorted.length - max)) this.notifiedEvents.delete(id);
+    }
+  }
+
+  _normalizeWakeBudgetForGuilds() {
+    const wb = this.wakeBudget || {};
+    wb.deviceHourByGuild = wb.deviceHourByGuild && typeof wb.deviceHourByGuild === 'object' ? wb.deviceHourByGuild : {};
+    wb.circuitOpenUntilByGuild = wb.circuitOpenUntilByGuild && typeof wb.circuitOpenUntilByGuild === 'object' ? wb.circuitOpenUntilByGuild : {};
+    const gid = this.config.guildId || 'local-guild';
+    if (Array.isArray(wb.deviceHour) && wb.deviceHour.length && !wb.deviceHourByGuild[gid]) {
+      wb.deviceHourByGuild[gid] = wb.deviceHour.slice();
+    }
   }
 
   _loadDiagTail() {
@@ -559,6 +655,23 @@ class WorkerCore {
           const rotated = this.debugLogPath + '.1';
           try { if (fs.existsSync(rotated)) fs.unlinkSync(rotated); } catch { /* ignore */ }
           try { fs.renameSync(this.debugLogPath, rotated); } catch { /* ignore */ }
+          // Externally bloated active log may exceed the cap before rotation: keep only the tail bounded size.
+          try {
+            const st2 = fs.statSync(rotated);
+            if (st2.size > DIAG_MAX_FILE_BYTES) {
+              const fd = fs.openSync(rotated, 'r');
+              const keep = Buffer.alloc(DIAG_MAX_FILE_BYTES);
+              const start = st2.size - DIAG_MAX_FILE_BYTES;
+              let off = 0;
+              while (off < keep.length) {
+                const n = fs.readSync(fd, keep, off, keep.length - off, start + off);
+                if (n <= 0) break;
+                off += n;
+              }
+              fs.closeSync(fd);
+              fs.writeFileSync(rotated, keep.subarray(0, off), { mode: 0o600 });
+            }
+          } catch { /* ignore */ }
         }
         fs.appendFileSync(this.debugLogPath, line, { encoding: 'utf8', mode: 0o600 });
       } catch { /* diagnostics must never break runtime */ }
@@ -566,15 +679,46 @@ class WorkerCore {
     } catch { return null; }
   }
 
+  _pluginVersion() {
+    try { return JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'ghost.json'), 'utf8')).version || '2.9.0'; } catch { return '2.9.0'; }
+  }
+
+  _bootRecoverySummary() {
+    const gid = this.config.guildId || 'local-guild';
+    const activeMeta = this._activeGuildMeta();
+    const activeQuests = [...this.quests.values()].filter((q) => q && q.state && q.state.phase === 'active').map((q) => q.quest_id).slice(0, 20);
+    const restored = Object.values(this.guilds || {}).slice(0, 10).map((g) => ({ id: g.id, name: g.name || g.id, kind: g.kind || 'local' }));
+    const sleepingIds = Object.keys(this._sleepingGuilds || {});
+    return {
+      version: this._pluginVersion(),
+      boot_at: this._bootedAt || this.now(),
+      active_guild_id: gid,
+      active_guild_name: activeMeta && activeMeta.name || gid,
+      guild_id: gid,
+      guild_name: activeMeta && activeMeta.name || gid,
+      restored_guilds: restored,
+      restored_guild_count: Object.keys(this.guilds || {}).length,
+      active_quests: activeQuests,
+      active_quest_count: activeQuests.length,
+      cleaned_orphan_locks: this._bootOrphanLocksCleaned || 0,
+      sleeping_guilds: sleepingIds.length,
+      sleeping_guild_ids: sleepingIds,
+    };
+  }
+
   _diagExport(limit = 50) {
-    let version = '2.8.4';
+    let version = '2.9.0';
     try { version = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'ghost.json'), 'utf8')).version || version; } catch { /* keep fallback */ }
     const conn = this.engine ? (this.engine.connected ? 'connected' : (this.transport?.state || 'disconnected')) : 'disconnected';
     const reconnecting = !!this._reconnectTimer || (this._reconnectAttempts > 0 && conn !== 'connected' && !!this.config.relay);
     const now = this.now();
     const topicCounts = {};
+    const _diagGid = this._wakeGuildId();
+    const _diagPrefix = `${_diagGid}:`;
+    const _diagCircuit = (this.wakeBudget.circuitOpenUntilByGuild && this.wakeBudget.circuitOpenUntilByGuild[_diagGid]) || 0;
     for (const [qid, arr] of Object.entries(this.wakeBudget.topicCalls || {})) {
-      if (Array.isArray(arr)) topicCounts[qid] = arr.filter((t) => now - t < 600000).length;
+      if (!qid.startsWith(_diagPrefix)) continue;
+      if (Array.isArray(arr)) topicCounts[qid.slice(_diagPrefix.length)] = arr.filter((t) => now - t < 600000).length;
     }
     return {
       ok: true,
@@ -621,11 +765,12 @@ class WorkerCore {
           last_channel: this.wakeStatus?.last_channel || null,
           last_error_code: this.wakeStatus?.last_error_code || null,
           pending_count: Object.values(this.pendingWakes || {}).filter((x) => x && x.status === 'pending').length,
-          circuit_open: (this.wakeBudget.circuitOpenUntil || 0) > now,
-          companion_hour_max: Math.max(0, ...Object.values(this.wakeBudget.perCompanion || {}).map((arr) => Array.isArray(arr) ? arr.filter((t) => now - t < 3600000).length : 0)),
-          device_hour: (this.wakeBudget.deviceHour || []).filter((t) => now - t < 3600000).length,
+          circuit_open: _diagCircuit > now,
+          companion_hour_max: Math.max(0, ...Object.entries(this.wakeBudget.perCompanion || {}).filter(([k]) => k.startsWith(_diagPrefix)).map(([, arr]) => Array.isArray(arr) ? arr.filter((t) => now - t < 3600000).length : 0)),
+          device_hour: ((this.wakeBudget.deviceHourByGuild && this.wakeBudget.deviceHourByGuild[_diagGid]) || []).filter((t) => now - t < 3600000).length,
           topic_counts: topicCounts,
         },
+        boot_recovery: this._bootRecoverySummary(),
         recent_traces: this.diagRing.slice(-Math.max(1, Math.min(200, Number(limit) || 50))),
       },
     };
@@ -863,40 +1008,50 @@ class WorkerCore {
     return this.blockedPubkeys[pubkey];
   }
 
+  _wakeGuildId() { return this.config.guildId || 'local-guild'; }
+
   _notePassBudget(companion, questId) {
     const now = this.now();
+    const gid = this._wakeGuildId();
     const cid = companion.companion_id || companion.id;
+    const ck = `${gid}:${cid}`;
     const prune = (arr, windowMs) => (Array.isArray(arr) ? arr : []).filter((t) => now - t < windowMs);
-    const topicKey = questId || 'none';
-    const perComp = prune(this.wakeBudget.perCompanion[cid], 3600000); perComp.push(now);
-    const deviceHour = prune(this.wakeBudget.deviceHour, 3600000); deviceHour.push(now);
+    const topicKey = `${gid}:${questId || 'none'}`;
+    const perComp = prune(this.wakeBudget.perCompanion[ck], 3600000); perComp.push(now);
+    this.wakeBudget.deviceHourByGuild[gid] = prune(this.wakeBudget.deviceHourByGuild[gid], 3600000);
+    this.wakeBudget.deviceHourByGuild[gid].push(now);
     const topicCalls = prune((this.wakeBudget.topicCalls && this.wakeBudget.topicCalls[topicKey]) || [], 600000); topicCalls.push(now);
-    this.wakeBudget.perCompanion[cid] = perComp;
-    this.wakeBudget.deviceHour = deviceHour;
+    this.wakeBudget.perCompanion[ck] = perComp;
     this.wakeBudget.topicCalls = this.wakeBudget.topicCalls || {};
     this.wakeBudget.topicCalls[topicKey] = topicCalls;
-    this.wakeBudget.passBudget = (this.wakeBudget.passBudget || 0) + 1;
+    this.wakeBudget.passBudgetByGuild = this.wakeBudget.passBudgetByGuild || {};
+    this.wakeBudget.passBudgetByGuild[gid] = (this.wakeBudget.passBudgetByGuild[gid] || 0) + 1;
   }
 
   _autoWakeSnapshot() {
     const pending = Object.values(this.pendingWakes || {}).filter((x) => x && x.status === 'pending');
     const now = this.now();
+    const gid = this._wakeGuildId();
+    const prefix = `${gid}:`;
     const topicCounts = {};
     for (const [qid, arr] of Object.entries(this.wakeBudget.topicCalls || {})) {
-      if (Array.isArray(arr)) topicCounts[qid] = arr.filter((t) => now - t < 600000).length;
+      if (!qid.startsWith(prefix)) continue;
+      if (Array.isArray(arr)) topicCounts[qid.slice(prefix.length)] = arr.filter((t) => now - t < 600000).length;
     }
     let companionHourMax = 0;
-    for (const arr of Object.values(this.wakeBudget.perCompanion || {})) if (Array.isArray(arr)) companionHourMax = Math.max(companionHourMax, arr.filter((t) => now - t < 3600000).length);
-    const deviceHour = (this.wakeBudget.deviceHour || []).filter((t) => now - t < 3600000).length;
+    for (const [ck, arr] of Object.entries(this.wakeBudget.perCompanion || {})) if (ck.startsWith(prefix) && Array.isArray(arr)) companionHourMax = Math.max(companionHourMax, arr.filter((t) => now - t < 3600000).length);
+    const deviceHour = ((this.wakeBudget.deviceHourByGuild && this.wakeBudget.deviceHourByGuild[gid]) || []).filter((t) => now - t < 3600000).length;
+    const circuitUntil = (this.wakeBudget.circuitOpenUntilByGuild && this.wakeBudget.circuitOpenUntilByGuild[gid]) || 0;
+    const inFlightCount = Object.keys(this.wakeBudget.inFlight || {}).filter((k) => k.startsWith(prefix)).length;
     const ready = this._computeWakeReady(this.wakeStatus);
     return {
       ...this.wakeStatus,
       pending_count: pending.length,
       pending: pending.slice(-20).map((x) => ({ ...x })),
       ledger_size: Object.keys(this.deliveryLedger || {}).length,
-      circuit_open: (this.wakeBudget.circuitOpenUntil || 0) > now,
-      circuit_open_until: this.wakeBudget.circuitOpenUntil || 0,
-      in_flight_count: Object.keys(this.wakeBudget.inFlight || {}).length,
+      circuit_open: circuitUntil > now,
+      circuit_open_until: circuitUntil,
+      in_flight_count: inFlightCount,
       budget: { companion_hour_max: companionHourMax, device_hour: deviceHour, topic_counts: topicCounts },
       ready: ready,
       ready_basis: this._wakeReadyBasis(this.wakeStatus),
@@ -1247,6 +1402,7 @@ class WorkerCore {
       proposals: Object.fromEntries(this.proposals),
       inbox: this.inbox,
       notifiedEvents: Object.fromEntries(this.notifiedEvents),
+      memberLastSeen: { ...(this._memberLastSeen || {}) },
       readState: { ...this.readState },
       validationErrors: this.validationErrors.slice(-50),
       routineStatus: { ...this.routineStatus },
@@ -1928,15 +2084,29 @@ class WorkerCore {
     if (!rl || !rl.origin || !rl.sessionToken) return;
     const base = Number(process.env.CINDY_A2A_RECONNECT_BASE_MS || 1000);
     const cap = Number(process.env.CINDY_A2A_RECONNECT_MAX_MS || 30000);
+    const sleepAfter = Math.max(1, Number(process.env.CINDY_A2A_RECONNECT_SLEEP_AFTER || 6));
+    const sleepMs = Math.max(1000, Number(process.env.CINDY_A2A_RECONNECT_SLEEP_MS || 5 * 60 * 1000));
+    const gid = rl.guildId || this.config.guildId || 'local-guild';
+    const failures = this._reconnectFailures || 0;
+    const sleeping = failures >= sleepAfter;
     const attempt = this._reconnectAttempts + 1;
     this._reconnectAttempts = attempt;
-    const delay = Math.min(cap, Math.max(50, base) * Math.pow(2, Math.min(attempt - 1, 5)));
+    if (sleeping) {
+      if (!this._sleepingGuilds) this._sleepingGuilds = {};
+      if (!this._sleepingGuilds[gid]) {
+        this._sleepingGuilds[gid] = { since: this.now(), failures, reason: this._lastReconnectError || null };
+        this._diag('relay', 'host_sleeping', { guild_id: gid, failures, sleep_ms: sleepMs, error_code: this._lastReconnectError || null });
+      }
+    }
+    const delay = sleeping ? sleepMs : Math.min(cap, Math.max(50, base) * Math.pow(2, Math.min(attempt - 1, 5)));
     this._reconnectNextAt = this.now() + delay;
-    this._diag('relay', 'reconnect_scheduled', { attempt: attempt, delay_ms: delay, error_code: this._lastReconnectError || null });
+    // Avoid flooding trace while a host is sleeping; exponential backoff logs normal ramp-up only.
+    if (!sleeping) this._diag('relay', 'reconnect_scheduled', { attempt: attempt, delay_ms: delay, error_code: this._lastReconnectError || null });
     this._reconnectTimer = setTimeout(() => {
       this._reconnectTimer = null;
       this._attemptReconnect().catch(() => {});
     }, delay);
+    if (this._reconnectTimer && typeof this._reconnectTimer.unref === 'function') this._reconnectTimer.unref();
     this._emitStateChanged();
   }
 
@@ -1944,20 +2114,37 @@ class WorkerCore {
     if (this._relayLeaving || this._reconnectInFlight) return;
     const rl = this.config.relay;
     if (!rl || !rl.origin || !rl.sessionToken) { this._cancelReconnect(); return; }
+    const epoch = this._relayEpoch || 0;
+    const guildId = rl.guildId || this.config.guildId;
     this._reconnectInFlight = true;
     try {
-      this._diag('relay', 'reconnect_attempt', { attempt: this._reconnectAttempts || 0 });
+      this._diag('relay', 'reconnect_attempt', { attempt: this._reconnectAttempts || 0, guild_id: guildId });
       const res = await this._relayRestore();
+      // Cross-await guard: guild switched / left / relay regenerated while reconnect was in flight.
+      if (this._relayEpoch !== epoch || this._relayLeaving || !this.config.relay || this.config.relay.guildId !== guildId || this.config.guildId !== guildId) {
+        this._diag('relay', 'reconnect_stale_discarded', { guild_id: guildId, epoch_changed: this._relayEpoch !== epoch });
+        return;
+      }
       if (res && res.restored) {
         this._cancelReconnect();
         this._lastReconnectError = null;
-        this._diag('relay', 'restore_ok', { attempt: this._reconnectAttempts || 0 });
+        this._reconnectFailures = 0;
+        if (this._sleepingGuilds) delete this._sleepingGuilds[guildId];
+        this._diag('relay', 'restore_ok', { attempt: this._reconnectAttempts || 0, guild_id: guildId });
         this._saveState();
         this._emitStateChanged();
         return;
       }
+      this._reconnectFailures = (this._reconnectFailures || 0) + 1;
       this._lastReconnectError = (res && res.reason) || 'E_RECONNECT_FAILED';
-      this._diag('relay', 'restore_failed', { attempt: this._reconnectAttempts || 0, error_code: this._lastReconnectError });
+      const sleepAfter = Math.max(1, Number(process.env.CINDY_A2A_RECONNECT_SLEEP_AFTER || 6));
+      if ((this._reconnectFailures || 0) < sleepAfter || !this._sleepingGuilds || !this._sleepingGuilds[guildId]) {
+        this._diag('relay', 'restore_failed', { attempt: this._reconnectAttempts || 0, failures: this._reconnectFailures, error_code: this._lastReconnectError, guild_id: guildId });
+      }
+      if ((this._reconnectFailures || 0) >= sleepAfter && this._sleepingGuilds && !this._sleepingGuilds[guildId]) {
+        this._sleepingGuilds[guildId] = { since: this.now(), failures: this._reconnectFailures, reason: this._lastReconnectError };
+        this._diag('relay', 'host_sleeping', { guild_id: guildId, failures: this._reconnectFailures, error_code: this._lastReconnectError });
+      }
       this._emitStateChanged();
       if (this.config.relay && this.config.relay.sessionToken && !this._relayLeaving) this._scheduleReconnect();
     } finally {
@@ -1992,11 +2179,15 @@ class WorkerCore {
   async _ensureP2PHostForRestore(rl) {
     const guildId = rl && rl.guildId;
     if (!guildId) return { ok: false, code: 'E_P2P_HOST_OFFLINE', message: 'P2P host guild id missing' };
-    if (this.p2pHost && this.p2pHost.relay) {
+    if (this.p2pHost && this.p2pHost.relay && this.p2pHost.guildId === guildId) {
       const origin = this.p2pHost.wsOrigin || null;
       if (origin && rl.origin !== origin) { rl.origin = origin; this._saveState(); }
       this._p2pHostOffline = null;
       return { ok: true, rebuilt: false, origin };
+    }
+    if (this.p2pHost && this.p2pHost.guildId !== guildId) {
+      this._diag('relay', 'p2p_host_guild_mismatch_stop', { host_guild_id: this.p2pHost.guildId, restore_guild_id: guildId });
+      await this._stopP2PHost();
     }
     try {
       this._loadLocalIdentity();
@@ -2158,6 +2349,7 @@ class WorkerCore {
   _emitRoutineRemote(type, eventId, fields, subject, questId = null) {
     if (!ROUTINE_TYPES[type]) return null;
     const now = this.now();
+    this._pruneNotifiedEvents(now);
     const prev = this.notifiedEvents.get(eventId);
     if (prev && now - prev < 7 * 24 * 3600 * 1000) return null;
     const data = {};
@@ -2194,14 +2386,28 @@ class WorkerCore {
     return event;
   }
 
+  _isWakeableCompanionMember(memberId) { return typeof memberId === 'string' && /^lc_/.test(memberId); }
+
+  _selectWakeableParticipants(list) {
+    const arr = (Array.isArray(list) ? list : []).filter((m) => typeof m === 'string' && m && !(this.log && this.log.revocations.has(m)));
+    const lc = arr.filter((m) => this._isWakeableCompanionMember(m));
+    // Strictly rotate wakeable lc_* companions when any exist; m_* device nodes stay metadata/routing only.
+    // Legacy companion-less guilds/tests keep their existing member list.
+    return lc.length ? lc : arr;
+  }
+
   _isParticipant(q) {
     if (!q) return false;
     const list = Array.isArray(q.participants) && q.participants.length ? q.participants : [...this.log.pubkeys.keys()];
-    return list.includes(this.log.memberId);
+    if (list.includes(this.log.memberId)) return true;
+    const meta = this._activeGuildMeta();
+    const localIds = (meta.local_companions || []).map((c) => c && c.member_id).filter(Boolean);
+    return list.some((m) => localIds.includes(m));
   }
 
   _ensureQuestParticipant(q, memberId) {
     if (!q || typeof memberId !== 'string' || !memberId) return;
+    if (!this._isWakeableCompanionMember(memberId)) return;
     if (this.log && this.log.revocations.has(memberId)) return;
     if (!Array.isArray(q.participants)) q.participants = [];
     if (!q.participants.includes(memberId)) q.participants.push(memberId);
@@ -2212,6 +2418,12 @@ class WorkerCore {
     let members = q && Array.isArray(q.participants) && q.participants.length
       ? q.participants.slice() : [...(this.log?.pubkeys.keys() || [])];
     members = members.filter((m) => !this.log.revocations.has(m));
+    let lcMembers = members.filter((m) => this._isWakeableCompanionMember(m));
+    if (!lcMembers.length) {
+      const globalLc = [...(this.log?.pubkeys.keys() || [])].filter((m) => this._isWakeableCompanionMember(m) && !this.log.revocations.has(m));
+      if (globalLc.length) lcMembers = globalLc;
+    }
+    if (lcMembers.length) members = lcMembers;
     if (members.length === 0) return currentMemberId;
     const idx = members.indexOf(currentMemberId);
     return members[(idx + 1) % members.length];
@@ -2357,6 +2569,10 @@ class WorkerCore {
     this._diag('sync', 'event_verified', { event_type: String(ev.type).slice(0, 64), seq: Number.isInteger(ev.seq) ? ev.seq : null });
     // Never treat locally authored events as remote wake triggers.
     const isOwn = ev.member_id === this.log.memberId;
+    if (ev.member_id) {
+      if (!this._memberLastSeen) this._memberLastSeen = {};
+      this._memberLastSeen[ev.member_id] = Math.max(this._memberLastSeen[ev.member_id] || 0, Number(ev.ts) || this.now());
+    }
     const signerPubkey = this.log.pubkeys.get(ev.member_id) || null;
     if (signerPubkey && this._isBlockedPubkey(signerPubkey)) return;
     if (ev.type === 'security.ban') {
@@ -2512,9 +2728,10 @@ class WorkerCore {
       if (!q) {
         const topic = ev.payload?.topic || ev.payload?.text || '';
         const qSt = initialState({ guildId: this.config.guildId, questId, roundBudget: ev.payload?.round_budget || 6, now: this.now(), topic });
-        const participants = Array.isArray(ev.payload?.participants) && ev.payload.participants.length
+        const rawParticipants = Array.isArray(ev.payload?.participants) && ev.payload.participants.length
           ? ev.payload.participants.slice().sort()
           : [...this.log.pubkeys.keys()].filter((m) => !this.log.revocations.has(m)).sort();
+        const participants = this._selectWakeableParticipants(rawParticipants);
         q = {
           quest_id: questId,
           draft: { goal: topic, in_scope: topic, out_of_scope: '', done_criteria: '交付当前最佳方案' },
@@ -2626,17 +2843,24 @@ class WorkerCore {
     this._emitStateChanged();
   }
 
-  async _applyWallClockDeadline(questId) {
+  async _applyWallClockDeadline(questId, opts = {}) {
     const q = this.quests.get(questId);
     if (!q || q.state.phase !== 'active' || !q.deadline_at || this.now() < q.deadline_at) return;
     const participants = (q.participants && q.participants.length ? q.participants : [...this.log.pubkeys.keys()]).filter((m) => !this.log.revocations.has(m));
     const issuer = q.issuer || [...participants].sort()[0] || this.log.memberId;
-    if (this.log.memberId !== issuer) return;
+    const isIssuer = this.log.memberId === issuer;
+    let grace = Number(process.env.CINDY_A2A_WALL_CLOCK_ISSUER_GRACE_MS);
+    if (!Number.isFinite(grace) || grace < 0) grace = Math.min(1000, Math.max(50, Math.floor((q.wall_clock_ms || this.config.wallClockMs || 60000) * 0.25)));
+    if (!isIssuer) {
+      // Offline issuer fallback: only background ticker (or after grace) lets an online member converge.
+      if (!opts.background) return;
+      if (this.now() < q.deadline_at + grace) return;
+    }
     if (this._deadlineInFlight.has(questId)) return;
     this._deadlineInFlight.add(questId);
     try {
       const summary = q.conclusion && q.conclusion.summary ? q.conclusion.summary : (q.topic || '');
-      const payload = { quest_id: questId, summary, unresolved: false, auto: true, reason: 'deadline' };
+      const payload = { quest_id: questId, summary, unresolved: false, auto: true, reason: 'deadline', fallback: !isIssuer };
       const dry = reduce(q.state, { type: 'draft.report', payload, event_id: 'dry', member_id: this.log.memberId, ts: this.now() });
       if (!dry.ok) return;
       const ev = await this._appendEvent('draft.report', payload, { ts: this.now() });
@@ -2644,15 +2868,24 @@ class WorkerCore {
       q.wall_clock_expired = true;
       q.applied.push(ev.event_id);
       this._updateConclusionFromEvent(q, ev);
+      this._diag('quest', 'wall_clock_converged', { quest_id: questId, fallback: !isIssuer, member_id: this.log.memberId });
       this._saveState();
       this._emitStateChanged();
     } finally { this._deadlineInFlight.delete(questId); }
   }
 
-  async _checkTimers() {
+  async _checkTimers(opts = {}) {
     for (const [questId, q] of [...this.quests.entries()]) {
-      if (q.state.phase === 'active') await this._applyWallClockDeadline(questId);
+      if (q.state.phase === 'active') await this._applyWallClockDeadline(questId, opts);
     }
+  }
+
+  async _wallClockTick() {
+    if (this._wallClockTicking) return;
+    if (!this.identity || !this.log) return;
+    this._wallClockTicking = true;
+    try { await this._checkTimers({ background: true }); }
+    finally { this._wallClockTicking = false; }
   }
 
   _computeUnread() {
@@ -2695,10 +2928,10 @@ class WorkerCore {
     try { this.memory.l0(); } catch (e) { fail(e.code || 'E_L0_OVERFLOW', e.message); }
     const dlpRes = dlpScan([topic, defaultAssumption, alternatives.join('\n')].join('\n'), { bannedWords: this.config.bannedWords });
     if (!dlpRes.ok) fail('E_DLP_BLOCKED', `DLP blocked: ${dlpRes.violations.map((v) => v.rule).join(',')}`);
-    const participants = [...this.log.pubkeys.keys()].filter((m) => !this.log.revocations.has(m)).sort();
+    const participants = this._selectWakeableParticipants([...this.log.pubkeys.keys()].filter((m) => !this.log.revocations.has(m)).sort());
     const meta = this._activeGuildMeta();
     const squadId = optString(payload, 'squad_id', { max: 100 }) || (meta.squads[0] && meta.squads[0].id) || null;
-    const firstNextMember = participants.find((m) => m !== this.log.memberId) || participants[0] || this.log.memberId;
+    const firstNextMember = participants.find((m) => m !== actor.memberId) || participants[0] || actor.memberId;
     let state = initialState({ guildId: this.config.guildId, questId, roundBudget: budget, now: this.now(), topic });
     const eventPayload = {
       quest_id: questId, topic, round_budget: budget, wall_clock_ms: wallClockMs,
@@ -2724,7 +2957,7 @@ class WorkerCore {
       deadline_at: ev.ts + wallClockMs,
       wall_clock_ms: wallClockMs,
       next_member: firstNextMember,
-      issuer: this.log.memberId,
+      issuer: actor.memberId || this.log.memberId,
       created_event_id: ev.event_id,
       claims: [], applied: [ev.event_id], conclusion: null, squad_id: squadId,
     };
@@ -2852,11 +3085,24 @@ class WorkerCore {
     const presenceStatuses = this.presence.statuses();
     const profiles = this._resolveProfiles();
     const activeMeta = this._activeGuildMeta();
+    const lastSeenByMember = { ...(this._memberLastSeen || {}) };
+    if (log) {
+      for (const ev of log.allEvents()) {
+        if (!ev || !ev.member_id) continue;
+        const ts = typeof ev.ts === 'number' ? ev.ts : 0;
+        if (ts > (lastSeenByMember[ev.member_id] || 0)) lastSeenByMember[ev.member_id] = ts;
+        if (ev.type === 'member.admitted' && ev.payload && ev.payload.member_id && ts > (lastSeenByMember[ev.payload.member_id] || 0)) {
+          lastSeenByMember[ev.payload.member_id] = ts;
+        }
+      }
+    }
     const hostEnv = this._hostDeviceEnv();
     const localCompanionMembers = (activeMeta.local_companions || []).map((lc) => {
       const isWrong = lc.wrong_device === true || lc.locality === 'remote';
       const isUnverified = lc.device_unverified === true || lc.locality === 'unverified';
       const blockedDevice = isWrong || isUnverified;
+      const liveOnline = !blockedDevice && lc.online !== false;
+      const lcReg = this.companionLocality[lc.companion_id || lc.id];
       return {
         member_id: lc.member_id,
         role: 'member',
@@ -2868,7 +3114,11 @@ class WorkerCore {
         companion_id: lc.companion_id || lc.id,
         description: lc.description,
         paused: lc.status === 'paused',
-        online: !blockedDevice && lc.online !== false,
+        online: liveOnline,
+        online_live: liveOnline,
+        online_cached: !blockedDevice,
+        online_state: liveOnline ? 'live' : 'offline',
+        last_seen_at: lastSeenByMember[lc.member_id] || lc.last_seen_at || (lcReg && lcReg.updated_at) || lc.updated_at || null,
         source: lc.source,
         host_status: lc.host_status || 'idle',
         activity: lc.activity || { phase: 'idle', summary: null },
@@ -2902,6 +3152,10 @@ class WorkerCore {
       description: card.specialty || card.description || '',
       paused: card.state === 'paused',
       online: card.state !== 'paused',
+      online_live: false,
+      online_cached: card.state !== 'paused',
+      online_state: card.state !== 'paused' ? 'last_seen' : 'offline',
+      last_seen_at: lastSeenByMember[card.agent_id] || card.updated_at || null,
       locality: 'remote',
       device_label: card.device_label || null,
       platform: card.platform || null,
@@ -2919,6 +3173,9 @@ class WorkerCore {
         profile: { member_id: m, display_name: `${fp.slice(0, 6)}`, agent_name: `远端伙伴 · ${fp.slice(0, 6)}`, companion_id: null, avatar: { src: null, fallback: '远' }, role: 'member', is_remote_peer: true, locality: 'remote', device_label: null, platform: null },
         local_companion: false, remote_peer: true, agent_card: null, locality: 'remote', device_label: null, platform: null,
         description: '', paused: false, online: true,
+        online_live: false, online_cached: true,
+        online_state: (presenceStatuses[m] || 'active') === 'afk' ? 'offline' : 'last_seen',
+        last_seen_at: lastSeenByMember[m] || null,
       };
     });
     const members = [...localCompanionMembers, ...remoteCardMembers, ...remoteFallbackMembers];
@@ -3089,6 +3346,8 @@ class WorkerCore {
         warning: this.config.relay?.warning || null,
         reconnecting: reconnecting,
         reconnect_attempt: this._reconnectAttempts || 0,
+        reconnect_failures: this._reconnectFailures || 0,
+        sleeping: !!(this._sleepingGuilds && this._sleepingGuilds[this.config.relay && this.config.relay.guildId || this.config.guildId]),
         next_retry_at: this._reconnectNextAt || null,
         last_reconnect_error: this._lastReconnectError || null,
         cursor: log.cursor(),
@@ -3319,7 +3578,9 @@ class WorkerCore {
           member_profiles: {}, local_companions: [], context: null,
         };
         this.guilds[newId] = meta;
+        this._relayEpoch = (this._relayEpoch || 0) + 1;
         await this._disconnectCurrentEngine();
+        await this._stopP2PHost();
         this._applyContext({ guildName: name }, newId);
         this.config.guildName = name;
         const log = new SignedLog({ guildId: newId, identity: this.identity, now: this.now });
@@ -3341,8 +3602,12 @@ class WorkerCore {
         const target = this.guilds[targetId];
         if (!target) fail('E_GUILD_NOT_FOUND', `guild not found: ${targetId}`);
         if (targetId === this.config.guildId) return { ok: true, snapshot: this._snapshot() };
+        this._relayEpoch = (this._relayEpoch || 0) + 1;
         this._saveActiveContextToMeta();
         await this._disconnectCurrentEngine();
+        // Explicitly stop previous guild's P2P host; never reuse a host bound to another guild.
+        await this._stopP2PHost();
+        this._p2pHostOffline = null;
         this._applyContext(target.context || { guildName: target.name }, targetId);
         if (target.kind === 'relay' && this.config.relay && this.config.relay.sessionToken) {
           const restored = await this._relayRestore().catch(() => null);
@@ -3656,7 +3921,7 @@ class WorkerCore {
             lastReplyAt: typeof c.lastReplyAt === 'number' ? c.lastReplyAt : null,
           });
           this.companionLocality[c.id] = {
-            id: c.id, locality: loc.locality, source: loc.source,
+            id: c.id, locality: loc.locality, source: loc.source, last_seen_at: this.now(),
             isSelf: home && typeof home.isSelf === 'boolean' ? home.isSelf : null,
             online: home ? home.online !== false : (c.status !== 'offline'),
             deviceName, home, updated_at: this.now(),
@@ -3702,6 +3967,7 @@ class WorkerCore {
             lc.device_unverified = false;
             lc.targets_warn = live.targets_warn === true;
             lc.device_name = live.device_name || null;
+            lc.last_seen_at = this.now();
             const beforeSig = JSON.stringify([lc.name, lc.description, lc.avatar && lc.avatar.fallback]);
             lc.name = live.name || lc.name;
             lc.description = live.description || lc.description;
@@ -4015,9 +4281,21 @@ class WorkerCore {
         return this._relayMintInvite(p);
       case 'relay/host':
         return this._relayHost(p);
-      case 'relay/restore':
-        return this._relayRestore();
+      case 'relay/restore': {
+        const restoreRes = await this._relayRestore();
+        if (restoreRes && restoreRes.restored) {
+          this._reconnectFailures = 0;
+          if (this._sleepingGuilds) delete this._sleepingGuilds[this.config.relay && this.config.relay.guildId || this.config.guildId];
+        } else if (this.config.relay && this.config.relay.sessionToken && !this._relayLeaving) {
+          // First boot connect failure uses the same exponential backoff instead of staying offline silently.
+          this._scheduleReconnect();
+        }
+        return restoreRes;
+      }
       case 'relay/leave': {
+        this._relayEpoch = (this._relayEpoch || 0) + 1;
+        this._reconnectFailures = 0;
+        if (this._sleepingGuilds) this._sleepingGuilds = {};
         await this._disconnectCurrentEngine();
         if (this.hostedRelay && this.hostedRelay.running) await this.hostedRelay.stop().catch(() => {});
         await this._stopP2PHost();
@@ -4302,16 +4580,21 @@ class WorkerCore {
       }
       case 'wake/claim': {
         this._ensureReady();
-        checkKeys(p, ['guild_id', 'event_id', 'channel', 'companions'], 'params');
+        checkKeys(p, ['guild_id', 'event_id', 'channel', 'companions', 'target_member_id', 'companion_name'], 'params');
+        this._pruneDeliveryLedger();
         const gid = optString(p, 'guild_id', { max: 120 }) || this.config.guildId;
         const eid = reqString(p, 'event_id', { max: 300 });
         const base = String(eid).split(':')[0];
         const key = `${gid}:${base}`;
-        if (this.deliveryLedger[key]) return { ok: true, claimed: false, key, record: { ...this.deliveryLedger[key] } };
+        const existing = this.deliveryLedger[key];
+        const retryable = existing && ['pending', 'failed', 'skipped', 'deferred', 'cancelled'].includes(existing.status);
+        if (existing && !retryable) return { ok: true, claimed: false, key, record: { ...existing } };
         const record = {
           event_id: base, guild_id: gid, channel: optString(p, 'channel', { max: 32 }) || 'resolving',
           status: 'claimed', companions: Array.isArray(p.companions) ? p.companions.slice() : [],
-          created_at: this.now(), updated_at: this.now(),
+          target_member_id: optString(p, 'target_member_id', { max: 160 }) || (existing && existing.target_member_id) || null,
+          companion_name: optString(p, 'companion_name', { max: 120 }) || (existing && existing.companion_name) || null,
+          created_at: existing ? existing.created_at : this.now(), updated_at: this.now(), retry_count: existing ? (existing.retry_count || 0) : 0,
         };
         this.deliveryLedger[key] = record;
         this._saveState();
@@ -4319,7 +4602,8 @@ class WorkerCore {
       }
       case 'wake/record': {
         this._ensureReady();
-        checkKeys(p, ['guild_id', 'event_id', 'channel', 'status', 'error_code', 'error', 'companions', 'request_keys', 'reservation_ids', 'delivery', 'channel_errors'], 'params');
+        checkKeys(p, ['guild_id', 'event_id', 'channel', 'status', 'error_code', 'error', 'companions', 'request_keys', 'reservation_ids', 'delivery', 'channel_errors', 'target_member_id', 'companion_name'], 'params');
+        this._pruneDeliveryLedger();
         const gid = optString(p, 'guild_id', { max: 120 }) || this.config.guildId;
         const base = String(reqString(p, 'event_id', { max: 300 })).split(':')[0];
         const key = `${gid}:${base}`;
@@ -4333,25 +4617,41 @@ class WorkerCore {
         if (Array.isArray(p.reservation_ids)) rec.reservation_ids = p.reservation_ids.slice();
         if (typeof p.delivery === 'string' && p.delivery) rec.delivery = p.delivery;
         if (Array.isArray(p.channel_errors)) rec.channel_errors = p.channel_errors.slice(0, 8);
+        rec.target_member_id = optString(p, 'target_member_id', { max: 160 }) || rec.target_member_id || null;
+        rec.companion_name = optString(p, 'companion_name', { max: 120 }) || rec.companion_name || null;
         rec.updated_at = this.now();
         this.deliveryLedger[key] = rec;
         if (p.channel) this.wakeStatus.last_channel = p.channel;
         if (typeof p.delivery === 'string' && p.delivery) this.wakeStatus.last_delivery = p.delivery;
         if (Array.isArray(p.channel_errors)) this.wakeStatus.last_channel_errors = p.channel_errors.slice(0, 8);
         if (p.status === 'pending') this.wakeStatus.pending_channel = p.channel || this.wakeStatus.pending_channel;
+        if (p.status === 'sent' && Array.isArray(p.companions)) {
+          for (const cid of p.companions) {
+            const pk = `${gid}:${base}:${cid}`;
+            const item = this.pendingWakes[pk];
+            if (item && item.status === 'pending') {
+              item.status = 'sent';
+              item.sent_at = this.now();
+              item.updated_at = this.now();
+              item.last_error = null;
+              item.error_code = null;
+            }
+          }
+        }
         this._saveState();
         this._emitStateChanged();
         return { ok: true, record: { ...rec } };
       }
       case 'wake/reserve': {
         this._ensureReady();
-        checkKeys(p, ['guild_id', 'event_id', 'quest_id', 'companion_id'], 'params');
+        checkKeys(p, ['guild_id', 'event_id', 'quest_id', 'companion_id', 'target_member_id', 'companion_name'], 'params');
+        this._pruneWakeReservations(this.now());
         const guildId = optString(p, 'guild_id', { max: 120 }) || this.config.guildId;
         const eventId = String(reqString(p, 'event_id', { max: 300 })).split(':')[0];
         const questId = (p.quest_id === null || p.quest_id === undefined) ? null : (optString(p, 'quest_id', { max: 120 }) || null);
         const companionId = reqString(p, 'companion_id', { max: 160 });
         const now = this.now();
-        const deny = (reason, code, extra = {}) => { this._diag('wake', 'reserve_denied', { reason, error_code: code, companion_id: companionId, ...extra }); return { ok: false, reason, code, ...extra }; };
+        const deny = (reason, code, extra = {}) => { this._diag('wake', 'reserve_denied', { reason, error_code: code, companion_id: companionId, target_member_id: p.target_member_id || null, companion_name: p.companion_name || null, ...extra }); return { ok: false, reason, code, ...extra }; };
         if (guildId !== this.config.guildId) return deny('guild_inactive', 'E_GUILD_INACTIVE');
         const meta = this._activeGuildMeta();
         const lc = (meta.local_companions || []).find((c) => c && (c.companion_id === companionId || c.id === companionId));
@@ -4369,38 +4669,44 @@ class WorkerCore {
           if (!q) return deny('quest_missing', 'E_QUEST_NOT_FOUND');
           if (q.state.phase !== 'active') return deny('quest_not_active', 'E_QUEST_STATE');
         }
-        if ((this.wakeBudget.circuitOpenUntil || 0) > now) return deny('circuit_open', 'E_CIRCUIT_OPEN', { retry_at: this.wakeBudget.circuitOpenUntil });
-        if (this.wakeBudget.inFlight && this.wakeBudget.inFlight[companionId]) return deny('busy', 'E_COMPANION_BUSY');
+        const ck = `${guildId}:${companionId}`;
+        const circuitUntil = (this.wakeBudget.circuitOpenUntilByGuild && this.wakeBudget.circuitOpenUntilByGuild[guildId]) || 0;
+        if (circuitUntil > now) return deny('circuit_open', 'E_CIRCUIT_OPEN', { retry_at: circuitUntil });
+        if (this.wakeBudget.inFlight && this.wakeBudget.inFlight[ck]) return deny('busy', 'E_COMPANION_BUSY');
         const prune = (arr, windowMs) => (Array.isArray(arr) ? arr : []).filter((t) => now - t < windowMs);
         const cooldownMs = typeof this.config.cooldownMs === 'number' ? this.config.cooldownMs : 20000;
-        const lastWake = this.wakeBudget.lastWake && this.wakeBudget.lastWake[companionId];
+        const lastWake = this.wakeBudget.lastWake && this.wakeBudget.lastWake[ck];
         if (lastWake && now - lastWake < cooldownMs) return deny('cooldown', 'E_WAKE_COOLDOWN', { retry_at: lastWake + cooldownMs });
-        const perComp = prune(this.wakeBudget.perCompanion[companionId], 3600000);
+        const perComp = prune(this.wakeBudget.perCompanion[ck], 3600000);
         const compLimit = typeof this.config.hourlyLimit === 'number' ? this.config.hourlyLimit : 15;
         if (perComp.length >= compLimit) return deny('quota_companion', 'E_WAKE_QUOTA_COMPANION');
-        const deviceHour = prune(this.wakeBudget.deviceHour, 3600000);
+        if (!this.wakeBudget.deviceHourByGuild) this.wakeBudget.deviceHourByGuild = {};
+        const deviceHour = prune(this.wakeBudget.deviceHourByGuild[guildId], 3600000);
         if (deviceHour.length >= 30) return deny('quota_device', 'E_WAKE_QUOTA_DEVICE');
-        const topicKey = questId || 'none';
+        const topicKey = `${guildId}:${questId || 'none'}`;
         const topicCalls = prune((this.wakeBudget.topicCalls && this.wakeBudget.topicCalls[topicKey]) || [], 600000);
         if (topicCalls.length >= 6) return deny('quota_topic', 'E_WAKE_QUOTA_TOPIC');
         const reservationId = `wr_${crypto.randomBytes(8).toString('hex')}`;
-        const gen = (this.wakeBudget.generation && this.wakeBudget.generation[companionId]) || 0;
+        const gen = (this.wakeBudget.generation && this.wakeBudget.generation[ck]) || 0;
         perComp.push(now); deviceHour.push(now); topicCalls.push(now);
-        this.wakeBudget.perCompanion[companionId] = perComp;
-        this.wakeBudget.deviceHour = deviceHour;
+        this.wakeBudget.perCompanion[ck] = perComp;
+        this.wakeBudget.deviceHourByGuild[guildId] = deviceHour;
         this.wakeBudget.topicCalls = this.wakeBudget.topicCalls || {};
         this.wakeBudget.topicCalls[topicKey] = topicCalls;
         this.wakeBudget.lastWake = this.wakeBudget.lastWake || {};
-        this.wakeBudget.lastWake[companionId] = now;
-        this.wakeBudget.inFlight[companionId] = reservationId;
+        this.wakeBudget.lastWake[ck] = now;
+        this.wakeBudget.inFlight[ck] = reservationId;
+        const leaseExpiresAt = now + this._wakeLeaseTtlMs;
         this.wakeBudget.reservations[reservationId] = {
           reservation_id: reservationId, guild_id: guildId, event_id: eventId, quest_id: questId,
           companion_id: companionId, companion_member_id: lc.member_id,
-          generation: gen, created_at: now,
+          companion_name: lc.name || optString(p, 'companion_name', { max: 120 }) || null,
+          target_member_id: lc.member_id || optString(p, 'target_member_id', { max: 160 }) || null,
+          generation: gen, created_at: now, expires_at: leaseExpiresAt,
         };
         this._saveState();
-        this._diag('wake', 'reserve_ok', { companion_id: companionId, quest_id: questId || null });
-        return { ok: true, reservation_id: reservationId, generation: gen };
+        this._diag('wake', 'reserve_ok', { companion_id: companionId, target_member_id: lc.member_id || null, companion_name: lc.name || null, quest_id: questId || null, lease_expires_at: leaseExpiresAt });
+        return { ok: true, reservation_id: reservationId, generation: gen, lease_expires_at: leaseExpiresAt };
       }
       case 'wake/complete': {
         this._ensureReady();
@@ -4409,17 +4715,21 @@ class WorkerCore {
         const res = this.wakeBudget.reservations[resId];
         if (!res) return { ok: true, ignored: true };
         delete this.wakeBudget.reservations[resId];
-        if (this.wakeBudget.inFlight[res.companion_id] === resId) delete this.wakeBudget.inFlight[res.companion_id];
+        const gid = res.guild_id || this._wakeGuildId();
+        const ck = `${gid}:${res.companion_id}`;
+        if (this.wakeBudget.inFlight[ck] === resId) delete this.wakeBudget.inFlight[ck];
         const ok = p.ok === true;
         const now = this.now();
+        if (!this.wakeBudget.failures) this.wakeBudget.failures = {};
+        if (!this.wakeBudget.circuitOpenUntilByGuild) this.wakeBudget.circuitOpenUntilByGuild = {};
         if (p.error_code === 'E_CANCELLED') {
           // Cancellation is not a delivery failure; keep circuit state intact.
         } else if (!ok) {
-          this.wakeBudget.failures[res.companion_id] = (this.wakeBudget.failures[res.companion_id] || 0) + 1;
-          if (this.wakeBudget.failures[res.companion_id] >= 3) this.wakeBudget.circuitOpenUntil = now + 600000;
+          this.wakeBudget.failures[ck] = (this.wakeBudget.failures[ck] || 0) + 1;
+          if (this.wakeBudget.failures[ck] >= 3) this.wakeBudget.circuitOpenUntilByGuild[gid] = now + 600000;
         } else {
-          this.wakeBudget.failures[res.companion_id] = 0;
-          this.wakeBudget.circuitOpenUntil = 0;
+          this.wakeBudget.failures[ck] = 0;
+          this.wakeBudget.circuitOpenUntilByGuild[gid] = 0;
         }
         this.wakeStatus.last_at = now;
         this.wakeStatus.last_error = ok ? null : (p.error_code || 'E_WAKE_FAILED');
@@ -4431,23 +4741,27 @@ class WorkerCore {
           this.deliveryLedger[key].status = ok ? 'sent' : (p.error_code === 'DELIVERY_UNCERTAIN' ? 'uncertain' : 'failed');
           this.deliveryLedger[key].updated_at = now;
           if (!ok) { this.deliveryLedger[key].error_code = p.error_code || 'E_WAKE_FAILED'; }
+          if (res.target_member_id) this.deliveryLedger[key].target_member_id = res.target_member_id;
+          if (res.companion_name) this.deliveryLedger[key].companion_name = res.companion_name;
         }
         this._saveState();
         this._emitStateChanged();
-        this._diag('wake', 'complete', { ok: ok, channel: p.channel || null, error_code: p.error_code || null, companion_id: res.companion_id || null });
+        this._diag('wake', 'complete', { ok: ok, channel: p.channel || null, error_code: p.error_code || null, companion_id: res.companion_id || null, target_member_id: res.target_member_id || null, companion_name: res.companion_name || null });
         return { ok: true };
       }
       case 'wake/enqueuePending': {
         this._ensureReady();
-        checkKeys(p, ['guild_id', 'event_id', 'quest_id', 'companion_id', 'companion_name', 'request_key', 'text', 'context', 'channel_attempted', 'reason', 'error_code', 'error', 'delivery', 'channel_errors'], 'params');
+        checkKeys(p, ['guild_id', 'event_id', 'quest_id', 'companion_id', 'companion_name', 'target_member_id', 'request_key', 'text', 'context', 'channel_attempted', 'reason', 'error_code', 'error', 'delivery', 'channel_errors'], 'params');
         const gid = optString(p, 'guild_id', { max: 120 }) || this.config.guildId;
         const base = String(reqString(p, 'event_id', { max: 300 })).split(':')[0];
         const cid = reqString(p, 'companion_id', { max: 160 });
         const key = `${gid}:${base}:${cid}`;
+        const existing = this.pendingWakes[key];
         const item = {
           id: key, key, guild_id: gid, event_id: base,
           quest_id: (p.quest_id === null || p.quest_id === undefined) ? null : (optString(p, 'quest_id', { max: 120 }) || null),
           companion_id: cid, companion_name: optString(p, 'companion_name', { max: 80 }) || '',
+          target_member_id: optString(p, 'target_member_id', { max: 160 }) || (existing && existing.target_member_id) || null,
           request_key: reqString(p, 'request_key', { max: 300 }),
           text: reqString(p, 'text', { max: 2000 }),
           context: reqString(p, 'context', { max: 32768 }),
@@ -4457,7 +4771,9 @@ class WorkerCore {
           error: optString(p, 'error', { max: 500 }) || '',
           delivery: optString(p, 'delivery', { max: 16 }) || null,
           channel_errors: Array.isArray(p.channel_errors) ? p.channel_errors.slice(0, 8) : [],
-          status: 'pending', created_at: this.now(), updated_at: this.now(),
+          status: 'pending', attempts: existing ? (existing.attempts || 0) : 0,
+          last_attempt_at: existing ? (existing.last_attempt_at || null) : null,
+          created_at: existing ? (existing.created_at || this.now()) : this.now(), updated_at: this.now(),
         };
         this.pendingWakes[key] = item;
         this.wakeStatus.last_error = item.error_code;
@@ -4465,6 +4781,31 @@ class WorkerCore {
         this._saveState();
         this._emitStateChanged();
         return { ok: true, item: { ...item } };
+      }
+      case 'wake/retryPending': {
+        this._ensureReady();
+        checkKeys(p, ['id', 'limit'], 'params');
+        const id = optString(p, 'id', { max: 300 });
+        const limit = Math.max(1, Math.min(20, Number.isInteger(p.limit) ? p.limit : 5));
+        this._pruneNotifiedEvents();
+        this._pruneDeliveryLedger();
+        const now = this.now();
+        const items = [];
+        for (const item of Object.values(this.pendingWakes || {})) {
+          if (items.length >= limit) break;
+          if (!item || item.status !== 'pending') continue;
+          if (id && item.id !== id) continue;
+          item.attempts = (item.attempts || 0) + 1;
+          item.last_attempt_at = now;
+          item.updated_at = now;
+          const ledgerKey = `${item.guild_id}:${item.event_id}`;
+          const rec = this.deliveryLedger[ledgerKey];
+          if (rec && ['pending', 'failed', 'skipped', 'deferred'].includes(rec.status)) { rec.updated_at = now; }
+          items.push({ ...item });
+        }
+        if (items.length) this._saveState();
+        if (items.length) this._emitStateChanged();
+        return { ok: true, count: items.length, items };
       }
       case 'wake/dismissPending': {
         checkKeys(p, ['id'], 'params');
@@ -4476,12 +4817,14 @@ class WorkerCore {
         checkKeys(p, ['companion_id', 'reason'], 'params');
         const cid = reqString(p, 'companion_id', { max: 160 });
         const reason = optString(p, 'reason', { max: 120 }) || 'passport_closed';
-        this.wakeBudget.generation[cid] = (this.wakeBudget.generation[cid] || 0) + 1;
+        const gid = this._wakeGuildId();
+        const ck = `${gid}:${cid}`;
+        this.wakeBudget.generation[ck] = (this.wakeBudget.generation[ck] || 0) + 1;
         const cancelled = [];
         for (const [resId, res] of Object.entries(this.wakeBudget.reservations || {})) {
-          if (res.companion_id === cid) { cancelled.push(resId); delete this.wakeBudget.reservations[resId]; }
+          if (res.companion_id === cid && (!res.guild_id || res.guild_id === gid)) { cancelled.push(resId); delete this.wakeBudget.reservations[resId]; }
         }
-        if (this.wakeBudget.inFlight && this.wakeBudget.inFlight[cid]) delete this.wakeBudget.inFlight[cid];
+        if (this.wakeBudget.inFlight && this.wakeBudget.inFlight[ck]) delete this.wakeBudget.inFlight[ck];
         const pendingCancelled = [];
         for (const item of Object.values(this.pendingWakes || {})) {
           if (item && item.companion_id === cid && item.status === 'pending') {
@@ -4491,7 +4834,7 @@ class WorkerCore {
         this._saveState();
         this._emitStateChanged();
         this._diag('wake', 'cancelled', { companion_id: cid, reason: reason, cancelled_reservations: cancelled.length, cancelled_pending: pendingCancelled.length });
-        return { ok: true, cancelled_reservations: cancelled, cancelled_pending: pendingCancelled, generation: this.wakeBudget.generation[cid] };
+        return { ok: true, cancelled_reservations: cancelled, cancelled_pending: pendingCancelled, generation: this.wakeBudget.generation[ck] };
       }
       case 'wake/updateStatus': {
         this._ensureReady();
@@ -5058,6 +5401,21 @@ class WorkerCore {
     this._emitStateChanged();
   }
 
+  _localSignedMemberIds() {
+    const ids = new Set();
+    if (this.log && this.log.memberId) ids.add(this.log.memberId);
+    for (const g of Object.values(this.guilds || {})) {
+      for (const lc of (g.local_companions || [])) if (lc && lc.member_id) ids.add(lc.member_id);
+    }
+    return [...ids];
+  }
+
+  _seedLocalOutbox() {
+    if (!this.engine || typeof this.engine.seedOutboxFromEvents !== 'function' || !this.log) return 0;
+    const heads = (this.transport && this.transport.cursorHeads) || (this.engine.transport && this.engine.transport.cursorHeads) || {};
+    return this.engine.seedOutboxFromEvents(this.log.allEvents(), heads, this._localSignedMemberIds());
+  }
+
   async _relayRestore() {
     const restoreStarted = this.now();
     const rl = this.config.relay;
@@ -5125,7 +5483,14 @@ class WorkerCore {
       });
       if (transport.sessionToken) rl.sessionToken = transport.sessionToken;
       await this._flushPendingCards().catch(() => {});
+      const seeded = this._seedLocalOutbox();
+      if (seeded > 0) {
+        try { await engine.flushOutbox(); await engine.sendAck(); } catch { /* keep outbox for next reconnect */ }
+        this._diag('sync', 'outbox_rebuilt', { seeded });
+      }
       this._cancelReconnect();
+      this._reconnectFailures = 0;
+      if (this._sleepingGuilds) delete this._sleepingGuilds[rl.guildId || this.config.guildId];
       this._diag('relay', 'restore_ok', { duration_ms: Math.max(0, this.now() - restoreStarted) });
       this._saveState();
       this._emitStateChanged();
@@ -5192,6 +5557,10 @@ class WorkerCore {
       device_label: m.device_label || p.device_label || null,
       platform: m.platform || p.platform || null,
       online: m.online !== false,
+      online_live: m.online_live === true,
+      online_cached: m.online_cached !== false,
+      online_state: m.online_state || (m.online !== false ? 'last_seen' : 'offline'),
+      last_seen_at: m.last_seen_at || null,
       paused: m.paused === true,
       revoked: m.revoked === true,
       profile,
@@ -5264,6 +5633,7 @@ class WorkerCore {
       })),
       alerts: { frozen: snap.alerts.frozen === true, gap_count: Array.isArray(snap.alerts.gap_detected) ? snap.alerts.gap_detected.length : 0 },
       auto_wake: this._compactAutoWake(snap.auto_wake),
+      boot_recovery: this._bootRecoverySummary(),
       security: snap.security,
       identity: { member_id: snap.identity.member_id, fingerprint: snap.identity.fingerprint },
     };
@@ -6458,6 +6828,8 @@ class WorkerCore {
       label,
       target_member_id: targetMemberId,
       target_companion_id: lc ? (lc.companion_id || lc.id) : null,
+      target_companion_name: lc ? (lc.name || null) : null,
+      companion_name: lc ? (lc.name || null) : null,
       target_locality: lc ? 'local' : 'remote',
       dispatched: mode === 'local_dispatch',
       remote_pending_dispatch: mode === 'remote_pending',
@@ -6705,6 +7077,7 @@ const IS_WORKER_ENTRY = require.main === module || typeof globalThis.__CINDY_NOD
 if (IS_WORKER_ENTRY) {
   const core = new WorkerCore();
   const cleanupHosted = () => {
+    try { core.stopBackgroundTimers(); } catch { /* ignore */ }
     try { if (core.hostedRelay) core.hostedRelay.stopSync(); } catch { /* ignore */ }
     try { if (core.p2pHost) core.p2pHost.stop().catch(() => {}); } catch { /* ignore */ }
     try { if (core.p2pClient) core.p2pClient.stop().catch(() => {}); } catch { /* ignore */ }
