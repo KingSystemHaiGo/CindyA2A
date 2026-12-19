@@ -384,6 +384,8 @@ function createRelay(options = {}) {
       } else if (rec.t === 'event') {
         const ev = rec.event;
         if (!ev || !ev.member_id || !Number.isInteger(ev.seq)) continue;
+        // Never replay events belonging to a previous guild if a WAL directory is reused.
+        if (ev.guild_id !== opts.guildId) continue;
         if (!streams.has(ev.member_id)) streams.set(ev.member_id, new Map());
         const stream = streams.get(ev.member_id);
         const arr = stream.get(ev.seq) || [];

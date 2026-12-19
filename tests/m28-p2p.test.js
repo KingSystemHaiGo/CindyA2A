@@ -121,7 +121,17 @@ function makeSwarmFactory(hub, opts = {}) {
 
 function readDiagFiles(dir) {
   let out = '';
-  const candidates = [path.join(dir, 'debug.log.jsonl'), path.join(dir, 'p2p-host', 'relay', 'relay-debug.log.jsonl')];
+  const candidates = [path.join(dir, 'debug.log.jsonl')];
+  const p2pRoot = path.join(dir, 'p2p-host');
+  if (fs.existsSync(p2pRoot)) {
+    for (const ent of fs.readdirSync(p2pRoot, { withFileTypes: true })) {
+      if (ent.isDirectory()) {
+        candidates.push(path.join(p2pRoot, ent.name, 'relay', 'relay-debug.log.jsonl'));
+        candidates.push(path.join(p2pRoot, ent.name, 'relay-debug.log.jsonl'));
+      }
+    }
+  }
+  candidates.push(path.join(p2pRoot, 'relay', 'relay-debug.log.jsonl'));
   for (const f of candidates) {
     if (fs.existsSync(f)) out += fs.readFileSync(f, 'utf8');
   }

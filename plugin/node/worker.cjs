@@ -219,12 +219,81 @@ function clampStr(v, max) {
   return s.length > max ? s.slice(0, max) : s;
 }
 
+const ATOMIC_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+const ATOMIC_RETRY_DELAYS = [20, 50, 100];
+
+function sleepSync(ms) {
+  try {
+    const sab = new SharedArrayBuffer(4);
+    Atomics.wait(new Int32Array(sab), 0, 0, Math.max(1, ms));
+  } catch {
+    const end = Date.now() + Math.max(1, ms);
+    while (Date.now() < end) { /* fallback busy wait */ }
+  }
+}
+
 function writeJsonAtomic(file, data, mode = 0o600) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { encoding: 'utf8', mode });
-  fs.renameSync(tmp, file);
-  try { fs.chmodSync(file, mode); } catch { /* best effort on Windows */ }
+  const payload = JSON.stringify(data, null, 2);
+  let tmp = `${file}.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  let attempts = 0;
+  let lastErr = null;
+  const wrapErr = (err) => Object.assign(
+    new Error(`E_STATE_SAVE_FAILED: ${(err && err.code) || 'E_SAVE'}: ${(err && err.message) || String(err)}`),
+    { code: (err && err.code) || 'E_STATE_SAVE_FAILED', cause: err, attempts }
+  );
+  try {
+    // Create the unique temp file with transient-lock retries too.
+    for (let wi = 0; wi <= ATOMIC_RETRY_DELAYS.length; wi++) {
+      attempts++;
+      try {
+        fs.writeFileSync(tmp, payload, { encoding: 'utf8', mode });
+        lastErr = null;
+        break;
+      } catch (e) {
+        lastErr = e;
+        try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch { /* ignore */ }
+        if (!ATOMIC_RETRY_CODES.has(e && e.code) || wi >= ATOMIC_RETRY_DELAYS.length) throw wrapErr(e);
+        sleepSync(ATOMIC_RETRY_DELAYS[wi]);
+        tmp = `${file}.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+      }
+    }
+    if (lastErr) throw wrapErr(lastErr);
+    for (let i = 0; i <= ATOMIC_RETRY_DELAYS.length; i++) {
+      attempts++;
+      try {
+        fs.renameSync(tmp, file);
+        lastErr = null;
+        try { fs.chmodSync(file, mode); } catch { /* best effort on Windows */ }
+        return { attempts, fallback: null };
+      } catch (e) {
+        lastErr = e;
+        if (!ATOMIC_RETRY_CODES.has(e && e.code)) throw wrapErr(e);
+        if (i < ATOMIC_RETRY_DELAYS.length) { sleepSync(ATOMIC_RETRY_DELAYS[i]); continue; }
+      }
+    }
+    // Last-resort fallback for Windows HIPS/AV transient-sharing locks:
+    // write target directly while keeping the unique tmp until cleanup succeeds.
+    if (ATOMIC_RETRY_CODES.has(lastErr && lastErr.code)) {
+      try {
+        fs.writeFileSync(file, payload, { encoding: 'utf8', mode });
+        try { fs.chmodSync(file, mode); } catch { /* ignore */ }
+        return { attempts, fallback: 'direct' };
+      } catch (e2) {
+        lastErr = e2;
+      }
+      try {
+        fs.copyFileSync(tmp, file);
+        try { fs.chmodSync(file, mode); } catch { /* ignore */ }
+        return { attempts, fallback: 'copy' };
+      } catch (e3) {
+        lastErr = e3;
+      }
+    }
+    throw wrapErr(lastErr || new Error('E_ATOMIC_WRITE_FAILED'));
+  } finally {
+    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch { /* ignore */ }
+  }
 }
 
 function readJsonFile(file, fallback = null) {
@@ -1654,7 +1723,15 @@ class WorkerCore {
       pipelineRuns: this.pipelineRuns,
       diagStats: this.diagStats,
     };
-    writeJsonAtomic(this.statePath, data, 0o600);
+    try {
+      const info = writeJsonAtomic(this.statePath, data, 0o600);
+      if (info && info.fallback) {
+        try { this._diag('state', 'save_fallback', { mode: info.fallback, attempts: info.attempts || null }); } catch { /* ignore */ }
+      }
+    } catch (e) {
+      try { this._diag('state', 'save_failed', { error_code: e.code || 'E_STATE_SAVE_FAILED', attempts: e.attempts || null }); } catch { /* ignore */ }
+      throw e;
+    }
   }
 
   _identityStatus() {
@@ -5518,7 +5595,9 @@ class WorkerCore {
         p2pHost = new P2PHost({
           identity: this.identity,
           guildId: newId,
-          dataDir: path.join(this.dataDir, 'p2p-host'),
+          // Each P2P guild must use its own relay WAL directory; reusing one WAL across
+          // guild ids used to replay old-guild events and trigger rejected-event save storms.
+          dataDir: path.join(this.dataDir, 'p2p-host', newId),
           createSwarm: this._createSwarm || undefined,
           isKnownMember: (memberId, pubkey) => !!(this.log && this.log.pubkeys.get(memberId) === pubkey),
           onState: () => { try { this._emitStateChanged(); } catch { /* ignore */ } },
@@ -6441,4 +6520,4 @@ if (IS_WORKER_ENTRY) {
   rl.on('close', () => { cleanupHosted(); process.exit(0); });
 }
 
-module.exports = { WorkerCore, createWorkerCore, PluginError, ROUTINE_TYPES };
+module.exports = { WorkerCore, createWorkerCore, PluginError, ROUTINE_TYPES, writeJsonAtomic };

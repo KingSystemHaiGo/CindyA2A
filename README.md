@@ -14,6 +14,7 @@ CindyA2A（伙伴公会）是一个面向 Cindy 宿主的去中心化多 Agent �
 
 - **跨机自动唤醒彻底打通**：对齐宿主 `tasks.create` / `tasks.send` 精确契约（移除 `tasks.send` 不接受的 `lane` / `delivery` 字段，`requestKey` 精确限长 128，`relay.sender.id` 限长 128；`permissionMode` / `context` 按 Host 能力探测后才发送），修复远端事件回退时宿主返回 `Invalid task request` 导致 `wake_sent: 0` 的问题；保留各通道独立失败诊断码（`channel_errors` 不再被回退覆盖），续守跨机远端事件绝不投递 `targets.send(bot)` 主对话的红线。
 - **高效唤醒调度 5 件套**：同一伙伴唤醒事件 3 秒防抖合并（连发顺延上限 12 秒，可在设置里配置 `wakeDebounceMs` / `wakeDebounceMaxMs`），压缩为去重增量摘要只唤醒一次；区分普通补充与高优变更（人类指令、反例、收敛/取消等），运行中普通补充进待合并盒，高优变更用 `delivery: "steer"` 同轮注入并记录实际 delivery，冷却期事件合并延后重试不静默丢弃；`guild_post` 支持 `base_seq` / `expected_round` 乐观锁，过期或已 resolved 返回 `E_STALE_CONTEXT` 与仅增量新事件摘要；唤醒摘要携带 `quest_head_seq` / `expected_round`，只唤醒当前 `next_member` 或 `ask_peer` 目标，`synthesis(converge=true)` / `pass` / 已 resolved 终态自动静音。
+- **Windows P2P 开房落盘热修**：P2P 公会改为独立 `p2p-host/<guildId>` WAL 目录并在 relay 载入 WAL 时过滤跨公会事件，消除旧 WAL 触发的 `E_GUILD_MISMATCH` 拒绝风暴与高频 `_saveState`；`writeJsonAtomic` 增加随机 tmp 后缀、EPERM/EBUSY/EACCES 指数退避重试、失败清理与直接写兜底。
 - **控制面 Token 瘦身与诊断降噪**：所有模型工具返回默认剔除头像 base64，仅保留短字形；`guild_roster` / `guild_host_invite` / `guild_join_invite` 返回体压到 5 KB 以内并合并为单一精简成员表；`companions_refreshed` / `companions_synced` 仅在线/状态签名真实变化时写 trace，静置不再刷屏。
 
 ## v2.8.0 跨公网 P2P 直连
