@@ -233,7 +233,7 @@ test('M2B manifest/locales/UI static compliance (schemaVersion 3, mainView, pane
   assert.equal(manifest.id, 'cindy-a2a');
   assert.equal(manifest.name, '伙伴公会');
   assert.equal(manifest.command, '伙伴公会');
-  assert.equal(manifest.version, '2.9.1');
+  assert.equal(manifest.version, '2.9.2');
   assert.match(manifest.minCindyVersion, /^0\.1\.\d+$/);
   assert.equal(manifest.launch, 'resident');
   assert.equal(manifest.entry, 'main.js');
@@ -451,7 +451,7 @@ test('worker tools: param validation, DLP before signing, artifacts, memory ops 
     assert.ok(roster.members.length >= 1);
     assert.equal(roster.members[0].role, 'member');
     assert.equal(roster.members[0].local_companion, true);
-    assert.equal(roster.members[0].profile.display_name, '小栗');
+    assert.equal(roster.members[0].display_name, '小栗');
     // memory put validation + ops
     await assert.rejects(() => w.rpc('tool/guild_memory', { op: 'put', subject_key: 'k', text: 'x', applies_when: '', not_for: 'b', as_companion: 'comp_roster' }), (e) => e.code === 'E_INVALID_ARGS');
     await assert.rejects(() => w.rpc('tool/guild_memory', { op: 'put', subject_key: 'k', text: 'x'.repeat(401), applies_when: 'a', not_for: 'b', as_companion: 'comp_roster' }), (e) => e.code === 'E_INVALID_ARGS');

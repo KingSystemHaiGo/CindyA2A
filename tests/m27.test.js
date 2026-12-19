@@ -274,10 +274,10 @@ test('v2.7 WorkerCore hosted host/join closure: plan excludes remote, onboarding
     await assert.rejects(() => guest.handle('tool/guild_join_invite', { plan_token: jp.plan_token, link: hosted.link, as_companion: 'mac同学' }, {}), (e) => e.code === 'E_JOIN_PLAN_REQUIRED');
     const guestRoster = await guest.handle('tool/guild_roster', {}, {});
     assert.equal(guestRoster.connection.state, 'connected');
-    assert.ok(guestRoster.members.some((m) => (m.profile.display_name || '').includes('mac同学')));
+    assert.ok(guestRoster.members.some((m) => (m.display_name || '').includes('mac同学')));
     await waitFor(async () => {
       const hr = await host.handle('tool/guild_roster', {}, {});
-      return hr.members.some((m) => (m.profile.display_name || '').includes('mac同学'));
+      return hr.members.some((m) => (m.display_name || '').includes('mac同学'));
     }, 5000, 'host receives guest companion');
     // Stopping hosted relay closes listening port and is idempotent.
     const localOrigin = hosted.hosted_relay.local_origin;
@@ -1118,7 +1118,7 @@ test('v2.7 wake health single source: auto_wake.ready and diagnostics.wake.ready
 
 test('v2.7 manifest/manual contract: confirm declaration, plain Markdown MANUAL.md, 9 tools + locales complete', () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, 'ghost.json'), 'utf8'));
-  assert.equal(manifest.version, '2.9.1');
+  assert.equal(manifest.version, '2.9.2');
   assert.equal(manifest.confirm, true);
   assert.match(manifest.minCindyVersion, /^0\.1\.\d+$/);
   assert.ok(Array.isArray(manifest.manual && manifest.manual.items) && manifest.manual.items.length >= 1);

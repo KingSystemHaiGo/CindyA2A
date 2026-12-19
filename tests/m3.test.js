@@ -201,8 +201,8 @@ test('M3 v3 zero-form start: one-sentence guild_post starts active collaboration
     assert.ok(started.quest_id);
     assert.equal(started.quest.phase, 'active');
     assert.equal(started.quest.topic, 'add overload shield mechanic');
-    assert.equal(started.conclusion.default_assumption, 'shield absorbs one hit');
-    assert.deepEqual(started.conclusion.alternatives, ['shield blocks all damage']);
+    assert.equal(started.quest.conclusion.default_assumption, 'shield absorbs one hit');
+    assert.deepEqual(started.quest.conclusion.alternatives, ['shield blocks all damage']);
     const snap = await w.rpc('state/snapshot', {});
     const q = snap.quests.find((x) => x.quest_id === started.quest_id);
     assert.equal(q.phase, 'active');

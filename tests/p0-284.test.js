@@ -231,27 +231,22 @@ test('v2.8.4 #5 guild_ask_peer wake summary distinguishes remote pending vs loca
 
     const remoteRes = await core.handle('tool/guild_ask_peer', { quest_id: 'q_ask_wake', to_member_id: 'm_remote_peer_xyz', question: '远端问题', as_companion: 'comp_a' }, {});
     assert.equal(remoteRes.wake.mode, 'remote_pending');
-    assert.equal(remoteRes.wake.label, '远端成员：已发出待对端派发');
     assert.equal(remoteRes.wake.target_locality, 'remote');
-    assert.equal(remoteRes.wake.dispatched, false);
     assert.equal(remoteRes.wake.delivered, false);
-    assert.equal(remoteRes.wake.remote_pending_dispatch, true);
     assert.equal(remoteRes.wake.skipped_reason, null);
+    assert.equal(typeof remoteRes.wake.note, 'string');
+    assert.deepEqual(Object.keys(remoteRes.wake).sort(), ['delivered', 'mode', 'note', 'skipped_reason', 'target_locality', 'target_member_id']);
 
     const localRes = await core.handle('tool/guild_ask_peer', { quest_id: 'q_ask_wake', to_member_id: lcb.member_id, question: '本机问题', as_companion: 'comp_a' }, {});
     assert.equal(localRes.wake.mode, 'local_dispatch');
-    assert.equal(localRes.wake.label, '本机派发');
     assert.equal(localRes.wake.target_locality, 'local');
     assert.equal(localRes.wake.target_member_id, lcb.member_id);
-    assert.equal(localRes.wake.dispatched, true);
     assert.equal(localRes.wake.delivered, false, 'sender local dispatch must not be reported as delivered true');
-    assert.equal(localRes.wake.acknowledged, false);
     assert.equal(localRes.wake.skipped_reason, null);
 
     const selfRes = await core.handle('tool/guild_ask_peer', { quest_id: 'q_ask_wake', to_member_id: lca.member_id, question: '问自己', as_companion: 'comp_a' }, {});
     assert.equal(selfRes.wake.mode, 'skipped');
     assert.equal(selfRes.wake.skipped_reason, 'self_wake_filtered');
-    assert.equal(selfRes.wake.dispatched, false);
     assert.equal(selfRes.wake.delivered, false);
 
     await core.handle('guild/setLocalCompanionStatus', { id: 'comp_b', status: 'paused' }, {});
@@ -280,7 +275,7 @@ test('v2.8.4 #6 sender trace + receiver precise to_member_id filtering, self-wak
     assert.ok(askNote, 'sender emitted wake.event for ask.peer');
     assert.equal(askNote.params.to_member_id, 'm_remote_target');
     assert.equal(askNote.params.actor_member_id, scomp.member_id);
-    assert.equal(askNote.params.from_remote, false, 'local authored ask carries from_remote:false');
+    assert.equal(askNote.params.from_remote, undefined, 'local authored ask omits redundant from_remote:false');
   } finally {
     fs.rmSync(sdir, { recursive: true, force: true });
   }
@@ -333,7 +328,7 @@ test('v2.8.4 #6 sender trace + receiver precise to_member_id filtering, self-wak
     assert.equal(vmh.targets[0].target.id, 'comp_c');
     assert.equal(vmh.targets.some((c) => c.target && c.target.id === 'comp_a'), false, 'sender not self-woken');
     assert.equal(vmh.targets.some((c) => c.target && c.target.id === 'comp_b'), false, 'non-target companion not woken');
-    assert.ok(vmh.targets[0].context.includes('"from_remote":false'), 'receiver preserves from_remote:false');
+    assert.ok(vmh.targets[0].context.includes('"from_remote":false'), 'receiver preserves explicit local from_remote distinction');
     assert.ok(vmh.targets[0].context.includes('"companion_id":"comp_c"'));
     // Self-target event (actor == to_member_id) is filtered out completely.
     const beforeSelf = vmh.targets.length;

@@ -684,7 +684,7 @@ class WorkerCore {
   }
 
   _pluginVersion() {
-    try { return JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'ghost.json'), 'utf8')).version || '2.9.1'; } catch { return '2.9.1'; }
+    try { return JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'ghost.json'), 'utf8')).version || '2.9.2'; } catch { return '2.9.1'; }
   }
 
   _bootRecoverySummary() {
@@ -710,8 +710,45 @@ class WorkerCore {
     };
   }
 
+  _aggregateDiagTraces(limit = 50) {
+    const high = ['ui:companions_synced', 'relay:reconnect_attempt'];
+    const aggregated = [];
+    const index = {};
+    const counts = {};
+    for (const rec of this.diagRing) {
+      const key = `${rec.component}:${rec.event}`;
+      if (high.includes(key)) {
+        counts[rec.event] = (counts[rec.event] || 0) + 1;
+        if (index[key] !== undefined) {
+          const oldRow = aggregated[index[key]];
+          oldRow.count = (oldRow.count || 1) + 1;
+          oldRow.last_ts = rec.ts;
+          // Move the aggregate row to the tail so it tracks the latest occurrence.
+          aggregated.splice(index[key], 1);
+          index[key] = aggregated.length;
+          aggregated.push(oldRow);
+          continue;
+        }
+        index[key] = aggregated.length;
+        aggregated.push({ ...rec, count: 1, first_ts: rec.ts, last_ts: rec.ts });
+      } else {
+        aggregated.push(rec);
+      }
+    }
+    const lim = Math.max(1, Math.min(200, Number(limit) || 50));
+    return { rows: aggregated.slice(-lim), counts };
+  }
+
+  _diagTraceView(limit = 50) {
+    const agg = this._aggregateDiagTraces(limit);
+    return {
+      recent_traces: agg.rows,
+      ...(Object.keys(agg.counts).length ? { trace_aggregates: agg.counts } : {}),
+    };
+  }
+
   _diagExport(limit = 50) {
-    let version = '2.9.1';
+    let version = '2.9.2';
     try { version = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'ghost.json'), 'utf8')).version || version; } catch { /* keep fallback */ }
     const conn = this.engine ? (this.engine.connected ? 'connected' : (this.transport?.state || 'disconnected')) : 'disconnected';
     const reconnecting = !!this._reconnectTimer || (this._reconnectAttempts > 0 && conn !== 'connected' && !!this.config.relay);
@@ -775,7 +812,7 @@ class WorkerCore {
           topic_counts: topicCounts,
         },
         boot_recovery: this._bootRecoverySummary(),
-        recent_traces: this.diagRing.slice(-Math.max(1, Math.min(200, Number(limit) || 50))),
+        ...this._diagTraceView(limit),
       },
     };
   }
@@ -2315,8 +2352,6 @@ class WorkerCore {
     const qid = p.quest_id || null;
     const q = qid ? this.quests.get(qid) : null;
     const phase = (q && q.state && q.state.phase) || null;
-    // pass has no new signal and stays silent; terminal states are still forwarded with terminal:true
-    // so main.js can steer an already-running isolated task to stop, while idle nodes stay silent.
     if (ev.type === 'pass') return;
     const convergeTerminal = ev.type === 'synthesis' && (p.converge === true || p.no_new_evidence === true);
     const reportTerminal = ev.type === 'draft.report' && p.unresolved !== true;
@@ -2336,24 +2371,59 @@ class WorkerCore {
     } else if (ev.type === 'critique.proposal' || ev.type === 'synthesis' || ev.type === 'quest.abort' || ev.type === 'draft.report') {
       nextMember = p.next_member || (q && q.next_member) || null;
     }
+    // Field order is deliberate: stable session prefix first, volatile fields and event_id/ts last.
+    const params = {};
+    params.type = ev.type;
+    params.guild_id = this.config.guildId;
+    params.guild_name = this._activeGuildMeta().name;
+    if (qid) params.quest_id = qid;
+    if (p.topic) params.topic = p.topic;
+    if (nextMember) params.next_member = nextMember;
+    if (toMember) params.to_member_id = toMember;
+    if (p.target) params.target = p.target;
+    if (phase) params.quest_phase = phase;
+    if (ev.member_id) params.actor_member_id = ev.member_id;
+    params.summary = clampStr(String(summary), 800);
+    const advancing = new Set(['quest.created', 'critique.proposal', 'synthesis', 'need.human', 'human.decision', 'human.constraint', 'quest.abort', 'draft.report']);
+    let headSeq = (q && q.state && Number.isInteger(q.state.head_seq)) ? q.state.head_seq : 0;
+    if (advancing.has(ev.type)) {
+      if (fromRemote) {
+        if (q && q.state && Number.isInteger(q.state.head_seq)) headSeq = q.state.head_seq;
+      } else {
+        const base = q ? headSeq + 1 : 1;
+        headSeq = Math.max(base, Number.isInteger(ev.seq) ? ev.seq : 0);
+      }
+    }
+    params.quest_head_seq = headSeq;
+    params.expected_round = (q && q.state && Number.isInteger(q.state.round)) ? q.state.round : 1;
+    if (terminal || this._isHighPriorityWake(ev.type, p, q)) params.priority = 'high';
+    if (p.counterexample) params.counterexample = true;
+    if (p.converge === true) params.converge = true;
+    if (terminal) params.terminal = true;
+    if (fromRemote) params.from_remote = true;
+    params.event_id = ev.event_id;
+    if (typeof ev.ts === 'number' && Number.isFinite(ev.ts)) params.ts = ev.ts;
     try {
-      this._notify('wake.event', {
-        event_id: ev.event_id, type: ev.type, quest_id: qid,
-        topic: p.topic || null, text: p.text || null, summary: clampStr(String(summary), 800),
-        title: p.title || null, next_member: nextMember,
-        to_member_id: toMember, target: p.target || null,
-        quest_phase: phase,
-        quest_head_seq: (q && q.state && Number.isInteger(q.state.head_seq)) ? q.state.head_seq : 0,
-        round: (q && q.state && Number.isInteger(q.state.round)) ? q.state.round : 1,
-        expected_round: (q && q.state && Number.isInteger(q.state.round)) ? q.state.round : 1,
-        priority: (terminal || this._isHighPriorityWake(ev.type, p, q)) ? 'high' : 'normal',
-        counterexample: !!p.counterexample,
-        converge: p.converge === true,
-        terminal: terminal,
-        from_remote: !!fromRemote, actor_member_id: ev.member_id,
-        ts: ev.ts, guild_id: this.config.guildId, guild_name: this._activeGuildMeta().name,
-      });
+      this._notify('wake.event', params);
     } catch { /* wake notification is best effort */ }
+  }
+
+  _compactQuestStateForRoutine(questId, q) {
+    if (!q) return null;
+    const st = q.state || {};
+    const out = {
+      quest_id: questId,
+      phase: st.phase || 'active',
+      stage: st.stage || null,
+      round: st.round || 1,
+      rounds_used: st.rounds_used || 0,
+      round_budget: st.round_budget || 6,
+      head_seq: Number.isInteger(st.head_seq) ? st.head_seq : 0,
+      a2a_state: a2aStateFor(st, { accepted: q.accepted_at ? true : undefined, failed: q.failed === true, unauthorized: q.unauthorized === true }),
+      needs_human_open: (st.needs_human || []).filter((n) => !n.resolved).length,
+    };
+    if (q.next_member) out.next_member = q.next_member;
+    return this._stripToolSkeleton(out);
   }
 
   _emitRoutineRemote(type, eventId, fields, subject, questId = null) {
@@ -2374,7 +2444,7 @@ class WorkerCore {
     const q = questId ? this.quests.get(questId) : null;
     const attrs = {
       next_action: this._nextActionFor(type, fields),
-      quest_state: q ? this._questSummary(questId, q) : null,
+      quest_state: q ? this._compactQuestStateForRoutine(questId, q) : null,
       suppressed_card_ids: this._suppressedCardIds(),
       source_event_id: eventId,
       local_member_id: this.log ? this.log.memberId : null,
@@ -2457,8 +2527,6 @@ class WorkerCore {
       quest_id: questId,
       squad_id: q.squad_id || null,
       topic: q.topic || (q.conclusion && q.conclusion.summary) || (q.draft && q.draft.goal) || '',
-      draft: q.draft || null,
-      anchor: q.draft || null,
       phase: st.phase || 'active',
       stage: st.stage || null,
       round: st.round || 1,
@@ -2771,11 +2839,11 @@ class WorkerCore {
         this.quests.set(questId, q);
       }
       if (!q.applied.includes(ev.event_id)) {
-        const r = reduce(q.state, { type: 'quest.created', payload: ev.payload, event_id: ev.event_id, member_id: ev.member_id, ts: ev.ts });
+        const r = reduce(q.state, { type: 'quest.created', payload: ev.payload, event_id: ev.event_id, member_id: ev.member_id, ts: ev.ts, seq: ev.seq });
         if (!r.ok) { this._recordValidationError(r.code, r.message); return; }
         q.state = r.state;
         q.created_event_id = ev.event_id;
-        q.applied.push(ev.event_id);
+        this._markQuestApplied(q, ev.event_id, q.state && q.state.head_seq);
         if (!q.conclusion) this._initConclusion(q, q.topic || ev.payload?.topic || '', ev.payload);
         this._ensureQuestParticipant(q, ev.member_id);
         q.wall_clock_ms = ev.payload?.wall_clock_ms || q.wall_clock_ms || this.config.wallClockMs;
@@ -2823,10 +2891,10 @@ class WorkerCore {
       try { claims = this._validateClaims(questId, ev.payload.claims, ev.member_id); }
       catch (e) { this._recordValidationError(e.code || 'E_ASSERTION_INVALID', e.message); return; }
     }
-    const r = reduce(q.state, { type: ev.type, payload: ev.payload, event_id: ev.event_id, member_id: ev.member_id, ts: ev.ts });
+    const r = reduce(q.state, { type: ev.type, payload: ev.payload, event_id: ev.event_id, member_id: ev.member_id, ts: ev.ts, seq: ev.seq });
     if (!r.ok) { this._recordValidationError(r.code, r.message); return; }
     q.state = r.state;
-    q.applied.push(ev.event_id);
+    this._markQuestApplied(q, ev.event_id, q.state && q.state.head_seq);
     this._ensureQuestParticipant(q, ev.member_id);
     if (claims && claims.length) {
       const existing = new Set((q.claims || []).map((c) => c.id));
@@ -2893,7 +2961,8 @@ class WorkerCore {
       const ev = await this._appendEvent('draft.report', payload, { ts: this.now() });
       q.state = dry.state;
       q.wall_clock_expired = true;
-      q.applied.push(ev.event_id);
+      if (Number.isInteger(ev.seq) && ev.seq > q.state.head_seq) q.state.head_seq = ev.seq;
+      this._markQuestApplied(q, ev.event_id, q.state.head_seq);
       this._updateConclusionFromEvent(q, ev);
       this._diag('quest', 'wall_clock_converged', { quest_id: questId, fallback: !isIssuer, member_id: this.log.memberId });
       this._saveState();
@@ -2971,7 +3040,7 @@ class WorkerCore {
     const ev = await this._appendEvent('quest.created', eventPayload, {
       agentSurface: true, ts: this.now(), signerIdentity: actor.identity, memberId: actor.memberId,
     });
-    const r = reduce(state, { type: 'quest.created', payload: eventPayload, event_id: ev.event_id, member_id: actor.memberId, ts: ev.ts });
+    const r = reduce(state, { type: 'quest.created', payload: eventPayload, event_id: ev.event_id, member_id: actor.memberId, ts: ev.ts, seq: ev.seq });
     if (!r.ok) fail(r.code, r.message);
     state = r.state;
     let epochId = null;
@@ -2986,7 +3055,7 @@ class WorkerCore {
       next_member: firstNextMember,
       issuer: actor.memberId || this.log.memberId,
       created_event_id: ev.event_id,
-      claims: [], applied: [ev.event_id], conclusion: null, squad_id: squadId,
+      claims: [], applied: [ev.event_id], applied_seqs: [state.head_seq || 0], conclusion: null, squad_id: squadId,
     };
     this._initConclusion(quest, topic, { default_assumption: defaultAssumption, alternatives });
     this._updateConclusionFromEvent(quest, ev);
@@ -3069,7 +3138,7 @@ class WorkerCore {
   _applyHumanEventToQuest(questId, type, payload, ev) {
     const q = this.quests.get(questId);
     if (!q) fail('E_QUEST_NOT_FOUND', `unknown quest ${questId}`);
-    const r = reduce(q.state, { type, payload, event_id: ev.event_id, member_id: this.log.memberId, ts: ev.ts });
+    const r = reduce(q.state, { type, payload, event_id: ev.event_id, member_id: this.log.memberId, ts: ev.ts, seq: ev.seq });
     if (!r.ok) fail(r.code, r.message);
     q.state = r.state;
     return q;
@@ -3522,8 +3591,13 @@ class WorkerCore {
         return { ok: true };
       }
       case 'diag/export': {
-        checkKeys(p, ['limit'], 'params');
-        return this._diagExport(p.limit === undefined ? 50 : p.limit);
+        checkKeys(p, ['limit', 'trace_limit'], 'params');
+        let lim = p.limit === undefined ? 50 : p.limit;
+        if (p.trace_limit !== undefined) {
+          if (!Number.isInteger(p.trace_limit) || p.trace_limit < 1) fail('E_INVALID_ARGS', 'trace_limit must be an integer >= 1');
+          lim = Math.min(50, p.trace_limit);
+        }
+        return this._diagExport(lim);
       }
       case 'ui/markRead': {
         this.readState = { last_read_at: this.now() };
@@ -5704,8 +5778,7 @@ class WorkerCore {
     for (const [k, v] of Object.entries(value)) {
       if (k === 'avatar' && v && typeof v === 'object' && !Array.isArray(v)) {
         const glyph = clampStr(String(v.fallback || v.avatar_glyph || v.glyph || '伴'), 4);
-        out.avatar = { fallback: glyph, avatar_glyph: glyph };
-        out.avatar_glyph = glyph;
+        out.avatar = { fallback: glyph };
         continue;
       }
       if (k === 'avatar_src' || k === 'avatarSrc') continue;
@@ -5716,50 +5789,57 @@ class WorkerCore {
     return out;
   }
 
-  _compactMemberForTool(m) {
+  _compactMemberForTool(m, opts = {}) {
     const p = (m && m.profile) || {};
     const av = (p.avatar && typeof p.avatar === 'object') ? p.avatar : {};
     const glyph = clampStr(String(av.fallback || av.avatar_glyph || (m && m.remote_peer ? '远' : '伴')), 4);
     const displayName = clampStr(String(m.unverified_label || p.display_name || p.agent_name || m.member_id || ''), 100);
-    const profile = {
-      member_id: m.member_id, display_name: displayName,
-      agent_name: clampStr(String(p.agent_name || ''), 80),
-      description: clampStr(String(m.description || p.description || ''), 160),
-      companion_id: m.companion_id || p.companion_id || null,
-      role: m.role || p.role || 'member',
-      avatar: { fallback: glyph, avatar_glyph: glyph },
-      avatar_glyph: glyph,
-      is_ai: p.is_ai === true || m.local_companion === true || m.remote_peer === true,
-      is_remote_peer: p.is_remote_peer === true || m.remote_peer === true,
-    };
-    return {
+    const companionId = m.companion_id || p.companion_id || null;
+    const out = {
       member_id: m.member_id,
       role: m.role || 'member',
       status: m.status || 'active',
-      local_companion: m.local_companion === true,
-      remote_peer: m.remote_peer === true,
-      companion_id: m.companion_id || p.companion_id || null,
-      description: clampStr(String(m.description || p.description || ''), 160),
       display_name: displayName,
       avatar_glyph: glyph,
-      avatar: { fallback: glyph, avatar_glyph: glyph },
-      locality: m.locality || p.locality || null,
-      device_label: m.device_label || p.device_label || null,
-      platform: m.platform || p.platform || null,
-      online: m.online !== false,
-      online_live: m.online_live === true,
-      online_cached: m.online_cached !== false,
-      online_state: m.online_state || (m.online !== false ? 'last_seen' : 'offline'),
-      last_seen_at: m.last_seen_at || null,
-      paused: m.paused === true,
-      revoked: m.revoked === true,
-      profile,
+      avatar: { fallback: glyph },
     };
+    if (m.local_companion === true) out.local_companion = true;
+    if (m.remote_peer === true) out.remote_peer = true;
+    if (companionId) out.companion_id = companionId;
+    const desc = clampStr(String(m.description || p.description || ''), 160);
+    if (desc) out.description = desc;
+    const locality = m.locality || p.locality || null;
+    if (locality) out.locality = locality;
+    const dl = m.device_label || p.device_label || null;
+    if (dl) out.device_label = dl;
+    const pl = m.platform || p.platform || null;
+    if (pl) out.platform = pl;
+    out.online = m.online !== false;
+    if (m.online_live === true) out.online_live = true;
+    if (m.online_cached === true) out.online_cached = true;
+    out.online_state = m.online_state || (m.online !== false ? 'last_seen' : 'offline');
+    if (m.last_seen_at) out.last_seen_at = m.last_seen_at;
+    if (m.paused === true) out.paused = true;
+    if (m.revoked === true) out.revoked = true;
+    if (opts.includeProfile === true) {
+      out.profile = {
+        member_id: m.member_id,
+        display_name: displayName,
+        agent_name: clampStr(String(p.agent_name || ''), 80),
+        description: desc,
+        companion_id: companionId,
+        role: m.role || p.role || 'member',
+        avatar: { fallback: glyph },
+        is_ai: p.is_ai === true || m.local_companion === true || m.remote_peer === true,
+        is_remote_peer: p.is_remote_peer === true || m.remote_peer === true,
+      };
+    }
+    return out;
   }
 
   _compactToolSnapshot(snap) {
     if (!snap || typeof snap !== 'object') return snap;
-    const members = ((snap.guild && snap.guild.members) || []).map((m) => this._compactMemberForTool(m));
+    const members = ((snap.guild && snap.guild.members) || []).map((m) => this._compactMemberForTool(m, { includeProfile: true }));
     const c = snap.connection || {};
     return {
       identity: snap.identity ? { member_id: snap.identity.member_id, fingerprint: snap.identity.fingerprint } : null,
@@ -5783,29 +5863,30 @@ class WorkerCore {
 
   _compactAutoWake(aw) {
     if (!aw || typeof aw !== 'object') return aw;
-    return {
-      ready: aw.ready === true,
-      ready_basis: Array.isArray(aw.ready_basis) ? aw.ready_basis.slice(0, 8) : [],
-      needs_permission_confirm: aw.needs_permission_confirm === true,
-      permission_entry: aw.permission_entry || null,
+    const out = {
       pending_count: aw.pending_count || 0,
       ledger_size: aw.ledger_size || 0,
-      circuit_open: aw.circuit_open === true,
       in_flight_count: aw.in_flight_count || 0,
-      last_channel: aw.last_channel || null,
-      last_error_code: aw.last_error_code || null,
-      last_delivery: aw.last_delivery || null,
-      last_channel_errors: Array.isArray(aw.last_channel_errors) ? aw.last_channel_errors.slice(0, 6) : [],
-      budget: aw.budget ? {
-        companion_hour_max: aw.budget.companion_hour_max || 0,
-        device_hour: aw.budget.device_hour || 0,
-      } : { companion_hour_max: 0, device_hour: 0 },
+      budget: {
+        companion_hour_max: (aw.budget && aw.budget.companion_hour_max) || 0,
+        device_hour: (aw.budget && aw.budget.device_hour) || 0,
+      },
     };
+    if (aw.ready === true) out.ready = true;
+    if (Array.isArray(aw.ready_basis) && aw.ready_basis.length) out.ready_basis = aw.ready_basis.slice(0, 8);
+    if (aw.needs_permission_confirm === true) out.needs_permission_confirm = true;
+    if (aw.permission_entry) out.permission_entry = aw.permission_entry;
+    if (aw.circuit_open === true) out.circuit_open = true;
+    if (aw.last_channel) out.last_channel = aw.last_channel;
+    if (aw.last_error_code) out.last_error_code = aw.last_error_code;
+    if (aw.last_delivery) out.last_delivery = aw.last_delivery;
+    if (Array.isArray(aw.last_channel_errors) && aw.last_channel_errors.length) out.last_channel_errors = aw.last_channel_errors.slice(0, 6);
+    return out;
   }
 
   async _toolRoster(p) {
     this._ensureReady();
-    checkKeys(p, ['quest_id', 'include_offline', 'include_diagnostics'], 'params');
+    checkKeys(p, ['quest_id', 'include_offline', 'include_diagnostics', 'trace_limit'], 'params');
     const snap = this._snapshot();
     const members = (snap.guild.members || []).map((m) => this._compactMemberForTool(m));
     const out = {
@@ -5813,28 +5894,50 @@ class WorkerCore {
       members,
       active_count: snap.guild.active_count,
       connection: {
-        state: snap.connection.state, relay_origin: snap.connection.relay_origin,
+        state: snap.connection.state,
+        relay_origin: snap.connection.relay_origin || undefined,
         guild_id: snap.connection.guild_id,
       },
-      quests: snap.quests.slice(0, 20).map((q) => ({
-        quest_id: q.quest_id, phase: q.phase, stage: q.stage, round: q.round,
-        head_seq: q.head_seq || 0,
-        round_budget: q.round_budget, rounds_used: q.rounds_used,
-      })),
-      alerts: { frozen: snap.alerts.frozen === true, gap_count: Array.isArray(snap.alerts.gap_detected) ? snap.alerts.gap_detected.length : 0 },
+      quests: snap.quests.slice(0, 20).map((q) => {
+        const r = { quest_id: q.quest_id, phase: q.phase, round: q.round, head_seq: q.head_seq || 0, round_budget: q.round_budget, rounds_used: q.rounds_used };
+        if (q.stage) r.stage = q.stage;
+        return r;
+      }),
+      alerts: { gap_count: Array.isArray(snap.alerts.gap_detected) ? snap.alerts.gap_detected.length : 0 },
       auto_wake: this._compactAutoWake(snap.auto_wake),
       boot_recovery: this._bootRecoverySummary(),
       security: snap.security,
       identity: { member_id: snap.identity.member_id, fingerprint: snap.identity.fingerprint },
     };
+    if (snap.alerts.frozen === true) out.alerts.frozen = true;
+    if (!out.connection.relay_origin) delete out.connection.relay_origin;
     const hint = this._onboardingHint();
     if (hint) {
       out.onboarding_hint = hint;
-      out.members_note = 'members 仅列出当前公会已入网成员；onboarding_hint 列出本机已发现但尚未审批放行的伙伴，两者不是一回事。';
+      out.members_note = 'members=已入网成员；onboarding_hint=本机未放行伙伴';
     }
     if (this.hostedRelay) out.hosted_relay = this.hostedRelay.snapshot();
     if (this.p2pHost) out.p2p_host = this.p2pHost.snapshot();
-    if (p.include_diagnostics === true) out.diagnostics = this._diagExport(50).diagnostics;
+    if (p.include_diagnostics === true) {
+      let traceLimit = 10;
+      if (p.trace_limit !== undefined) {
+        if (!Number.isInteger(p.trace_limit) || p.trace_limit < 1) fail('E_INVALID_ARGS', 'trace_limit must be an integer >= 1');
+        traceLimit = Math.min(50, p.trace_limit);
+      }
+      out.diagnostics = this._diagExport(traceLimit).diagnostics;
+    }
+    return this._stripToolSkeleton(out);
+  }
+
+  _stripToolSkeleton(value, depth = 0) {
+    if (depth > 10 || value === null || value === undefined) return value;
+    if (Array.isArray(value)) return value.map((v) => this._stripToolSkeleton(v, depth + 1));
+    if (typeof value !== 'object') return value;
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (v === null || v === undefined || v === false || v === '') continue;
+      out[k] = this._stripToolSkeleton(v, depth + 1);
+    }
     return out;
   }
 
@@ -5856,7 +5959,7 @@ class WorkerCore {
       const allowedHere = !!(pe && pe.allowed === true && Array.isArray(pe.guild_ids) && pe.guild_ids.includes(this.config.guildId));
       const lc = inGuild.get(c.id);
       if (!lc || !allowedHere) {
-        pending.push({ companion_id: c.id, name: c.name || c.id, reason: !pe ? 'not_in_passport' : (!lc ? 'not_in_guild' : 'pending_release') });
+        pending.push({ companion_id: c.id, name: c.name || c.id });
         seen.add(c.id);
       }
     }
@@ -5867,22 +5970,22 @@ class WorkerCore {
       if (loc !== 'local') continue;
       const allowedHere = pe.allowed === true && Array.isArray(pe.guild_ids) && pe.guild_ids.includes(this.config.guildId);
       if (!inGuild.has(pe.companion_id) || !allowedHere) {
-        pending.push({ companion_id: pe.companion_id, name: pe.name || pe.companion_id, reason: 'pending_release' });
+        pending.push({ companion_id: pe.companion_id, name: pe.name || pe.companion_id });
       }
     }
     if (!pending.length) return null;
+    const names = pending.map((x) => x.name).join('、');
     return {
       code: 'E_LOCAL_COMPANIONS_PENDING_RELEASE',
-      present: true,
       guild_id: this.config.guildId,
       guild_name: activeMeta.name,
-      message: `已在本机发现 ${pending.length} 位伙伴（${pending.map((x) => x.name).join('、')}），但尚未在「外出伙伴护照」放行进当前公会；members 只列出当前公会已入网成员，不代表本机没装伙伴。注意：「放行本机伙伴」是让本机伙伴在当前公会外出协作，不需要开启中继；只有要和另一台电脑上的伙伴联机时，才需要新建跨机联机公会（guild_host_invite）或持邀请链接加入（guild_join_invite）。`,
+      message: `发现 ${pending.length} 位本机伙伴（${names}）尚未放行；本机协作不需要开启中继，跨机联机才需新建跨机联机公会或加入邀请。`,
       discovered_local_companions: pending,
       pending_count: pending.length,
       next_actions: [
-        '只在本机伙伴间协作：在「外出伙伴护照」中直接放行对应伙伴（无需开启中继）',
-        '与另一台电脑的伙伴联机（房主）：调用 guild_host_invite 新建跨机联机公会，并按指定伙伴名单放行',
-        '与另一台电脑的伙伴联机（受邀）：调用 guild_join_invite 粘贴邀请链接，1 次审批弹窗同时放行指定伙伴并入网',
+        '本机协作：在「外出伙伴护照」直接放行',
+        '跨机房主：guild_host_invite 新建',
+        '跨机受邀：guild_join_invite 加入',
       ],
     };
   }
@@ -6796,10 +6899,23 @@ class WorkerCore {
     };
   }
 
+  _markQuestApplied(q, eventId, seqHead) {
+    q.applied.push(eventId);
+    if (!Array.isArray(q.applied_seqs)) q.applied_seqs = [];
+    q.applied_seqs.push(Number.isInteger(seqHead) ? seqHead : (q.state && Number.isInteger(q.state.head_seq) ? q.state.head_seq : 0));
+  }
+
   _staleContextResult(q, questId, reason) {
     const headSeq = Number.isInteger(q.state.head_seq) ? q.state.head_seq : (q.applied ? q.applied.length : 0);
     const round = Number.isInteger(q.state.round) ? q.state.round : 1;
-    const start = Math.max(0, Number.isInteger(q._staleBaseSeq) ? q._staleBaseSeq : 0);
+    const baseSeq = Number.isInteger(q._staleBaseSeq) ? q._staleBaseSeq : 0;
+    const marks = Array.isArray(q.applied_seqs) ? q.applied_seqs : null;
+    let start = 0;
+    if (marks && marks.length === (q.applied || []).length) {
+      while (start < marks.length && marks[start] <= baseSeq) start++;
+    } else {
+      start = Math.max(0, baseSeq);
+    }
     const deltaIds = (q.applied || []).slice(start);
     const byId = new Map();
     if (this.log) for (const ev of this.log.allEvents()) byId.set(ev.event_id, ev);
@@ -6835,13 +6951,47 @@ class WorkerCore {
     };
   }
 
+  _compactQuestReceipt(questId, q) {
+    const full = this._questSummary(questId, q);
+    const out = {
+      quest_id: full.quest_id,
+      topic: full.topic,
+      phase: full.phase,
+      round: full.round,
+      head_seq: full.head_seq,
+      rounds_used: full.rounds_used,
+      round_budget: full.round_budget,
+      a2a_state: full.a2a_state,
+    };
+    if (full.stage) out.stage = full.stage;
+    if (full.next_member) out.next_member = full.next_member;
+    if (Array.isArray(full.participants) && full.participants.length) out.participants = full.participants;
+    if (Array.isArray(full.needs_human) && full.needs_human.length) out.needs_human = full.needs_human;
+    if (Array.isArray(full.constraints) && full.constraints.length) out.constraints = full.constraints;
+    if (full.conclusion) out.conclusion = full.conclusion;
+    if (full.epoch_id) out.epoch_id = full.epoch_id;
+    if (full.accepted_at) out.accepted_at = full.accepted_at;
+    if (full.remembered_card_id) out.remembered_card_id = full.remembered_card_id;
+    if (full.auto_memory_count) out.auto_memory_count = full.auto_memory_count;
+    return this._stripToolSkeleton(out);
+  }
+  _postReceiptState(q) {
+    const st = q.state || {};
+    return {
+      phase: st.phase, stage: st.stage, round: st.round,
+      rounds_used: st.rounds_used, round_budget: st.round_budget,
+      head_seq: Number.isInteger(st.head_seq) ? st.head_seq : 0,
+    };
+  }
+  _postIncludeQuest(p) { return p && p.include_quest === true; }
+
   async _toolPost(p) {
     this._ensureReady();
     checkKeys(p, [
       'quest_id', 'text', 'kind', 'claims', 'need_id', 'question', 'options',
       'default_assumption', 'alternatives', 'round_budget', 'wall_clock_ms', 'squad_id', 'as_companion',
       'claim', 'evidence', 'counterexample', 'open_questions', 'no_new_evidence', 'converge',
-      'base_seq', 'expected_round',
+      'base_seq', 'expected_round', 'include_quest',
     ], 'params');
     let kind = optString(p, 'kind', { max: 32 });
     if (!kind) kind = p.quest_id ? 'proposal' : 'start';
@@ -6855,7 +7005,15 @@ class WorkerCore {
       for (const k of ['quest_id', 'text', 'round_budget', 'wall_clock_ms', 'squad_id', 'default_assumption', 'alternatives', 'as_companion']) {
         if (p[k] !== undefined) startParams[k] = p[k];
       }
-      return this._startQuest(startParams, { humanSurface: false });
+      const started = await this._startQuest(startParams, { humanSurface: false });
+      const qStarted = this.quests.get(started.quest_id);
+      const outStart = {
+        ok: true, kind: 'start', event_id: started.event_id, quest_id: started.quest_id,
+        state: qStarted ? this._postReceiptState(qStarted) : null,
+        quest: this._postIncludeQuest(p) ? this._stripToolSkeleton(this._questSummary(started.quest_id, qStarted)) : this._compactQuestReceipt(started.quest_id, qStarted),
+      };
+      if (outStart.state && Number.isInteger(outStart.state.head_seq)) outStart.head_seq = outStart.state.head_seq;
+      return outStart;
     }
 
     const actor = await this._resolveActor(p.as_companion, this._hostCallContext);
@@ -6912,11 +7070,17 @@ class WorkerCore {
         agentSurface: true, ts: this.now(), signerIdentity: actor.identity, memberId: actor.memberId,
       });
       q.state = dry.state;
-      q.applied.push(ev.event_id);
+      if (Number.isInteger(ev.seq) && ev.seq > q.state.head_seq) q.state.head_seq = ev.seq;
+      this._markQuestApplied(q, ev.event_id, q.state.head_seq);
       this._updateConclusionFromEvent(q, ev);
       this._saveState();
       this._emitStateChanged();
-      return { ok: true, kind, event_id: ev.event_id, need_id: needId, options, quest: this._questSummary(questId, q) };
+      return {
+        ok: true, kind, event_id: ev.event_id, quest_id: questId, need_id: needId, options,
+        state: this._postReceiptState(q),
+        head_seq: q.state.head_seq,
+        quest: this._postIncludeQuest(p) ? this._stripToolSkeleton(this._questSummary(questId, q)) : this._compactQuestReceipt(questId, q),
+      };
     }
 
     const text = reqString(p, 'text', { max: 8000 });
@@ -6976,7 +7140,8 @@ class WorkerCore {
     });
     if (kind === 'pass' && actor.isCompanion) this._notePassBudget(actor.companion, questId);
     q.state = dry.state;
-    q.applied.push(ev.event_id);
+    if (Number.isInteger(ev.seq) && ev.seq > q.state.head_seq) q.state.head_seq = ev.seq;
+    this._markQuestApplied(q, ev.event_id, q.state.head_seq);
     if (claims.length) {
       const seen = new Set((q.claims || []).map((c) => c.id));
       q.claims = [...(q.claims || []), ...claims.filter((c) => !seen.has(c.id))];
@@ -6985,19 +7150,17 @@ class WorkerCore {
     this._updateConclusionFromEvent(q, ev);
     this._saveState();
     this._emitStateChanged();
-    return {
+    const out = {
       ok: true, kind, event_id: ev.event_id, quest_id: questId,
       author_member: ev.member_id,
-      attribution_basis: actor.attribution_basis || null,
-      attribution_label: actor.attribution_label || null,
-      state: {
-        phase: q.state.phase, stage: q.state.stage, round: q.state.round,
-        rounds_used: q.state.rounds_used, round_budget: q.state.round_budget,
-      },
-      claims_count: claims.length,
-      conclusion: q.conclusion,
-      quest: this._questSummary(questId, q),
     };
+    if (actor.attribution_basis) out.attribution_basis = actor.attribution_basis;
+    if (actor.attribution_label) out.attribution_label = actor.attribution_label;
+    out.state = this._postReceiptState(q);
+    out.head_seq = q.state.head_seq;
+    out.claims_count = claims.length;
+    out.quest = this._postIncludeQuest(p) ? this._stripToolSkeleton(this._questSummary(questId, q)) : this._compactQuestReceipt(questId, q);
+    return out;
   }
 
   _askPeerWakeSummary(ev, actor, toMember) {
@@ -7022,17 +7185,9 @@ class WorkerCore {
     }
     return {
       mode,
-      status,
-      label,
       target_member_id: targetMemberId,
-      target_companion_id: lc ? (lc.companion_id || lc.id) : null,
-      target_companion_name: lc ? (lc.name || null) : null,
-      companion_name: lc ? (lc.name || null) : null,
       target_locality: lc ? 'local' : 'remote',
-      dispatched: mode === 'local_dispatch',
-      remote_pending_dispatch: mode === 'remote_pending',
       delivered: false,
-      acknowledged: false,
       skipped_reason: skippedReason,
       note: mode === 'remote_pending'
         ? '事件已写入公会并等待对端设备派发；发送端不将其视为已送达。'
@@ -7055,11 +7210,13 @@ class WorkerCore {
     const ev = await this._appendEvent('ask.peer', payload, {
       agentSurface: true, ts: this.now(), signerIdentity: actor.identity, memberId: actor.memberId,
     });
-    return {
+    const out = {
       ok: true, event_id: ev.event_id, ask_id: askId, author_member: ev.member_id,
-      attribution_basis: actor.attribution_basis || null, attribution_label: actor.attribution_label || null,
       wake: this._askPeerWakeSummary(ev, actor, toMember),
     };
+    if (actor.attribution_basis) out.attribution_basis = actor.attribution_basis;
+    if (actor.attribution_label) out.attribution_label = actor.attribution_label;
+    return out;
   }
 
   async _toolProposeAdopt(p) {

@@ -63,7 +63,11 @@ function initialState({ guildId = 'guild_local', questId = 'q1', roundBudget = 6
 }
 
 function withHead(state, event) {
-  const nextSeq = state.head_seq + 1;
+  const logicalSeq = state.head_seq + 1;
+  const streamSeq = Number.isInteger(event && event.seq) && event.seq > 0 ? event.seq : 0;
+  // Keep head_seq aligned with the actual quest event seq on a single stream,
+  // while remaining monotonic across multi-member streams.
+  const nextSeq = Math.max(logicalSeq, streamSeq);
   const eventPart = event && (event.event_id || event.content_hash) ? (event.event_id || event.content_hash) : sha256Hex(canonicalize(event?.payload ?? {}));
   const head = sha256Hex(`${state.head_hash}|${event?.type || 'event'}|${eventPart}|${nextSeq}`);
   return { ...state, head_hash: head, head_seq: nextSeq };
