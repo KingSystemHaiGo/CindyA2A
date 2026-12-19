@@ -142,6 +142,8 @@ const DEFAULT_CONFIG = {
   bannedWords: [],
   hourlyLimit: 15,
   cooldownMs: 20000,
+  wakeDebounceMs: 3000,
+  wakeDebounceMaxMs: 12000,
   readOnlyWhitelist: [],
   partners: [],
   relay: null,
@@ -380,6 +382,7 @@ class WorkerCore {
       tasks_capabilities_ok: false, probe_error: null, probe_error_code: null,
       needs_permission_confirm: false, permission_hint: '', last_error: null, last_error_code: null,
       last_channel: null, last_event_id: null, last_at: null, probe: null, detected_at: null,
+      last_delivery: null, last_channel_errors: [],
     };
     this.memoryCandidates = this.state.memoryCandidates && typeof this.state.memoryCandidates === 'object' ? this.state.memoryCandidates : {};
     this.pipelineRuns = this.state.pipelineRuns && typeof this.state.pipelineRuns === 'object' ? this.state.pipelineRuns : {};
@@ -404,6 +407,8 @@ class WorkerCore {
     this._reconnectNextAt = null;
     this._lastReconnectError = null;
     this.companions = [];
+    this._companionsSyncSig = null;
+    this._pendingCompanionSync = null;
     this.companionLocality = this.state.companionLocality && typeof this.state.companionLocality === 'object' && !Array.isArray(this.state.companionLocality) ? this.state.companionLocality : {};
     this.presence = new PresenceManager({ now: this.now, quorum: 2 });
     this.quarantine = new IngressQuarantine({ now: this.now });
@@ -491,7 +496,7 @@ class WorkerCore {
   }
 
   _diagExport(limit = 50) {
-    let version = '2.8.0';
+    let version = '2.8.1';
     try { version = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'ghost.json'), 'utf8')).version || version; } catch { /* keep fallback */ }
     const conn = this.engine ? (this.engine.connected ? 'connected' : (this.transport?.state || 'disconnected')) : 'disconnected';
     const reconnecting = !!this._reconnectTimer || (this._reconnectAttempts > 0 && conn !== 'connected' && !!this.config.relay);
@@ -1738,6 +1743,8 @@ class WorkerCore {
           this._absorbRemoteEvent(ev).catch((e) => this._recordValidationError(e.code || 'E_REMOTE', e.message));
         } else if (kind === 'event-rejected' && ev) {
           this._diag('sync', 'event_rejected', { error_code: ev.code || 'E_INGEST_REJECTED', reason: ev.status || 'rejected', event_type: ev.event_type || null });
+          // Rejected events do not change local state; never trigger state.json writes in a catch-up storm.
+          return;
         } else if (kind === 'connection-state') {
           const st = ev && ev.state;
           this._diag('relay', st === 'connected' ? 'connected' : (st === 'disconnected' ? 'disconnected' : 'state'), { state: st || 'unknown', attempt: this._reconnectAttempts || 0, error_code: ev && ev.code || null });
@@ -1895,19 +1902,60 @@ class WorkerCore {
     }
   }
 
+  _isHighPriorityWake(type, payload = {}, quest = null) {
+    if (type === 'human.constraint' || type === 'human.decision' || type === 'quest.abort') return true;
+    if (type === 'synthesis' && (payload.converge === true || payload.no_new_evidence === true)) return true;
+    if (payload && payload.counterexample) return true;
+    if (payload && (payload.priority === 'high' || payload.requirement_change === true)) return true;
+    if (quest && quest.state && (quest.state.phase === 'resolved' || quest.state.phase === 'aborted')) return true;
+    return false;
+  }
+
   _notifyWakeEvent(ev, fromRemote) {
     if (!ev || !ev.event_id) return;
-    const types = new Set(['quest.created', 'ask.peer', 'round.advanced']);
+    const types = new Set(['quest.created', 'ask.peer', 'round.advanced', 'critique.proposal', 'synthesis', 'human.decision', 'human.constraint', 'quest.abort', 'draft.report']);
     if (!types.has(ev.type)) return;
     const signerPub = this.log ? this.log.pubkeys.get(ev.member_id) : null;
     if (signerPub && this._isBlockedPubkey(signerPub)) return;
     const p = ev.payload || {};
-    const summary = p.topic || p.text || p.summary || p.title || p.question || '';
+    const qid = p.quest_id || null;
+    const q = qid ? this.quests.get(qid) : null;
+    const phase = (q && q.state && q.state.phase) || null;
+    // pass has no new signal and stays silent; terminal states are still forwarded with terminal:true
+    // so main.js can steer an already-running isolated task to stop, while idle nodes stay silent.
+    if (ev.type === 'pass') return;
+    const convergeTerminal = ev.type === 'synthesis' && (p.converge === true || p.no_new_evidence === true);
+    const reportTerminal = ev.type === 'draft.report' && p.unresolved !== true;
+    const terminal = !!(phase === 'resolved' || phase === 'aborted' || convergeTerminal || ev.type === 'quest.abort' || reportTerminal);
+    const summary = p.topic || p.text || p.summary || p.note || p.title || p.question || p.constraint || p.resolution || p.reason || '';
+    let nextMember = p.next_member || null;
+    let toMember = p.to_member_id || null;
+    if (ev.type === 'ask.peer') {
+      if (!toMember) toMember = p.target || p.target_member_id || null;
+      nextMember = toMember;
+    } else if (ev.type === 'round.advanced') {
+      nextMember = p.next_member || p.to_member_id || (q && q.next_member) || null;
+    } else if (ev.type === 'human.decision' || ev.type === 'human.constraint') {
+      nextMember = p.next_member || (q && q.next_member) || null;
+    } else if (ev.type === 'quest.created') {
+      nextMember = p.next_member || (q && q.next_member) || null;
+    } else if (ev.type === 'critique.proposal' || ev.type === 'synthesis' || ev.type === 'quest.abort' || ev.type === 'draft.report') {
+      nextMember = p.next_member || (q && q.next_member) || null;
+    }
     try {
       this._notify('wake.event', {
-        event_id: ev.event_id, type: ev.type, quest_id: p.quest_id || null,
+        event_id: ev.event_id, type: ev.type, quest_id: qid,
         topic: p.topic || null, text: p.text || null, summary: clampStr(String(summary), 800),
-        title: p.title || null, next_member: p.next_member || null,
+        title: p.title || null, next_member: nextMember,
+        to_member_id: toMember, target: p.target || null,
+        quest_phase: phase,
+        quest_head_seq: (q && q.state && Number.isInteger(q.state.head_seq)) ? q.state.head_seq : 0,
+        round: (q && q.state && Number.isInteger(q.state.round)) ? q.state.round : 1,
+        expected_round: (q && q.state && Number.isInteger(q.state.round)) ? q.state.round : 1,
+        priority: (terminal || this._isHighPriorityWake(ev.type, p, q)) ? 'high' : 'normal',
+        counterexample: !!p.counterexample,
+        converge: p.converge === true,
+        terminal: terminal,
         from_remote: !!fromRemote, actor_member_id: ev.member_id,
         ts: ev.ts, guild_id: this.config.guildId, guild_name: this._activeGuildMeta().name,
       });
@@ -1992,6 +2040,7 @@ class WorkerCore {
       phase: st.phase || 'active',
       stage: st.stage || null,
       round: st.round || 1,
+      head_seq: Number.isInteger(st.head_seq) ? st.head_seq : 0,
       rounds_used: st.rounds_used || 0,
       round_budget: st.round_budget || 6,
       participants: (q.participants || []).slice(),
@@ -2029,7 +2078,7 @@ class WorkerCore {
       parts: [{ text: a.content || '' }],
       metadata: { version: a.version || 1, familyId: a.family_id || null, parentVersion: a.parent_version || null, verification: a.verification_status || 'unverified', author: a.author_member },
     }));
-    const agentCards = snap.agent_cards.map((c) => ({
+    const agentCards = ((snap.agent_cards || (snap.guild && snap.guild.agent_cards) || [])).map((c) => ({
       name: c.name,
       description: c.description || c.specialty || '',
       capabilities: { skills: [{ id: c.agent_id, name: c.specialty || c.name, description: c.description || '' }] },
@@ -2346,10 +2395,6 @@ class WorkerCore {
           guild_id: this.config.guildId, quest_id: questId, round: q.state.round,
           phase: q.state.stage, next_member: next, to_member_id: this.log.memberId,
         }, `Round ${q.state.round} ${questId}`, questId);
-        this._notifyWakeEvent({
-          event_id: `${ev.event_id}:handoff`, type: 'round.advanced', member_id: ev.member_id, ts: this.now(),
-          payload: { quest_id: questId, next_member: next, summary: ev.payload?.text || ev.payload?.summary || '' },
-        }, true);
       }
     }
     if (ev.type === 'need.human' && !isOwn) {
@@ -2451,10 +2496,12 @@ class WorkerCore {
     const participants = [...this.log.pubkeys.keys()].filter((m) => !this.log.revocations.has(m)).sort();
     const meta = this._activeGuildMeta();
     const squadId = optString(payload, 'squad_id', { max: 100 }) || (meta.squads[0] && meta.squads[0].id) || null;
+    const firstNextMember = participants.find((m) => m !== this.log.memberId) || participants[0] || this.log.memberId;
     let state = initialState({ guildId: this.config.guildId, questId, roundBudget: budget, now: this.now(), topic });
     const eventPayload = {
       quest_id: questId, topic, round_budget: budget, wall_clock_ms: wallClockMs,
       participants, issuer: actor.memberId, squad_id: squadId,
+      next_member: firstNextMember,
       default_assumption: defaultAssumption, alternatives,
       human_initiated: options.humanSurface === true,
       attribution_basis: actor.attribution_basis || 'main_identity',
@@ -2474,7 +2521,7 @@ class WorkerCore {
       epoch_id: epochId,
       deadline_at: ev.ts + wallClockMs,
       wall_clock_ms: wallClockMs,
-      next_member: participants.find((m) => m !== this.log.memberId) || participants[0] || this.log.memberId,
+      next_member: firstNextMember,
       issuer: this.log.memberId,
       created_event_id: ev.event_id,
       claims: [], applied: [ev.event_id], conclusion: null, squad_id: squadId,
@@ -2847,14 +2894,11 @@ class WorkerCore {
         kind: activeMeta.kind || 'local',
         squads: (activeMeta.squads || []).map((s) => ({ ...s })),
         members,
-        member_profiles: profiles,
         local_companions: (activeMeta.local_companions || []).map((lc) => ({ ...lc })),
         agent_cards: agentCards,
         active_count: members.filter((m) => m.status === 'active' && !m.paused && !m.revoked).length,
       },
       profiles,
-      local_companions: (activeMeta.local_companions || []).map((lc) => ({ ...lc })),
-      agent_cards: agentCards,
       passport: passportEntries,
       guilds,
       active_guild_id: this.config.guildId,
@@ -2876,7 +2920,8 @@ class WorkerCore {
       inbox: { items: inboxItems, pending_count: pendingInbox, total: this.inbox.length },
       settings: {
         bannedWords: this.config.bannedWords, hourlyLimit: this.config.hourlyLimit,
-        cooldownMs: this.config.cooldownMs, readOnlyWhitelist: this.config.readOnlyWhitelist,
+        cooldownMs: this.config.cooldownMs, wakeDebounceMs: this.config.wakeDebounceMs,
+        wakeDebounceMaxMs: this.config.wakeDebounceMaxMs, readOnlyWhitelist: this.config.readOnlyWhitelist,
         partners: this.config.partners,
         wallClockMs: this.config.wallClockMs,
         memoryConfirm: this.config.memoryConfirm ? { enabled: !!this.config.memoryConfirm.enabled, guilds: (this.config.memoryConfirm.guilds || []).slice(), sources: (this.config.memoryConfirm.sources || []).slice() } : { enabled: false, guilds: [], sources: [] },
@@ -2903,7 +2948,14 @@ class WorkerCore {
     const isTool = typeof method === 'string' && method.startsWith('tool/');
     const t0 = this.now();
     try {
-      const res = await this._handleInner(method, params, request);
+      const raw = await this._handleInner(method, params, request);
+      let res = raw;
+      if (isTool) {
+        if ((method === 'tool/guild_host_invite' || method === 'tool/guild_join_invite') && res && typeof res === 'object' && res.snapshot && res.snapshot.guild) {
+          res = { ...res, snapshot: this._compactToolSnapshot(res.snapshot) };
+        }
+        res = this._sanitizeToolValue(res);
+      }
       if (isTool) this._diag('tool', 'tool_call', { tool: String(method).slice(5), ok: true, duration_ms: Math.max(0, this.now() - t0) });
       return res;
     } catch (e) {
@@ -2985,7 +3037,7 @@ class WorkerCore {
         return { ok: true, quests: [...this.quests.entries()].map(([id, q]) => this._questSummary(id, q)) };
       }
       case 'settings/save': {
-        checkKeys(p, ['bannedWords', 'hourlyLimit', 'cooldownMs', 'readOnlyWhitelist', 'partners', 'wallClockMs', 'memoryConfirm'], 'params');
+        checkKeys(p, ['bannedWords', 'hourlyLimit', 'cooldownMs', 'wakeDebounceMs', 'wakeDebounceMaxMs', 'readOnlyWhitelist', 'partners', 'wallClockMs', 'memoryConfirm'], 'params');
         if (p.bannedWords !== undefined) {
           if (!Array.isArray(p.bannedWords) || p.bannedWords.some((x) => typeof x !== 'string')) fail('E_INVALID_ARGS', 'bannedWords must be an array of strings');
           this.config.bannedWords = p.bannedWords.filter((x) => x.trim().length > 0).slice(0, 100);
@@ -2998,6 +3050,14 @@ class WorkerCore {
         if (p.cooldownMs !== undefined) {
           if (!Number.isInteger(p.cooldownMs) || p.cooldownMs < 0 || p.cooldownMs > 600000) fail('E_INVALID_ARGS', 'cooldownMs must be 0..600000');
           this.config.cooldownMs = p.cooldownMs;
+        }
+        if (p.wakeDebounceMs !== undefined) {
+          if (!Number.isInteger(p.wakeDebounceMs) || p.wakeDebounceMs < 0 || p.wakeDebounceMs > 60000) fail('E_INVALID_ARGS', 'wakeDebounceMs must be 0..60000');
+          this.config.wakeDebounceMs = p.wakeDebounceMs;
+        }
+        if (p.wakeDebounceMaxMs !== undefined) {
+          if (!Number.isInteger(p.wakeDebounceMaxMs) || p.wakeDebounceMaxMs < 0 || p.wakeDebounceMaxMs > 120000) fail('E_INVALID_ARGS', 'wakeDebounceMaxMs must be 0..120000');
+          this.config.wakeDebounceMaxMs = p.wakeDebounceMaxMs;
         }
         if (p.readOnlyWhitelist !== undefined) {
           if (!Array.isArray(p.readOnlyWhitelist) || p.readOnlyWhitelist.some((x) => typeof x !== 'string')) fail('E_INVALID_ARGS', 'readOnlyWhitelist must be an array of strings');
@@ -3446,6 +3506,13 @@ class WorkerCore {
           else entry.device_unverified = true;
           entry.updated_at = this.now();
         }
+        const syncSig = JSON.stringify(safeList.map((c) => [
+          c.id, c.name, c.description, c.status, c.locality, c.locality_source, c.device_name,
+          c.home && c.home.isSelf, c.home && c.home.online !== false, c.targets_warn === true,
+          c.activity && c.activity.phase, c.activity && c.activity.workingPhase, c.activity && c.activity.summary,
+          c.avatar && c.avatar.fallback, c.unread === true,
+        ]));
+        this._pendingCompanionSync = { sig: syncSig, list: safeList, quarantined: quarantined.length };
         const meta = this._activeGuildMeta();
         if (this.log && this.log.memberId && safeList.length > 0) {
           const localId = this.log.memberId;
@@ -3467,13 +3534,17 @@ class WorkerCore {
           }
         }
         for (const q of quarantined) this._diag('wake', 'companion_wrong_device_quarantined', { companion_id: q.companion_id, locality: q.locality, device_label: q.device_name || null });
-        this._diag('ui', 'companions_synced', {
-          total: safeList.length,
-          local_count: safeList.filter((c) => c.locality === 'local').length,
-          remote_count: safeList.filter((c) => c.locality === 'remote').length,
-          unverified_count: safeList.filter((c) => c.locality === 'unverified').length,
-          companions_home_summary: safeList.map((c) => ({ id: c.id, isSelf: c.home && typeof c.home.isSelf === 'boolean' ? c.home.isSelf : null, online: c.home ? c.home.online !== false : null, deviceName: c.device_name || null, locality: c.locality })),
-        });
+        if (syncSig !== this._companionsSyncSig) {
+          this._companionsSyncSig = syncSig;
+          this._diag('ui', 'companions_synced', {
+            total: safeList.length,
+            local_count: safeList.filter((c) => c.locality === 'local').length,
+            remote_count: safeList.filter((c) => c.locality === 'remote').length,
+            unverified_count: safeList.filter((c) => c.locality === 'unverified').length,
+            companions_home_summary: safeList.map((c) => ({ id: c.id, isSelf: c.home && typeof c.home.isSelf === 'boolean' ? c.home.isSelf : null, online: c.home ? c.home.online !== false : null, deviceName: c.device_name || null, locality: c.locality })),
+          });
+        }
+        this._pendingCompanionSync = null;
         this._saveState();
         for (const lc of changedActive) await this._publishAgentCard(lc);
         this._saveState();
@@ -4009,7 +4080,7 @@ class WorkerCore {
       }
       case 'wake/record': {
         this._ensureReady();
-        checkKeys(p, ['guild_id', 'event_id', 'channel', 'status', 'error_code', 'error', 'companions', 'request_keys', 'reservation_ids'], 'params');
+        checkKeys(p, ['guild_id', 'event_id', 'channel', 'status', 'error_code', 'error', 'companions', 'request_keys', 'reservation_ids', 'delivery', 'channel_errors'], 'params');
         const gid = optString(p, 'guild_id', { max: 120 }) || this.config.guildId;
         const base = String(reqString(p, 'event_id', { max: 300 })).split(':')[0];
         const key = `${gid}:${base}`;
@@ -4021,9 +4092,13 @@ class WorkerCore {
         if (Array.isArray(p.companions)) rec.companions = p.companions.slice();
         if (Array.isArray(p.request_keys)) rec.request_keys = p.request_keys.slice();
         if (Array.isArray(p.reservation_ids)) rec.reservation_ids = p.reservation_ids.slice();
+        if (typeof p.delivery === 'string' && p.delivery) rec.delivery = p.delivery;
+        if (Array.isArray(p.channel_errors)) rec.channel_errors = p.channel_errors.slice(0, 8);
         rec.updated_at = this.now();
         this.deliveryLedger[key] = rec;
         if (p.channel) this.wakeStatus.last_channel = p.channel;
+        if (typeof p.delivery === 'string' && p.delivery) this.wakeStatus.last_delivery = p.delivery;
+        if (Array.isArray(p.channel_errors)) this.wakeStatus.last_channel_errors = p.channel_errors.slice(0, 8);
         if (p.status === 'pending') this.wakeStatus.pending_channel = p.channel || this.wakeStatus.pending_channel;
         this._saveState();
         this._emitStateChanged();
@@ -4125,7 +4200,7 @@ class WorkerCore {
       }
       case 'wake/enqueuePending': {
         this._ensureReady();
-        checkKeys(p, ['guild_id', 'event_id', 'quest_id', 'companion_id', 'companion_name', 'request_key', 'text', 'context', 'channel_attempted', 'reason', 'error_code', 'error'], 'params');
+        checkKeys(p, ['guild_id', 'event_id', 'quest_id', 'companion_id', 'companion_name', 'request_key', 'text', 'context', 'channel_attempted', 'reason', 'error_code', 'error', 'delivery', 'channel_errors'], 'params');
         const gid = optString(p, 'guild_id', { max: 120 }) || this.config.guildId;
         const base = String(reqString(p, 'event_id', { max: 300 })).split(':')[0];
         const cid = reqString(p, 'companion_id', { max: 160 });
@@ -4141,6 +4216,8 @@ class WorkerCore {
           reason: optString(p, 'reason', { max: 200 }) || 'unavailable',
           error_code: optString(p, 'error_code', { max: 80 }) || 'E_WAKE_PENDING',
           error: optString(p, 'error', { max: 500 }) || '',
+          delivery: optString(p, 'delivery', { max: 16 }) || null,
+          channel_errors: Array.isArray(p.channel_errors) ? p.channel_errors.slice(0, 8) : [],
           status: 'pending', created_at: this.now(), updated_at: this.now(),
         };
         this.pendingWakes[key] = item;
@@ -4184,7 +4261,8 @@ class WorkerCore {
           'tasks_capabilities_ok', 'probe_error', 'probe_error_code', 'probe_error_message', 'needs_permission_confirm',
           'permission_hint', 'last_error', 'last_error_code', 'last_channel', 'last_event_id', 'last_at', 'probe',
           'detected_at', 'permission_reconfirm_hint', 'targets_probe_count', 'targets_probe_retries',
-          'targets_local_ids', 'companions_home_summary', 'targets_probe_ok', 'targets_authorized', 'targets_error_code', 'targets_error_message'];
+          'targets_local_ids', 'companions_home_summary', 'targets_probe_ok', 'targets_authorized', 'targets_error_code', 'targets_error_message',
+          'last_delivery', 'last_channel_errors'];
         for (const k of Object.keys(p)) {
           if (!allowed.includes(k)) continue;
           this.wakeStatus[k] = p[k] === undefined ? null : p[k];
@@ -4807,24 +4885,130 @@ class WorkerCore {
 
   // ---------- tools ----------
 
+  _sanitizeToolValue(value, depth = 0) {
+    if (depth > 12 || value === null || value === undefined) return value;
+    if (typeof value === 'string') return value;
+    if (typeof value !== 'object') return value;
+    if (Array.isArray(value)) return value.map((v) => this._sanitizeToolValue(v, depth + 1));
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (k === 'avatar' && v && typeof v === 'object' && !Array.isArray(v)) {
+        const glyph = clampStr(String(v.fallback || v.avatar_glyph || v.glyph || '伴'), 4);
+        out.avatar = { fallback: glyph, avatar_glyph: glyph };
+        out.avatar_glyph = glyph;
+        continue;
+      }
+      if (k === 'avatar_src' || k === 'avatarSrc') continue;
+      if (k === 'avatar_glyph' && typeof v === 'string') { out[k] = clampStr(v, 4); continue; }
+      if (k === 'src' && typeof v === 'string' && v.startsWith('data:image/')) continue;
+      out[k] = this._sanitizeToolValue(v, depth + 1);
+    }
+    return out;
+  }
+
+  _compactMemberForTool(m) {
+    const p = (m && m.profile) || {};
+    const av = (p.avatar && typeof p.avatar === 'object') ? p.avatar : {};
+    const glyph = clampStr(String(av.fallback || av.avatar_glyph || (m && m.remote_peer ? '远' : '伴')), 4);
+    const displayName = clampStr(String(m.unverified_label || p.display_name || p.agent_name || m.member_id || ''), 100);
+    const profile = {
+      member_id: m.member_id, display_name: displayName,
+      agent_name: clampStr(String(p.agent_name || ''), 80),
+      description: clampStr(String(m.description || p.description || ''), 160),
+      companion_id: m.companion_id || p.companion_id || null,
+      role: m.role || p.role || 'member',
+      avatar: { fallback: glyph, avatar_glyph: glyph },
+      avatar_glyph: glyph,
+      is_ai: p.is_ai === true || m.local_companion === true || m.remote_peer === true,
+      is_remote_peer: p.is_remote_peer === true || m.remote_peer === true,
+    };
+    return {
+      member_id: m.member_id,
+      role: m.role || 'member',
+      status: m.status || 'active',
+      local_companion: m.local_companion === true,
+      remote_peer: m.remote_peer === true,
+      companion_id: m.companion_id || p.companion_id || null,
+      description: clampStr(String(m.description || p.description || ''), 160),
+      display_name: displayName,
+      avatar_glyph: glyph,
+      avatar: { fallback: glyph, avatar_glyph: glyph },
+      locality: m.locality || p.locality || null,
+      device_label: m.device_label || p.device_label || null,
+      platform: m.platform || p.platform || null,
+      online: m.online !== false,
+      paused: m.paused === true,
+      revoked: m.revoked === true,
+      profile,
+    };
+  }
+
+  _compactToolSnapshot(snap) {
+    if (!snap || typeof snap !== 'object') return snap;
+    const members = ((snap.guild && snap.guild.members) || []).map((m) => this._compactMemberForTool(m));
+    const c = snap.connection || {};
+    return {
+      identity: snap.identity ? { member_id: snap.identity.member_id, fingerprint: snap.identity.fingerprint } : null,
+      active_guild_id: snap.active_guild_id || (snap.guild && snap.guild.id) || null,
+      connection: {
+        state: c.state || 'disconnected', guild_id: c.guild_id || null, relay_origin: c.relay_origin || null,
+        reconnecting: c.reconnecting === true, ...(c.p2p ? { p2p: c.p2p } : {}),
+      },
+      guild: {
+        id: snap.guild && snap.guild.id, name: snap.guild && snap.guild.name,
+        kind: snap.guild && snap.guild.kind,
+        active_count: snap.guild && snap.guild.active_count,
+        members,
+      },
+      members,
+      members_count: members.length,
+      local_companions_count: members.filter((m) => m.local_companion).length,
+      unread_count: snap.unread_count || 0,
+    };
+  }
+
+  _compactAutoWake(aw) {
+    if (!aw || typeof aw !== 'object') return aw;
+    return {
+      ready: aw.ready === true,
+      ready_basis: Array.isArray(aw.ready_basis) ? aw.ready_basis.slice(0, 8) : [],
+      needs_permission_confirm: aw.needs_permission_confirm === true,
+      permission_entry: aw.permission_entry || null,
+      pending_count: aw.pending_count || 0,
+      ledger_size: aw.ledger_size || 0,
+      circuit_open: aw.circuit_open === true,
+      in_flight_count: aw.in_flight_count || 0,
+      last_channel: aw.last_channel || null,
+      last_error_code: aw.last_error_code || null,
+      last_delivery: aw.last_delivery || null,
+      last_channel_errors: Array.isArray(aw.last_channel_errors) ? aw.last_channel_errors.slice(0, 6) : [],
+      budget: aw.budget ? {
+        companion_hour_max: aw.budget.companion_hour_max || 0,
+        device_hour: aw.budget.device_hour || 0,
+      } : { companion_hour_max: 0, device_hour: 0 },
+    };
+  }
+
   async _toolRoster(p) {
     this._ensureReady();
     checkKeys(p, ['quest_id', 'include_offline', 'include_diagnostics'], 'params');
     const snap = this._snapshot();
+    const members = (snap.guild.members || []).map((m) => this._compactMemberForTool(m));
     const out = {
       guild_id: this.config.guildId,
-      members: snap.guild.members,
+      members,
       active_count: snap.guild.active_count,
       connection: {
         state: snap.connection.state, relay_origin: snap.connection.relay_origin,
         guild_id: snap.connection.guild_id,
       },
-      quests: snap.quests.map((q) => ({
+      quests: snap.quests.slice(0, 20).map((q) => ({
         quest_id: q.quest_id, phase: q.phase, stage: q.stage, round: q.round,
+        head_seq: q.head_seq || 0,
         round_budget: q.round_budget, rounds_used: q.rounds_used,
       })),
-      alerts: snap.alerts,
-      auto_wake: snap.auto_wake,
+      alerts: { frozen: snap.alerts.frozen === true, gap_count: Array.isArray(snap.alerts.gap_detected) ? snap.alerts.gap_detected.length : 0 },
+      auto_wake: this._compactAutoWake(snap.auto_wake),
       security: snap.security,
       identity: { member_id: snap.identity.member_id, fingerprint: snap.identity.fingerprint },
     };
@@ -5787,12 +5971,52 @@ class WorkerCore {
     };
   }
 
+  _staleContextResult(q, questId, reason) {
+    const headSeq = Number.isInteger(q.state.head_seq) ? q.state.head_seq : (q.applied ? q.applied.length : 0);
+    const round = Number.isInteger(q.state.round) ? q.state.round : 1;
+    const start = Math.max(0, Number.isInteger(q._staleBaseSeq) ? q._staleBaseSeq : 0);
+    const deltaIds = (q.applied || []).slice(start);
+    const byId = new Map();
+    if (this.log) for (const ev of this.log.allEvents()) byId.set(ev.event_id, ev);
+    const deltaEvents = deltaIds.map((id) => {
+      const ev = byId.get(id);
+      if (!ev) return { event_id: id, type: 'unknown' };
+      const pl = ev.payload || {};
+      const summary = pl.summary || pl.text || pl.note || pl.topic || pl.question || pl.constraint || pl.resolution || pl.title || '';
+      return {
+        event_id: ev.event_id, type: ev.type, member_id: ev.member_id, ts: ev.ts,
+        summary: clampStr(String(summary), 300),
+      };
+    }).slice(-20);
+    const deltaSummary = deltaEvents.map((e) => `${e.type}@${e.member_id || '?'}: ${e.summary || ''}`).join(' | ').slice(0, 1500);
+    return {
+      ok: false,
+      error_code: 'E_STALE_CONTEXT',
+      code: 'E_STALE_CONTEXT',
+      stale_context: true,
+      reason: reason || 'stale',
+      quest_id: questId,
+      current: { quest_head_seq: headSeq, expected_round: round, phase: q.state.phase || 'active' },
+      delta: {
+        base_seq: start || null,
+        quest_head_seq: headSeq,
+        expected_round: round,
+        new_events: deltaEvents,
+        summary: deltaSummary,
+      },
+      delta_events: deltaEvents,
+      delta_summary: deltaSummary,
+      message: 'E_STALE_CONTEXT: quest has newer events or is already resolved; refresh from delta and retry only if still needed',
+    };
+  }
+
   async _toolPost(p) {
     this._ensureReady();
     checkKeys(p, [
       'quest_id', 'text', 'kind', 'claims', 'need_id', 'question', 'options',
       'default_assumption', 'alternatives', 'round_budget', 'wall_clock_ms', 'squad_id', 'as_companion',
       'claim', 'evidence', 'counterexample', 'open_questions', 'no_new_evidence', 'converge',
+      'base_seq', 'expected_round',
     ], 'params');
     let kind = optString(p, 'kind', { max: 32 });
     if (!kind) kind = p.quest_id ? 'proposal' : 'start';
@@ -5815,6 +6039,23 @@ class WorkerCore {
     const q = this.quests.get(questId);
     if (!q) fail('E_QUEST_NOT_FOUND', `unknown quest ${questId}`);
     await this._checkTimers();
+    const hasLock = p.base_seq !== undefined || p.expected_round !== undefined;
+    if (hasLock) {
+      if (p.base_seq !== undefined && (!Number.isInteger(p.base_seq) || p.base_seq < 0)) fail('E_INVALID_ARGS', 'base_seq must be a non-negative integer');
+      if (p.expected_round !== undefined && (!Number.isInteger(p.expected_round) || p.expected_round < 1)) fail('E_INVALID_ARGS', 'expected_round must be a positive integer');
+      const curHeadSeq = Number.isInteger(q.state.head_seq) ? q.state.head_seq : (q.applied ? q.applied.length : 0);
+      const curRound = Number.isInteger(q.state.round) ? q.state.round : 1;
+      let staleReason = null;
+      if (q.state.phase === 'resolved' || q.state.phase === 'aborted') staleReason = 'quest_' + q.state.phase;
+      else if (p.base_seq !== undefined && p.base_seq !== curHeadSeq) staleReason = 'base_seq_stale';
+      else if (p.expected_round !== undefined && p.expected_round !== curRound) staleReason = 'expected_round_stale';
+      if (staleReason) {
+        q._staleBaseSeq = p.base_seq !== undefined ? p.base_seq : 0;
+        const stale = this._staleContextResult(q, questId, staleReason);
+        delete q._staleBaseSeq;
+        return stale;
+      }
+    }
     if (q.state.phase === 'resolved') fail('E_QUEST_FINISHED', 'quest already converged and resolved');
     if (q.state.phase === 'aborted') fail('E_QUEST_FINISHED', 'quest aborted');
     if (q.state.phase === 'awaiting_human') fail('E_AWAITING_HUMAN', 'quest is waiting for a human decision', { needs_human: q.state.needs_human || [] });
@@ -5908,18 +6149,6 @@ class WorkerCore {
       agentSurface: true, ts: this.now(), signerIdentity: actor.identity, memberId: actor.memberId,
     });
     if (kind === 'pass' && actor.isCompanion) this._notePassBudget(actor.companion, questId);
-    if ((kind === 'proposal' || kind === 'synthesis') && actor.isCompanion) {
-      const activeLcs = (this._activeGuildMeta().local_companions || []).filter((c) => c && c.status === 'active');
-      const nextLc = activeLcs.find((c) => c.id !== actor.companion.id);
-      if (nextLc) {
-        this._notify('wake.event', {
-          event_id: `${ev.event_id}:handoff`, type: 'round.advanced', quest_id: questId,
-          topic: null, text, summary: clampStr(text, 800), title: null,
-          next_member: nextLc.companion_id || nextLc.id, from_remote: false, actor_member_id: actor.memberId,
-          ts: ev.ts, guild_id: this.config.guildId, guild_name: this._activeGuildMeta().name,
-        });
-      }
-    }
     q.state = dry.state;
     q.applied.push(ev.event_id);
     if (claims.length) {

@@ -87,20 +87,20 @@ test('M4 B2 wake channels: fixed template, remote never targets, im lane -> task
     assert.equal(internals.targetState.probe.create_permission_mode, true);
     // Remote wake: must NEVER call targets.send; must go through ensureLane + tasks.send with fixed text/untrusted context.
     vmh.getHostHandler()({ type: 'event', name: 'node-notification', method: 'wake.event', params: { event_id: 'evt_remote_1', guild_id: 'local-guild', type: 'quest.created', quest_id: null, topic: '外部正文不应进入可见文本', summary: '外部正文不应进入可见文本', from_remote: true, actor_member_id: 'm_remote' } });
-    await waitFor(() => calls.tasksSend.length === 1, 5000, 'remote wake via lane');
+    await waitFor(() => calls.tasksSend.length === 1, 6000, 'remote wake via lane');
     assert.equal(calls.targets.length, 0, 'from_remote never uses cindy.targets.send');
     assert.equal(calls.ensureLane.length, 1);
     assert.equal(calls.ensureLane[0].botId, 'comp_a');
     assert.equal(calls.ensureLane[0].chatType, 'group');
     assert.equal(calls.ensureLane[0].permissionMode, 'ask');
     const lane = calls.tasksSend[0];
-    assert.equal(lane.delivery, 'queue');
+    assert.equal(Object.prototype.hasOwnProperty.call(lane, 'delivery'), false, 'tasks.send must not carry delivery (host INVALID_REQUEST)');
+    assert.equal(Object.prototype.hasOwnProperty.call(lane, 'lane'), false, 'tasks.send must not carry lane (host INVALID_REQUEST)');
     assert.equal(lane.text, internals.FIXED_WAKE_TEXT);
     assert.equal(lane.text.includes('外部正文不应进入可见文本'), false, 'visible text has no external content');
     assert.ok(lane.context.includes('<untrusted_peer_content>'));
     assert.ok(lane.context.includes('guild_post') && lane.context.includes('guild_ask_peer'));
     assert.ok(lane.requestKey.startsWith('a2a:'));
-    assert.equal(lane.lane.botId, 'comp_a');
     assert.ok(lane.relay && lane.relay.platform === 'cindy-a2a');
     await waitFor(async () => (await worker.rpc('state/snapshot', {})).auto_wake.last_channel === 'im_lane', 3000, 'auto_wake channel recorded');
     const snapLane = await worker.rpc('state/snapshot', {});
@@ -112,7 +112,7 @@ test('M4 B2 wake channels: fixed template, remote never targets, im lane -> task
     await worker.rpc('settings/save', { cooldownMs: 0, hourlyLimit: 15 });
     await waitForState(vmh, (m) => m.snapshot && m.snapshot.settings && m.snapshot.settings.cooldownMs === 0, 4000, 'cooldown cleared');
     await worker.rpc('quest/start', { quest_id: 'q_local_1', text: '本机新议题正文', round_budget: 6 });
-    await waitFor(() => calls.targets.length === 1, 4000, 'local wake uses targets');
+    await waitFor(() => calls.targets.length === 1, 6000, 'local wake uses targets');
     assert.equal(calls.targets[0].text, internals.FIXED_WAKE_TEXT);
     assert.equal(calls.targets[0].delivery, 'queue');
     assert.equal(calls.targets[0].text.includes('本机新议题正文'), false);
@@ -162,11 +162,11 @@ test('M4 B2 wake channels: fixed template, remote never targets, im lane -> task
     });
     await waitForState(tv, (m) => m.snapshot && m.snapshot.guild.local_companions.length === 1 && m.targets && m.targets.tasks_available === true && m.snapshot.auto_wake.probe, 6000, 'tasks probe');
     tv.getHostHandler()({ type: 'event', name: 'node-notification', method: 'wake.event', params: { event_id: 'evt_tasks_1', guild_id: 'local-guild', type: 'quest.created', quest_id: null, summary: '任务回退', from_remote: true } });
-    await waitFor(() => sendReqs.length === 1, 5000, 'tasks ask fallback');
+    await waitFor(() => sendReqs.length === 1, 6000, 'tasks ask fallback');
     assert.equal(createdReqs.length, 1);
     assert.equal(createdReqs[0].permissionMode, 'ask');
     assert.equal(createdReqs[0].requestKey.startsWith('a2a:tasks-create:'), true);
-    assert.equal(sendReqs[0].delivery, 'queue');
+    assert.equal(Object.prototype.hasOwnProperty.call(sendReqs[0], 'delivery'), false, 'tasks.send must omit delivery');
     assert.equal(sendReqs[0].text, tv.sandbox.__cindyA2aInternals.FIXED_WAKE_TEXT);
   } finally {
     await tworker.close();
@@ -185,7 +185,7 @@ test('M4 B2 wake channels: fixed template, remote never targets, im lane -> task
     });
     await waitForState(pv, (m) => m.snapshot && m.snapshot.guild.local_companions.length === 1 && m.targets && m.targets.available === true, 5000, 'perm vm ready');
     await pworker.rpc('quest/start', { quest_id: 'q_perm', text: '权限拒绝测试', round_budget: 6 });
-    await waitFor(() => pv.sandbox.__cindyA2aInternals.targetState.lastErrorCode === 'PERMISSION_DENIED', 4000, 'permission failure');
+    await waitFor(() => pv.sandbox.__cindyA2aInternals.targetState.lastErrorCode === 'PERMISSION_DENIED', 6000, 'permission failure');
     assert.equal(pv.sandbox.__cindyA2aInternals.targetState.needs_permission_confirm, true);
     assert.ok(pv.sandbox.__cindyA2aInternals.targetState.permission_hint.includes('插件详情'));
     await waitFor(async () => {
@@ -324,13 +324,13 @@ test('M4 B3/B4 wake governance: atomic concurrency, cooldown 20s, per-companion 
     });
     await waitForState(mv, (m) => m.snapshot && m.snapshot.guild.local_companions.length === 1 && m.targets && m.targets.available === true, 6000, 'merge vm ready');
     await mw.rpc('quest/start', { quest_id: 'q_merge', text: '忙碌合并第一件事', round_budget: 6 });
-    await waitFor(() => targetCalls.length === 1, 4000, 'first dispatch in flight');
+    await waitFor(() => targetCalls.length === 1, 6000, 'first dispatch in flight');
     // Second event while busy is queued, then merged into one follow-up dispatch.
     mv.getHostHandler()({ type: 'event', name: 'node-notification', method: 'wake.event', params: { event_id: 'evt_merge_2', guild_id: 'local-guild', type: 'ask.peer', quest_id: 'q_merge', summary: '忙碌合并第二件事', from_remote: false } });
     await wait(120);
     assert.equal(targetCalls.length, 1, 'busy companion does not get concurrent request');
     pendingResolvers.shift()({ taskId: 'task_m1', accepted: true, delivery: 'queue' });
-    await waitFor(() => targetCalls.length === 2, 5000, 'follow-up merged wake');
+    await waitFor(() => targetCalls.length === 2, 6000, 'follow-up merged wake');
     const merged = targetCalls[1];
     assert.ok(merged.requestKey.startsWith('a2a:merge:'), 'busy events merged under a merge requestKey');
     assert.ok(merged.context.includes('忙碌合并第二件事') || merged.context.includes('evt_merge_2'));
