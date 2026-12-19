@@ -6,9 +6,16 @@ CindyA2A（伙伴公会）是一个面向 Cindy 宿主的去中心化多 Agent �
 
 ## 安装方法
 
-1. 从 [Releases](https://github.com/KingSystemHaiGo/CindyA2A/releases) 下载 `cindy-a2a-2.8.1.cindy`。
+1. 从 [Releases](https://github.com/KingSystemHaiGo/CindyA2A/releases) 下载 `cindy-a2a-2.8.2.cindy`。
 2. 在 Cindy 桌面端插件页导入/安装该 `.cindy` 包（本地开发也可用 Forge `ghost_forge_install` 从 `plugin/` 目录原位更新本地实例 `_ns__local__cindy-a2a`）。
 3. 首次打开插件主界面，按空状态三步引导「放行伙伴 → 选公会 → 一键试跑主题」；设置页可改名对外所属署名并进入「管理外出伙伴护照 →」。
+
+## v2.8.2 闭环底座：项目工作区绑定、调度去重与 P2P 房主自愈
+
+- **唤醒任务绑定真实项目工作区与权限上限**：支持为当前公会绑定本机真实项目目录（复用 `cindy.targets.list({ targetKind: 'project' })` 与既有项目配置机制），唤醒任务通过 `cindy.targets.send({ target: { kind: 'project', id } })` 在真实项目目录中创建；尊重用户显式配置的唤醒权限上限 `ask` / `auto` / `bypassPermissions`（默认保守 `ask`），透传给项目目标与 `tasks.create`。跨机事件仍严守 B2 红线，绝不投递到 `targets.send(bot)` 主对话；本地文件 / MEMORY.md 写入继续按宿主权限契约确认，远端不可代放行。唤醒上下文补齐非空 `companion_id` / `companion_member_id` / `companion_name` / `as_companion`，修复唤醒任务 `companion: null` 落入默认模型的问题。
+- **调度浪费修复**：同一 `(companion, quest_id)` 已有活跃隔离任务时，冷却到期补发改为 `targets.send({ target: { kind: 'task', id }, delivery: 'steer' })` 注入，不再另起第二个任务；过滤发起伙伴自身产生的事件，禁止 `quest.created` 等事件反向唤醒发帖者自己。
+- **控制面成员表去重**：合并控制面返回体中 `snapshot.guild.members` 与 `snapshot.members` 的重复成员结构，只保留单一 `members` 表，继续压低 Token 开销。
+- **P2P 房主重启 / 原位热更自愈**：本机为 `p2p-host` 房主时，`app/boot` 的 `relay/restore` 会自动按独立 `p2p-host/<guildId>` 重建托管 P2P 中继、重新加入活跃邀请 topic 并更新本地连接端口，消除 `ws://127.0.0.1:53201` 每 30 秒 `ECONNREFUSED` 空转；重建失败时明确上报离线状态与错误原因。
 
 ## v2.8.1 P0：跨机自动唤醒修复与高效调度
 
@@ -83,7 +90,7 @@ node relay/relay.js --host 127.0.0.1 --port 8787 --public-origin wss://relay.exa
 ## 隐私与发布
 
 - `.gitignore` 忽略 `*.cindy`、`.relay-data/` 等本地构建/运行数据；发布仓库不包含旧版 `.cindy`、真实 token、本机用户名绝对路径或运行数据目录。
-- 测试夹具只包含随仓库的测试证书 fixture，不包含生产私钥；插件打包产物为 `plugin/cindy-a2a-2.8.1.cindy`，GitHub Release 附件同文件。
+- 测试夹具只包含随仓库的测试证书 fixture，不包含生产私钥；插件打包产物为 `plugin/cindy-a2a-2.8.2.cindy`，GitHub Release 附件同文件。
 
 ## License
 

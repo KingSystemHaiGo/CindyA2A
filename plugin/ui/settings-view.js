@@ -6,6 +6,7 @@
   var lastMsg = null;
   var currentProfile = {};
   var lastSavedSettings = '';
+  var projectTargets = [];
   var T = (window.GuildText && window.GuildText[(window.GuildUI && window.GuildUI.isZh && window.GuildUI.isZh()) ? 'zh' : 'en']) || {};
   var U = window.GuildUI;
 
@@ -54,6 +55,10 @@
       'label-invite-desc': T.inviteConfirmHint,
       'label-autowake': T.settingsAutoWake,
       'label-autowake-desc': T.settingsAutoWakeReady,
+      'label-wake-project': T.settingsWakeProject || '唤醒任务绑定项目目录',
+      'label-wake-project-desc': T.settingsWakeProjectDesc || '',
+      'label-wake-permission': T.settingsWakePermission || '唤醒任务权限上限',
+      'label-wake-permission-desc': T.settingsWakePermissionDesc || '',
       'settings-tech-summary-label': T.techDetails,
       'settings-invite-parse-btn': T.identifyInvite,
       'settings-invite-join-btn': T.inviteJoinNow,
@@ -165,10 +170,14 @@
     document.querySelectorAll('#settings-memory-guilds input[type="checkbox"]:checked').forEach(function (n) { confirmGuilds.push(n.value); });
     var confirmSources = [];
     document.querySelectorAll('#settings-memory-sources input[type="checkbox"]:checked').forEach(function (n) { confirmSources.push(n.value); });
+    var wakePerm = $('settings-wake-permission');
+    var wakePermissionMode = (wakePerm && wakePerm.value) || 'ask';
+    if (['ask', 'auto', 'bypassPermissions'].indexOf(wakePermissionMode) < 0) wakePermissionMode = 'ask';
     return {
       hourlyLimit: hourly,
       cooldownMs: cooldown * 1000,
       wallClockMs: wall * 60000,
+      wakePermissionMode: wakePermissionMode,
       readOnlyWhitelist: ($('settings-whitelist') ? $('settings-whitelist').value : '').split('\n').map(function (x) { return x.trim(); }).filter(Boolean),
       bannedWords: ($('settings-banned') ? $('settings-banned').value : '').split('\n').map(function (x) { return x.trim(); }).filter(Boolean),
       memoryConfirm: {
@@ -227,6 +236,31 @@
     }
   }
 
+  function renderWakeProjectSelect(snap) {
+    var sel = $('settings-wake-project');
+    if (!sel) return;
+    var current = snap && snap.guild && snap.guild.project_target && snap.guild.project_target.kind === 'project' ? snap.guild.project_target : null;
+    var items = (projectTargets || []).slice();
+    if (current && !items.some(function (x) { return x.id === current.id; })) {
+      items.unshift({ kind: 'project', id: current.id, label: current.label || current.id });
+    }
+    if (document.activeElement !== sel) {
+      clear(sel);
+      sel.appendChild(el('option', { value: '', text: T.settingsWakeProjectNone || '不绑定（默认）' }));
+      items.forEach(function (it) {
+        var opt = el('option', { value: it.id, text: it.label || it.id });
+        opt.setAttribute('data-label', it.label || it.id);
+        sel.appendChild(opt);
+      });
+      sel.value = current ? current.id : '';
+    }
+  }
+  function loadProjectTargets() {
+    U.request('wake/projects', {}).then(function (res) {
+      projectTargets = (res && Array.isArray(res.projects)) ? res.projects : [];
+      if (lastMsg && lastMsg.snapshot) renderWakeProjectSelect(lastMsg.snapshot);
+    }).catch(function () { /* project list is best-effort */ });
+  }
   function render(msg) {
     if (!msg || !msg.snapshot) return;
     lastMsg = msg;
@@ -256,12 +290,16 @@
       setVal('settings-wall-clock', Math.round((s.wallClockMs || 1800000) / 60000));
       setVal('settings-whitelist', (s.readOnlyWhitelist || []).join('\n'));
       setVal('settings-banned', (s.bannedWords || []).join('\n'));
+      var permSel = $('settings-wake-permission');
+      if (permSel && document.activeElement !== permSel) permSel.value = (s.wakePermissionMode && ['ask', 'auto', 'bypassPermissions'].indexOf(s.wakePermissionMode) >= 0) ? s.wakePermissionMode : 'ask';
+      renderWakeProjectSelect(snap);
       renderMemoryConfirmScope(snap, s);
       if (!lastSavedSettings) {
         lastSavedSettings = JSON.stringify({
           hourlyLimit: s.hourlyLimit || 15,
           cooldownMs: s.cooldownMs || 20000,
           wallClockMs: s.wallClockMs || 1800000,
+          wakePermissionMode: s.wakePermissionMode || 'ask',
           readOnlyWhitelist: s.readOnlyWhitelist || [],
           bannedWords: s.bannedWords || [],
           memoryConfirm: s.memoryConfirm || { enabled: false, guilds: [], sources: [] }
@@ -376,6 +414,20 @@
       n.addEventListener('blur', autoSaveSettings);
       if (id === 'settings-hourly' || id === 'settings-cooldown' || id === 'settings-wall-clock') n.addEventListener('input', function () { /* value applied on blur/change */ });
     });
+    var permSel = $('settings-wake-permission');
+    if (permSel) permSel.addEventListener('change', autoSaveSettings);
+    var projSel = $('settings-wake-project');
+    if (projSel) projSel.addEventListener('change', function () {
+      var id = projSel.value || '';
+      if (!id) {
+        U.request('guild/setProjectTarget', { project: null }).then(function () { U.showToast(T.settingsSaved || T.saved || 'Saved'); }).catch(function (e) { U.showToast((e && e.message) || T.actionFailed || 'Failed'); });
+        return;
+      }
+      var chosen = null;
+      for (var i = 0; i < projectTargets.length; i++) if (projectTargets[i].id === id) { chosen = projectTargets[i]; break; }
+      U.request('guild/setProjectTarget', { project: { kind: 'project', id: id, label: (chosen && chosen.label) || id } }).then(function () { U.showToast(T.settingsSaved || T.saved || 'Saved'); }).catch(function (e) { U.showToast((e && e.message) || T.actionFailed || 'Failed'); });
+    });
+    loadProjectTargets();
     var memConfirm = $('settings-memory-confirm');
     if (memConfirm) {
       memConfirm.addEventListener('change', function () {

@@ -144,6 +144,7 @@ const DEFAULT_CONFIG = {
   cooldownMs: 20000,
   wakeDebounceMs: 3000,
   wakeDebounceMaxMs: 12000,
+  wakePermissionMode: 'ask',
   readOnlyWhitelist: [],
   partners: [],
   relay: null,
@@ -475,6 +476,7 @@ class WorkerCore {
     this._reconnectAttempts = 0;
     this._reconnectNextAt = null;
     this._lastReconnectError = null;
+    this._p2pHostOffline = null;
     this.companions = [];
     this._companionsSyncSig = null;
     this._pendingCompanionSync = null;
@@ -565,7 +567,7 @@ class WorkerCore {
   }
 
   _diagExport(limit = 50) {
-    let version = '2.8.1';
+    let version = '2.8.2';
     try { version = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'ghost.json'), 'utf8')).version || version; } catch { /* keep fallback */ }
     const conn = this.engine ? (this.engine.connected ? 'connected' : (this.transport?.state || 'disconnected')) : 'disconnected';
     const reconnecting = !!this._reconnectTimer || (this._reconnectAttempts > 0 && conn !== 'connected' && !!this.config.relay);
@@ -595,7 +597,11 @@ class WorkerCore {
               waiting: (reconnecting ? 'reconnecting' : conn) !== 'connected',
               message: (reconnecting ? 'reconnecting' : conn) !== 'connected' ? this._p2pWaitingMessage() : null,
             },
-          } : {}),
+          } : ((this.config.relay && this.config.relay.mode === 'p2p-host') ? {
+            p2p: this.p2pHost
+              ? { enabled: true, role: 'host', waiting: false, message: null, state: this.p2pHost.state || 'listening' }
+              : { enabled: false, role: 'host', waiting: true, offline: true, state: 'offline', message: (this._p2pHostOffline && this._p2pHostOffline.message) || 'P2P 房主中继离线' },
+          } : {})),
           validation_errors: this.validationErrors.slice(-10).map((e) => ({ code: e.code, at: e.at })),
         },
         stats: { ...this.diagStats },
@@ -659,6 +665,10 @@ class WorkerCore {
         } else g.agent_cards = {};
       }
       if (!Array.isArray(g.pending_cards)) g.pending_cards = [];
+      if (g.project_target && (typeof g.project_target !== 'object' || g.project_target.kind !== 'project' || typeof g.project_target.id !== 'string' || !g.project_target.id)) {
+        g.project_target = null;
+      }
+      if (g.project_target === undefined) g.project_target = null;
     }
     return this.guilds[activeId];
   }
@@ -1928,6 +1938,61 @@ class WorkerCore {
     if (host) { try { await host.stop(); } catch { /* ignore */ } }
   }
 
+  async _ensureP2PHostForRestore(rl) {
+    const guildId = rl && rl.guildId;
+    if (!guildId) return { ok: false, code: 'E_P2P_HOST_OFFLINE', message: 'P2P host guild id missing' };
+    if (this.p2pHost && this.p2pHost.relay) {
+      const origin = this.p2pHost.wsOrigin || null;
+      if (origin && rl.origin !== origin) { rl.origin = origin; this._saveState(); }
+      this._p2pHostOffline = null;
+      return { ok: true, rebuilt: false, origin };
+    }
+    try {
+      this._loadLocalIdentity();
+      if (!this.log) this._initLogFromState();
+    } catch { /* fall through to identity check */ }
+    if (!this.identity) return { ok: false, code: 'E_P2P_HOST_IDENTITY', message: '本机公会身份未就绪，无法重建 P2P 房主中继' };
+    const prevOrigin = rl.origin || null;
+    let host = null;
+    try {
+      host = new P2PHost({
+        identity: this.identity,
+        guildId,
+        dataDir: path.join(this.dataDir, 'p2p-host', guildId),
+        createSwarm: this._createSwarm || undefined,
+        isKnownMember: (memberId, pubkey) => !!(this.log && this.log.pubkeys.get(memberId) === pubkey),
+        onState: () => { try { this._emitStateChanged(); } catch { /* ignore */ } },
+      });
+      await host.start();
+      this.p2pHost = host;
+      rl.origin = host.wsOrigin;
+      this._p2pHostOffline = null;
+      // Re-announce active invite topics so existing guests can reconnect after restart/hot reload.
+      let topics = 0;
+      const now = this.now();
+      for (const inv of Object.values(this.invites || {})) {
+        if (!inv || inv.guild_id !== guildId || inv.revoked || !inv.nonce) continue;
+        if (Number.isFinite(inv.expires_at) && inv.expires_at <= now && !inv.used_by) continue;
+        try {
+          await host.joinTopic(deriveP2PTopic(guildId, inv.nonce));
+          topics++;
+        } catch (e) {
+          this._diag('p2p', 'restore_topic_failed', { error_code: (e && e.code) || 'E_P2P_TOPIC' });
+        }
+      }
+      this._saveState();
+      this._diag('relay', 'p2p_host_restored', { origin_changed: prevOrigin !== rl.origin, topics });
+      return { ok: true, rebuilt: true, origin: host.wsOrigin };
+    } catch (e) {
+      if (host) { try { await host.stop(); } catch { /* ignore */ } }
+      const code = (e && e.code) || 'E_P2P_HOST_OFFLINE';
+      const message = (e && e.message) || String(e || 'P2P 房主中继重建失败');
+      this._p2pHostOffline = { code, message, at: this.now() };
+      this._diag('relay', 'p2p_host_restore_failed', { error_code: code });
+      return { ok: false, code, message };
+    }
+  }
+
   _onP2PClientState(state) {
     if (!this.config.relay || !this.config.relay.p2p) return;
     if (state === 'connected') {
@@ -2935,9 +3000,14 @@ class WorkerCore {
     const relayDisplayOrigin = this._relayDisplayOrigin();
     const p2pRelayMode = !!(this.config.relay && this.config.relay.p2p);
     const p2pWaiting = p2pRelayMode && connectionState !== 'connected';
+    const p2pHostConfigured = !!(this.config.relay && this.config.relay.mode === 'p2p-host' && this.config.relay.guildId === this.config.guildId);
     const p2pInfo = p2pRelayMode
       ? { enabled: true, waiting: p2pWaiting, message: p2pWaiting ? this._p2pWaitingMessage() : null }
-      : ((this.config.relay && this.config.relay.mode === 'p2p-host' && this.p2pHost) ? { enabled: true, role: 'host', waiting: false, message: null } : null);
+      : (p2pHostConfigured
+        ? (this.p2pHost
+          ? { enabled: true, role: 'host', waiting: false, message: null, state: this.p2pHost.state || 'listening', origin: this.p2pHost.wsOrigin || null }
+          : { enabled: false, role: 'host', waiting: true, offline: true, state: 'offline', reason: (this._p2pHostOffline && this._p2pHostOffline.code) || 'E_P2P_HOST_OFFLINE', message: (this._p2pHostOffline && this._p2pHostOffline.message) || 'P2P 房主中继离线，等待自动重建' })
+        : null);
     const companionsHomeSummary = (Array.isArray(this.companions) ? this.companions : []).map((c) => ({
       id: c.id, isSelf: c.home && typeof c.home.isSelf === 'boolean' ? c.home.isSelf : null,
       online: c.home ? c.home.online !== false : null,
@@ -2970,6 +3040,7 @@ class WorkerCore {
         name: activeMeta.name,
         kind: activeMeta.kind || 'local',
         squads: (activeMeta.squads || []).map((s) => ({ ...s })),
+        project_target: activeMeta.project_target ? { ...activeMeta.project_target } : null,
         members,
         local_companions: (activeMeta.local_companions || []).map((lc) => ({ ...lc })),
         agent_cards: agentCards,
@@ -2998,7 +3069,8 @@ class WorkerCore {
       settings: {
         bannedWords: this.config.bannedWords, hourlyLimit: this.config.hourlyLimit,
         cooldownMs: this.config.cooldownMs, wakeDebounceMs: this.config.wakeDebounceMs,
-        wakeDebounceMaxMs: this.config.wakeDebounceMaxMs, readOnlyWhitelist: this.config.readOnlyWhitelist,
+        wakeDebounceMaxMs: this.config.wakeDebounceMaxMs, wakePermissionMode: this.config.wakePermissionMode || 'ask',
+        readOnlyWhitelist: this.config.readOnlyWhitelist,
         partners: this.config.partners,
         wallClockMs: this.config.wallClockMs,
         memoryConfirm: this.config.memoryConfirm ? { enabled: !!this.config.memoryConfirm.enabled, guilds: (this.config.memoryConfirm.guilds || []).slice(), sources: (this.config.memoryConfirm.sources || []).slice() } : { enabled: false, guilds: [], sources: [] },
@@ -3114,7 +3186,7 @@ class WorkerCore {
         return { ok: true, quests: [...this.quests.entries()].map(([id, q]) => this._questSummary(id, q)) };
       }
       case 'settings/save': {
-        checkKeys(p, ['bannedWords', 'hourlyLimit', 'cooldownMs', 'wakeDebounceMs', 'wakeDebounceMaxMs', 'readOnlyWhitelist', 'partners', 'wallClockMs', 'memoryConfirm'], 'params');
+        checkKeys(p, ['bannedWords', 'hourlyLimit', 'cooldownMs', 'wakeDebounceMs', 'wakeDebounceMaxMs', 'wakePermissionMode', 'readOnlyWhitelist', 'partners', 'wallClockMs', 'memoryConfirm'], 'params');
         if (p.bannedWords !== undefined) {
           if (!Array.isArray(p.bannedWords) || p.bannedWords.some((x) => typeof x !== 'string')) fail('E_INVALID_ARGS', 'bannedWords must be an array of strings');
           this.config.bannedWords = p.bannedWords.filter((x) => x.trim().length > 0).slice(0, 100);
@@ -3135,6 +3207,10 @@ class WorkerCore {
         if (p.wakeDebounceMaxMs !== undefined) {
           if (!Number.isInteger(p.wakeDebounceMaxMs) || p.wakeDebounceMaxMs < 0 || p.wakeDebounceMaxMs > 120000) fail('E_INVALID_ARGS', 'wakeDebounceMaxMs must be 0..120000');
           this.config.wakeDebounceMaxMs = p.wakeDebounceMaxMs;
+        }
+        if (p.wakePermissionMode !== undefined) {
+          if (!['ask', 'auto', 'bypassPermissions'].includes(p.wakePermissionMode)) fail('E_INVALID_ARGS', 'wakePermissionMode must be ask, auto or bypassPermissions');
+          this.config.wakePermissionMode = p.wakePermissionMode;
         }
         if (p.readOnlyWhitelist !== undefined) {
           if (!Array.isArray(p.readOnlyWhitelist) || p.readOnlyWhitelist.some((x) => typeof x !== 'string')) fail('E_INVALID_ARGS', 'readOnlyWhitelist must be an array of strings');
@@ -3215,6 +3291,31 @@ class WorkerCore {
         this._saveState();
         this._emitStateChanged();
         return { ok: true, snapshot: this._snapshot() };
+      }
+      case 'guild/setProjectTarget': {
+        this._ensureReady();
+        checkKeys(p, ['project', 'project_id', 'project_label'], 'params');
+        const meta = this._activeGuildMeta();
+        let next = null;
+        if (p.project !== undefined) {
+          if (p.project !== null) {
+            expectObject(p.project, 'project');
+            const kind = p.project.kind === undefined ? 'project' : p.project.kind;
+            if (kind !== 'project') fail('E_INVALID_ARGS', 'project.kind must be project');
+            const id = reqString(p.project, 'id', { max: 4096 });
+            const label = optString(p.project, 'label', { max: 120 }) || path.basename(id) || id;
+            next = { kind: 'project', id, label };
+          }
+        } else if (p.project_id !== undefined && p.project_id !== null && String(p.project_id).trim() !== '') {
+          const id = clampStr(String(p.project_id).trim(), 4096);
+          const label = optString(p, 'project_label', { max: 120 }) || path.basename(id) || id;
+          next = { kind: 'project', id, label };
+        }
+        meta.project_target = next;
+        this._saveState();
+        this._emitStateChanged();
+        this._diag('guild', 'project_target_updated', { bound: !!next, label: next ? next.label : null });
+        return { ok: true, project_target: next ? { ...next } : null };
       }
       case 'squad/create': {
         this._ensureReady();
@@ -3861,6 +3962,7 @@ class WorkerCore {
         if (this.hostedRelay && this.hostedRelay.running) await this.hostedRelay.stop().catch(() => {});
         await this._stopP2PHost();
         this._lastReconnectError = null;
+        this._p2pHostOffline = null;
         this.config.relay = null;
         this._saveState();
         this._emitStateChanged();
@@ -4365,6 +4467,7 @@ class WorkerCore {
         if (hadP2P && this.config.relay && this.config.relay.mode === 'p2p-host') {
           await this._disconnectCurrentEngine().catch(() => {});
           this.config.relay = null;
+          this._p2pHostOffline = null;
           this._saveState();
         }
         this._emitStateChanged();
@@ -4901,6 +5004,21 @@ class WorkerCore {
     if (!rl || !rl.origin || !rl.sessionToken) return { restored: false, reason: 'no_pinned_relay' };
     this._loadLocalIdentity();
     if (!this.log) this._initLogFromState();
+    if (rl.mode === 'p2p-host') {
+      const hostRes = await this._ensureP2PHostForRestore(rl);
+      if (!hostRes.ok) {
+        this._lastReconnectError = hostRes.code;
+        this._p2pHostOffline = { code: hostRes.code, message: hostRes.message, at: this.now() };
+        this._emitStateChanged();
+        return { restored: false, reason: hostRes.code, message: hostRes.message, offline: true, p2p_host_offline: true };
+      }
+      if (hostRes.rebuilt && (this.transport || this.engine)) {
+        const oldTransport = this.transport;
+        this.transport = null;
+        this.engine = null;
+        if (oldTransport) { try { await oldTransport.close(); } catch { /* ignore */ } }
+      }
+    }
     if (rl.p2p) {
       try {
         if (!this.p2pClient || this.p2pClient.state === 'stopped') {
@@ -5035,7 +5153,7 @@ class WorkerCore {
         id: snap.guild && snap.guild.id, name: snap.guild && snap.guild.name,
         kind: snap.guild && snap.guild.kind,
         active_count: snap.guild && snap.guild.active_count,
-        members,
+        members_count: members.length,
       },
       members,
       members_count: members.length,

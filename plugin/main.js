@@ -7,7 +7,7 @@
 // - Publishes 7 routineEvents with reference-only flat fields.
 // - Never exposes human_* event types or gesture nonces on the tool surface.
 (function () {
-  var PLUGIN_VERSION = '2.8.1';
+  var PLUGIN_VERSION = '2.8.2';
   var CHANNEL_NAME = 'cindy-a2a-ui';
   var GESTURE_TTL_MS = 30000;
   var TOOL_METHODS = {
@@ -59,8 +59,10 @@
     needs_permission_confirm: false, permission_hint: '', probe: null, detectedAt: null,
     targets_error: null, targets_error_code: null, tasks_caps: null,
     targets_probe_count: 0, targets_probe_ok: false, targets_probe_retries: 0,
-    targets_local_ids: [], lastDelivery: null, lastChannelErrors: []
+    targets_local_ids: [], projects: [], projects_probe_ok: false, projects_error_code: null,
+    lastDelivery: null, lastChannelErrors: []
   };
+  var WAKE_PERMISSION_MODES = { ask: true, auto: true, bypassPermissions: true };
   var companionsHomeSummary = [];
   var TARGETS_PROBE_RETRY_DELAYS = [1500, 4000, 8000];
   var latestSnapshot = null;
@@ -82,6 +84,18 @@
   }
   var lastPersistedWakeStatus = '';
   var probeInFlight = false;
+  function getWakePermissionMode(snap) {
+    var st = snap && snap.settings;
+    var mode = st && typeof st.wakePermissionMode === 'string' ? st.wakePermissionMode : 'ask';
+    return WAKE_PERMISSION_MODES[mode] ? mode : 'ask';
+  }
+  function getBoundProject(snap, guildId) {
+    var g = snap && snap.guild;
+    var p = g && g.project_target;
+    if (!p || p.kind !== 'project' || typeof p.id !== 'string' || !p.id) return null;
+    if (guildId && g.id && guildId !== g.id) return null;
+    return p;
+  }
   var MAX_WAKE_DEPTH = 4;
 
   // ---- Pure JCS canonicalize + SHA-256 (needed for human gesture payload_hash) ----
@@ -967,6 +981,44 @@
     return targetState;
   }
 
+  async function probeProjectTargets() {
+    if (!cindy.targets || typeof cindy.targets.list !== 'function') {
+      targetState.projects = [];
+      targetState.projects_probe_ok = false;
+      targetState.projects_error_code = 'E_PROJECTS_UNSUPPORTED';
+      return [];
+    }
+    try {
+      var listed = await cindy.targets.list({ targetKind: 'project' });
+      var arr = (listed && Array.isArray(listed.targets)) ? listed.targets : null;
+      if (!arr) throw Object.assign(new Error('E_TARGETS_MALFORMED: project list missing array'), { code: 'E_TARGETS_MALFORMED' });
+      var out = [];
+      arr.forEach(function (t) {
+        if (!t) return;
+        var id = typeof t === 'string' ? t : (t.id || t.targetId || (t.target && t.target.id) || null);
+        if (typeof id !== 'string' || !id) return;
+        var kind = typeof t === 'object' && t.kind ? t.kind : 'project';
+        if (kind !== 'project') return;
+        var label = (typeof t.label === 'string' && t.label) || (typeof t.alias === 'string' && t.alias) || id.split(/[\\/]/).pop() || id;
+        var detail = typeof t.detail === 'string' ? t.detail : (typeof t.path === 'string' ? t.path : null);
+        out.push({ kind: 'project', id: id, label: String(label).slice(0, 120), detail: detail ? String(detail).slice(0, 4096) : null, alias: typeof t.alias === 'string' ? String(t.alias).slice(0, 120) : null });
+      });
+      targetState.projects = out;
+      targetState.projects_probe_ok = true;
+      targetState.projects_error_code = null;
+      diagLog('host', 'project_targets_probed', { count: out.length });
+      scheduleBroadcast();
+      return out;
+    } catch (e) {
+      targetState.projects = [];
+      targetState.projects_probe_ok = false;
+      targetState.projects_error_code = (e && e.code) || parseErrCode(e && e.message, 'E_PROJECTS_PROBE');
+      diagLog('host', 'project_targets_probe_failed', { error_code: targetState.projects_error_code });
+      scheduleBroadcast();
+      return [];
+    }
+  }
+
   function targetDeviceSummary(companion) {
     var dev = hostDeviceEnv();
     var home = companion && companion.home && typeof companion.home === 'object' ? companion.home : null;
@@ -1011,8 +1063,10 @@
       summary: String(ev.summary || ev.text || '').slice(0, 800), from_remote: !!ev.from_remote,
       event_id: normalizeEventId(ev.event_id),
       guild_name: String(guildName || '').slice(0, 80),
+      companion_id: String(companion.companion_id || companion.id || '').slice(0, 160),
+      companion_member_id: String(companion.member_id || '').slice(0, 160),
       companion_name: String(companion.name || '').slice(0, 80),
-      as_companion: String(companion.member_id || companion.companion_id || ''),
+      as_companion: String(companion.member_id || companion.companion_id || companion.id || ''),
       target_device: targetDeviceSummary(companion),
       quest_head_seq: wakeQuestSeq(ev),
       expected_round: wakeQuestRound(ev),
@@ -1055,8 +1109,10 @@
     }
     var safe = {
       guild_name: String(guildName || '').slice(0, 80),
+      companion_id: String(companion.companion_id || companion.id || '').slice(0, 160),
+      companion_member_id: String(companion.member_id || '').slice(0, 160),
       companion_name: String(companion.name || '').slice(0, 80),
-      as_companion: String(companion.member_id || companion.companion_id || ''),
+      as_companion: String(companion.member_id || companion.companion_id || companion.id || ''),
       target_device: targetDeviceSummary(companion),
       source_device: list.some(function (ev) { return !!ev.from_remote; })
         ? { scope: 'remote', device_label: null, platform: null }
@@ -1223,6 +1279,44 @@
     }
   }
 
+  async function tryProjectChannel(ev, baseEventId, lc, cid, guildId, context, requestKey, guildName, options) {
+    options = options || {};
+    var project = options.project || getBoundProject(latestSnapshot, guildId);
+    if (!project || project.kind !== 'project' || !project.id) {
+      return { ok: false, channel: 'project', code: 'E_PROJECT_NOT_BOUND', error: 'no project target bound' };
+    }
+    if (!cindy.targets || typeof cindy.targets.send !== 'function') {
+      return { ok: false, channel: 'project', code: 'E_TARGETS_UNAVAILABLE', error: 'targets.send unavailable' };
+    }
+    // B2 red line: remote events must never go to the companion main conversation (kind:'bot').
+    // A project target creates a fresh ordinary task inside the bound workspace; it is safe for local and remote events.
+    if (ev && ev.from_remote && project.kind === 'bot') {
+      return { ok: false, channel: 'project', code: 'E_REMOTE_TARGETS_FORBIDDEN', error: 'remote event must never target bot main conversation' };
+    }
+    var meta = wakeState.inFlight[cid];
+    if (!meta) return { ok: false, channel: 'project', code: 'E_CANCELLED', error: 'request cancelled' };
+    var wakeMode = getWakePermissionMode(latestSnapshot);
+    try {
+      var payload = {
+        target: { kind: 'project', id: project.id }, requestKey: requestKey,
+        title: '伙伴公会协作进展', text: FIXED_WAKE_TEXT, context: context, delivery: 'queue'
+      };
+      if (WAKE_PERMISSION_MODES[wakeMode]) payload.permissionMode = wakeMode;
+      meta.channel = 'project';
+      meta.requestKey = requestKey;
+      meta.target = payload.target;
+      meta.requestedDelivery = 'queue';
+      var res = await cindy.targets.send(payload);
+      var actual = (res && (res.delivery === 'steer' || res.delivery === 'queue')) ? res.delivery : 'queue';
+      meta.delivery = actual;
+      if (res && typeof res.taskId === 'string' && res.taskId) meta.taskId = res.taskId;
+      return { ok: true, channel: 'project', delivery: actual, taskId: (res && res.taskId) || null, response: res || null };
+    } catch (e) {
+      var code = (e && e.code) || parseErrCode(e && e.message, 'E_PROJECT_TARGET_FAILED');
+      return { ok: false, channel: 'project', code: code, error: (e && e.message) || String(e) };
+    }
+  }
+
   async function ensureLaneFor(companionId, guildId) {
     var routeKey = 'a2a:' + String(guildId || 'local') + ':' + companionId;
     var lane = { botId: companionId, routeKey: routeKey };
@@ -1292,7 +1386,9 @@
       var createKey = makeRequestKey('tasks-create', guildId, baseEventId, cid);
       var createReq = { requestKey: createKey, title: '伙伴公会协作进展' };
       // permissionMode is only legal when the Host advertises createPermissionMode.
-      if (targetState.create_permission_mode === true || targetState.create_permission_mode === 'ask') createReq.permissionMode = 'ask';
+      if (targetState.create_permission_mode === true || targetState.create_permission_mode === 'ask') {
+        createReq.permissionMode = getWakePermissionMode(latestSnapshot);
+      }
       var created = await cindy.tasks.create(createReq);
       if (!created || !created.taskId) throw Object.assign(new Error('E_TASK_CREATE_FAILED: no taskId'), { code: 'E_TASK_CREATE_FAILED' });
       var makePayload = function (task) {
@@ -1553,8 +1649,52 @@
     }
   }
 
+  async function steerExistingIsolatedTask(cid, iso, mergedEv, originalEvents, lc, guildId, guildName, originalEventIds) {
+    if (!iso || !iso.taskId || !cindy.targets || typeof cindy.targets.send !== 'function') return false;
+    var list = dedupeWakeEvents(originalEvents);
+    if (!list.length) return false;
+    var built = buildMergedWakeEvent(list);
+    var requestKey = makeRequestKey('steer', guildId, built.ev.event_id, cid);
+    var ctx = mergedContextFor(list, lc, guildName);
+    // B2 red line: this targets the cached isolated task, never targets.send(bot) main conversation.
+    var payload = { target: { kind: 'task', id: iso.taskId }, requestKey: requestKey, text: FIXED_WAKE_TEXT, context: ctx, delivery: 'steer' };
+    try {
+      var res = await cindy.targets.send(payload);
+      var actual = (res && (res.delivery === 'steer' || res.delivery === 'queue')) ? res.delivery : 'steer';
+      iso.updatedAt = Date.now();
+      targetState.lastSentAt = Date.now();
+      targetState.lastDelivery = actual;
+      targetState.lastChannel = 'steer';
+      wakeState.totalSteered++;
+      wakeState.totalSent++;
+      targetState.dispatched = wakeState.totalSent;
+      var ids = originalEventIds && originalEventIds.length ? originalEventIds : built.ids;
+      for (var i = 0; i < ids.length; i++) {
+        await workerRequest('wake/record', {
+          guild_id: guildId, event_id: ids[i], channel: 'steer', status: 'sent',
+          delivery: actual, companions: [cid], request_keys: [requestKey]
+        }).catch(function () {});
+      }
+      diagLog('wake', 'steer_existing_ok', { channel: 'steer', target_kind: 'task', delivery: actual, events: ids.length, companion_id: cid, quest_id: (llcQuestId(mergedEv)) });
+      persistWakeStatus(true);
+      scheduleBroadcast();
+      return true;
+    } catch (e) {
+      var code = (e && e.code) || parseErrCode(e && e.message, 'E_STEER_FAILED');
+      diagLog('wake', 'steer_existing_failed', { channel: 'steer', target_kind: 'task', error_code: code, companion_id: cid });
+      return false;
+    }
+  }
+  function llcQuestId(ev) { return (ev && ev.quest_id) || null; }
+
   async function dispatchMergedWake(mergedEv, originalEvents, lc, guildId, guildName, snap, questId, fromRemote, originalEventIds) {
     var cid = lc.companion_id || lc.id;
+    var activeIso = getActiveIsolatedTask(cid);
+    if (activeIso && activeIso.taskId && (activeIso.questId || null) === (questId || null)) {
+      // Same (companion, quest_id) while an isolated task is still active: inject into that task instead of opening a second one.
+      var steeredExisting = await steerExistingIsolatedTask(cid, activeIso, mergedEv, originalEvents, lc, guildId, guildName, originalEventIds);
+      if (steeredExisting) return;
+    }
     var reserve = await workerRequest('wake/reserve', { guild_id: guildId, event_id: mergedEv.event_id, quest_id: questId, companion_id: cid });
     if (!reserve || !reserve.ok) {
       if (reserve && (reserve.reason === 'busy' || reserve.reason === 'cooldown')) {
@@ -1585,18 +1725,29 @@
     var ctx = mergedContextFor(originalEvents, lc, guildName);
     var attempts = [];
     var result = null;
-    if (!fromRemote && targetState.targets_send) {
-      var highPriority = isHighPriorityWakeEvent(mergedEv) || originalEvents.some(function (e) { return isHighPriorityWakeEvent(e); });
-      result = await tryTargetsChannel(mergedEv, mergedEv.event_id, lc, cid, guildId, ctx, mergedKey, guildName, { delivery: highPriority ? 'steer' : 'queue' });
+    var wakeMode = getWakePermissionMode(snap || latestSnapshot);
+    var boundProject = getBoundProject(snap || latestSnapshot, guildId);
+    var highPriority = isHighPriorityWakeEvent(mergedEv) || originalEvents.some(function (e) { return isHighPriorityWakeEvent(e); });
+    // Local/remote wake with an explicit guild project binding runs in that real workspace (ordinary project task, never bot main chat).
+    if (boundProject && targetState.targets_send) {
+      result = await tryProjectChannel(mergedEv, mergedEv.event_id, lc, cid, guildId, ctx, mergedKey, guildName, { project: boundProject });
       pushChannelAttempt(attempts, result);
+    }
+    if ((!result || !result.ok) && !fromRemote && targetState.targets_send) {
+      var botRes = await tryTargetsChannel(mergedEv, mergedEv.event_id, lc, cid, guildId, ctx, mergedKey, guildName, { delivery: highPriority ? 'steer' : 'queue' });
+      pushChannelAttempt(attempts, botRes);
+      if (botRes.ok || !result) result = botRes;
     }
     if (!result || !result.ok) {
       var prior = result;
       if (prior && prior.code && (prior.code === 'DELIVERY_UNCERTAIN' || prior.code === 'DELIVERY_REJECTED')) {
         // do not fallback after uncertain/rejected
       } else {
-        var laneRes = await tryLaneChannel(mergedEv, mergedEv.event_id, lc, cid, guildId, ctx, mergedKey, guildName);
-        pushChannelAttempt(attempts, laneRes);
+        var laneRes = { ok: false, channel: 'im_lane', code: 'E_LANE_SKIPPED', error: 'lane skipped for non-ask permission ceiling' };
+        if (wakeMode === 'ask') {
+          laneRes = await tryLaneChannel(mergedEv, mergedEv.event_id, lc, cid, guildId, ctx, mergedKey, guildName);
+          pushChannelAttempt(attempts, laneRes);
+        }
         if (laneRes.ok) result = laneRes;
         else {
           var tasksRes = await tryTasksAskChannel(mergedEv, mergedEv.event_id, lc, cid, guildId, ctx, mergedKey);
@@ -1644,7 +1795,7 @@
       targetState.lastErrorCode = null;
       targetState.lastChannel = channel;
       targetState.lastDelivery = delivery;
-      if (meta && meta.taskId && (channel === 'tasks' || channel === 'im_lane')) {
+      if (meta && meta.taskId && (channel === 'tasks' || channel === 'im_lane' || channel === 'project')) {
         wakeState.activeIsolatedTasks[cid] = {
           taskId: meta.taskId,
           questId: questId || (ev && ev.quest_id) || null,
@@ -1692,6 +1843,7 @@
   }
 
   function selectWakeTargets(ev, localComps, snap) {
+    var actor = ev && typeof ev.actor_member_id === 'string' ? ev.actor_member_id : null;
     var active = (localComps || []).filter(function (c) {
       if (!c) return false;
       if (c.source !== 'cindy') return false;
@@ -1699,6 +1851,8 @@
       if (c.wrong_device === true || c.locality === 'remote') return false;
       if (c.device_unverified === true || c.locality === 'unverified') return false;
       if (c.local_verified === false) return false;
+      // Never reverse-wake the companion that authored the event (e.g. quest.created by comp_a).
+      if (actor && c.member_id === actor) return false;
       return true;
     });
     function pick(key) {
@@ -1805,9 +1959,11 @@
           if (ev.quest_id && isoRec.questId && isoRec.questId !== ev.quest_id) continue;
           activeCids[aik] = true;
         }
+        var actorTerm = typeof ev.actor_member_id === 'string' ? ev.actor_member_id : null;
         for (var li = 0; li < localComps.length; li++) {
           var lcTerm = localComps[li];
           if (!lcTerm || lcTerm.source !== 'cindy' || lcTerm.status !== 'active') continue;
+          if (actorTerm && lcTerm.member_id === actorTerm) continue;
           var ltid = lcTerm.companion_id || lcTerm.id;
           if (!activeCids[ltid]) continue;
           var already = false;
@@ -2352,6 +2508,16 @@
         await probeHostCapabilities();
         return { ok: true, targets: targetState };
       }
+      case 'wake/projects': {
+        var projects = await probeProjectTargets();
+        return { ok: true, projects: projects, error_code: targetState.projects_error_code };
+      }
+      case 'guild/setProjectTarget': {
+        var spRes = await workerRequest('guild/setProjectTarget', p.project === null ? { project: null } : { project: p.project });
+        if (latestSnapshot && latestSnapshot.guild) latestSnapshot.guild.project_target = (spRes && spRes.project_target) || null;
+        scheduleBroadcast();
+        return spRes;
+      }
       case 'relay/preflight': {
         var pre = { link: p.link };
         if (p.origin !== undefined) pre.origin = p.origin;
@@ -2560,6 +2726,7 @@
         if (p.readOnlyWhitelist !== undefined) s.readOnlyWhitelist = p.readOnlyWhitelist;
         if (p.partners !== undefined) s.partners = p.partners;
         if (p.wallClockMs !== undefined) s.wallClockMs = p.wallClockMs;
+        if (p.wakePermissionMode !== undefined) s.wakePermissionMode = p.wakePermissionMode;
         if (p.memoryConfirm !== undefined) s.memoryConfirm = p.memoryConfirm;
         return workerRequest('settings/save', s);
       }
@@ -2658,7 +2825,7 @@
     refreshCompanions: refreshCompanions,
     resolveCompanionLocality: resolveCompanionLocality,
     handleWakeEvent: handleWakeEvent, wakeState: wakeState, targetState: targetState,
-    probeHostCapabilities: probeHostCapabilities,
+    probeHostCapabilities: probeHostCapabilities, probeProjectTargets: probeProjectTargets,
     companionState: function () { return companionState; },
     companionsHomeSummary: function () { return companionsHomeSummary; },
     FIXED_WAKE_TEXT: FIXED_WAKE_TEXT,

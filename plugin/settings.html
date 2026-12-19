@@ -47,6 +47,20 @@
         <div class="settings-row-control"><input id="settings-wall-clock" type="number" min="1" max="1440" value="30"></div>
       </div>
       <div class="settings-row">
+        <div class="settings-row-label"><div class="title" id="label-wake-project">唤醒任务绑定项目目录</div><div class="desc" id="label-wake-project-desc">后台唤醒任务将在所选本机项目中创建，默认留空沿用宿主默认工作目录。</div></div>
+        <div class="settings-row-control"><select id="settings-wake-project"><option value="">不绑定（默认）</option></select></div>
+      </div>
+      <div class="settings-row">
+        <div class="settings-row-label"><div class="title" id="label-wake-permission">唤醒任务权限上限</div><div class="desc" id="label-wake-permission-desc">默认 ask（保守，需要你确认）；可显式放宽为 auto 或 bypassPermissions。</div></div>
+        <div class="settings-row-control">
+          <select id="settings-wake-permission">
+            <option value="ask">ask（默认权限）</option>
+            <option value="auto">auto（自动审批）</option>
+            <option value="bypassPermissions">bypassPermissions（完全访问）</option>
+          </select>
+        </div>
+      </div>
+      <div class="settings-row">
         <div class="settings-row-label"><div class="title" id="label-readonly">只读参考目录</div><div class="desc" id="label-readonly-desc">每行一个目录，仅作为伙伴只读参考，原始文件不会上传。</div></div>
         <div class="settings-row-control"><textarea id="settings-whitelist" rows="2"></textarea></div>
       </div>
