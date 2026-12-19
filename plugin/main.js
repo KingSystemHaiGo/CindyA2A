@@ -7,7 +7,7 @@
 // - Publishes 7 routineEvents with reference-only flat fields.
 // - Never exposes human_* event types or gesture nonces on the tool surface.
 (function () {
-  var PLUGIN_VERSION = '2.8.3';
+  var PLUGIN_VERSION = '2.8.4';
   var CHANNEL_NAME = 'cindy-a2a-ui';
   var GESTURE_TTL_MS = 30000;
   var TOOL_METHODS = {
@@ -1934,7 +1934,7 @@
     }
     var key = null;
     if (ev.type === 'ask.peer') key = ev.to_member_id || ev.target_member_id || ev.target || null;
-    else key = ev.next_member || ev.to_member_id || ev.target || null;
+    else key = ev.to_member_id || ev.next_member || ev.target || null;
     if (!key && ev.quest_id && snap && Array.isArray(snap.quests)) {
       for (var i = 0; i < snap.quests.length; i++) {
         if (snap.quests[i] && snap.quests[i].quest_id === ev.quest_id) { key = snap.quests[i].next_member || null; break; }

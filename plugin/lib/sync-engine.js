@@ -53,6 +53,7 @@ class SyncEngine {
 
   async _onRemoteEvent(ev, meta = {}) {
     if (!ev) return;
+    const beforeWithhold = this.log.withholdSuspects.length;
     const res = this.log.ingest(ev);
     if (res.ok) {
       if (res.status === 'duplicate') {
@@ -63,6 +64,10 @@ class SyncEngine {
       }
       if (this.log.gaps().length > 0) this.stats.gapsDetected = this.log.gaps().length;
       if (this.log.gaps().some((g) => g.member_id === ev.member_id)) this._scheduleCatchUp(ev.member_id);
+      this.log.reconcileWithholdSuspects();
+      this.stats.withholdSuspects = this.log.withholdSuspects.length;
+      const reconciled = Math.max(0, beforeWithhold - this.log.withholdSuspects.length);
+      if (reconciled > 0) this.onChange?.('withhold_resolved', { count: reconciled });
       await this.sendAck().catch(() => {});
       this.onChange?.('event', ev);
     } else if (res.status === 'equivocation') {
@@ -95,6 +100,7 @@ class SyncEngine {
    */
   async catchUp(onlyMember = null) {
     if (!this.connected) return { pulled: 0 };
+    const beforeWithhold = this.log.withholdSuspects.length;
     const relayHeads = this.transport.cursorHeads || {};
     const members = new Set([...Object.keys(relayHeads), ...this.log.streams.keys()]);
     if (onlyMember) members.add(onlyMember);
@@ -140,7 +146,11 @@ class SyncEngine {
       }
       this.stats.gapsDetected = this.log.gaps().length;
     }
+    // Re-evaluate seen_heads claims only after the sync pass has pulled missing events.
+    this.log.reconcileWithholdSuspects();
     this.stats.withholdSuspects = this.log.withholdSuspects.length;
+    const reconciled = Math.max(0, beforeWithhold - this.log.withholdSuspects.length);
+    if (reconciled > 0) this.onChange?.('withhold_resolved', { count: reconciled });
     if (pulled > 0) {
       await this.sendAck().catch(() => {});
       this.onChange?.('catchup');

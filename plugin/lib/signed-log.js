@@ -36,6 +36,8 @@ class SignedLog {
     this.equivocationIndex = new Map(); // `${member_id}:${seq}` -> record
     /** @type {Array<{observer:string, stream_member:string, claimed_seq:number, local_head:number, event_id:string, detected_at:number}>} */
     this.withholdSuspects = [];
+    /** Recently resolved transient withhold suspects (audit only; no longer active alerts). */
+    this.withholdResolved = [];
     this.withholdKeys = new Set();
     this.seenHeadClaims = new Map(); // `${observer}->${stream}` -> max claimed
     this.frozen = false;
@@ -297,6 +299,25 @@ class SignedLog {
     return this.pubkeys.get(event.member_id) || null;
   }
 
+  reconcileWithholdSuspects() {
+    if (!this.withholdSuspects.length) return 0;
+    const active = [];
+    const resolved = [];
+    for (const rec of this.withholdSuspects) {
+      if (this.maxSeq(rec.stream_member) >= rec.claimed_seq) {
+        const done = { ...rec, resolved_at: this.now() };
+        resolved.push(done);
+        this.withholdResolved.push(done);
+        try { this.onWithholdResolved?.(done); } catch { /* best effort */ }
+      } else {
+        active.push(rec);
+      }
+    }
+    if (this.withholdResolved.length > 100) this.withholdResolved = this.withholdResolved.slice(-100);
+    this.withholdSuspects = active;
+    return resolved.length;
+  }
+
   _checkSeenHeads(event) {
     const heads = event.seen_heads || {};
     for (const [m, claimedSeq] of Object.entries(heads)) {
@@ -444,6 +465,9 @@ class SignedLog {
     // Store + mark verified to avoid reverify on equivocation checks.
     Object.defineProperty(event, '_verified', { value: true, writable: true, enumerable: false, configurable: true });
     chain.set(event.seq, event);
+    // A missing stream event may have just arrived out-of-order during catch-up:
+    // auto-resolve any seen_heads withhold suspect it satisfies before scoring new claims.
+    this.reconcileWithholdSuspects();
     this._checkSeenHeads(event);
     return { ok: true, status: opts.local ? 'local' : 'accepted', event };
   }

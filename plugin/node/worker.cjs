@@ -567,7 +567,7 @@ class WorkerCore {
   }
 
   _diagExport(limit = 50) {
-    let version = '2.8.3';
+    let version = '2.8.4';
     try { version = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'ghost.json'), 'utf8')).version || version; } catch { /* keep fallback */ }
     const conn = this.engine ? (this.engine.connected ? 'connected' : (this.transport?.state || 'disconnected')) : 'disconnected';
     const reconnecting = !!this._reconnectTimer || (this._reconnectAttempts > 0 && conn !== 'connected' && !!this.config.relay);
@@ -1295,7 +1295,9 @@ class WorkerCore {
       for (const ev of [...admissions, ...rest]) log.ingest(ev, { evidence: true });
     }
     log.onWithholdSuspect = () => this._emitStateChanged();
+    log.onWithholdResolved = () => this._emitStateChanged();
     log.onEquivocation = () => this._emitStateChanged();
+    try { log.reconcileWithholdSuspects(); } catch { /* ignore */ }
     this.log = log;
     this.memory = new AtomicMemoryStore({ now: this.now });
     if (ctx.memory) this.memory.importState(ctx.memory);
@@ -1490,7 +1492,7 @@ class WorkerCore {
     if (!q.conclusion) this._initConclusion(q, q.topic || '', {});
     const c = q.conclusion;
     if (ev.type === 'critique.proposal') {
-      if (payload.text) c.summary = payload.text;
+      // Proposal bodies are discussion input, not conclusion fields: never overwrite conclusion.summary.
       if (typeof payload.default_assumption === 'string') c.default_assumption = payload.default_assumption;
       if (Array.isArray(payload.alternatives)) c.alternatives = payload.alternatives.filter((x) => typeof x === 'string').slice(0, 5);
     } else if (ev.type === 'synthesis') {
@@ -1848,7 +1850,9 @@ class WorkerCore {
       this.config.guildId = guildId;
     }
     log.onWithholdSuspect = () => this._emitStateChanged();
+    log.onWithholdResolved = () => this._emitStateChanged();
     log.onEquivocation = () => this._emitStateChanged();
+    try { log.reconcileWithholdSuspects(); } catch { /* ignore */ }
     this.log = log;
     this.presence.addMember(log.memberId, { now: this.now() });
     return log;
@@ -1896,6 +1900,8 @@ class WorkerCore {
           this._diag('sync', 'outbox_flush', { flushed: this.engine && this.engine.stats ? this.engine.stats.outboxFlushed : null, remaining: this.engine && this.engine.outbox ? this.engine.outbox.size : null });
         } else if (kind === 'equivocation') {
           this._diag('sync', 'equivocation_detected', { event_type: ev && ev.type || null });
+        } else if (kind === 'withhold_resolved') {
+          this._diag('sync', 'withhold_resolved', { count: ev && ev.count || 0 });
         } else if (kind === 'queued' && ev) {
           this._diag('sync', 'event_queued', { event_type: ev.type || null });
         } else if (kind === 'connect') {
@@ -2192,6 +2198,13 @@ class WorkerCore {
     if (!q) return false;
     const list = Array.isArray(q.participants) && q.participants.length ? q.participants : [...this.log.pubkeys.keys()];
     return list.includes(this.log.memberId);
+  }
+
+  _ensureQuestParticipant(q, memberId) {
+    if (!q || typeof memberId !== 'string' || !memberId) return;
+    if (this.log && this.log.revocations.has(memberId)) return;
+    if (!Array.isArray(q.participants)) q.participants = [];
+    if (!q.participants.includes(memberId)) q.participants.push(memberId);
   }
 
   _nextSpeaker(questId, currentMemberId) {
@@ -2520,6 +2533,7 @@ class WorkerCore {
         q.created_event_id = ev.event_id;
         q.applied.push(ev.event_id);
         if (!q.conclusion) this._initConclusion(q, q.topic || ev.payload?.topic || '', ev.payload);
+        this._ensureQuestParticipant(q, ev.member_id);
         q.wall_clock_ms = ev.payload?.wall_clock_ms || q.wall_clock_ms || this.config.wallClockMs;
         q.deadline_at = ev.ts + q.wall_clock_ms;
         if (!q.epoch_id) {
@@ -2569,6 +2583,7 @@ class WorkerCore {
     if (!r.ok) { this._recordValidationError(r.code, r.message); return; }
     q.state = r.state;
     q.applied.push(ev.event_id);
+    this._ensureQuestParticipant(q, ev.member_id);
     if (claims && claims.length) {
       const existing = new Set((q.claims || []).map((c) => c.id));
       q.claims = [...(q.claims || []), ...claims.filter((c) => !existing.has(c.id))];
@@ -6372,6 +6387,7 @@ class WorkerCore {
       return out;
     };
     const handoff = parseHandoff();
+    this._ensureQuestParticipant(q, actor.memberId);
     let type, payload;
     if (kind === 'proposal') {
       type = 'critique.proposal';
@@ -6416,6 +6432,46 @@ class WorkerCore {
     };
   }
 
+  _askPeerWakeSummary(ev, actor, toMember) {
+    const meta = this._activeGuildMeta();
+    const lcs = meta.local_companions || [];
+    const localMatches = lcs.filter((c) => c && (c.member_id === toMember || c.companion_id === toMember || c.id === toMember));
+    const lc = localMatches[0] || null;
+    const targetMemberId = lc ? lc.member_id : toMember;
+    const selfTarget = !!(ev && ev.member_id && ev.member_id === targetMemberId);
+    let mode = 'remote_pending';
+    let label = '远端成员：已发出待对端派发';
+    let status = 'pending_remote_dispatch';
+    let skippedReason = null;
+    if (lc) {
+      if (selfTarget) { mode = 'skipped'; label = '已跳过唤醒'; status = 'skipped'; skippedReason = 'self_wake_filtered'; }
+      else if (lc.status !== 'active') { mode = 'skipped'; label = '已跳过唤醒'; status = 'skipped'; skippedReason = 'target_paused'; }
+      else if (lc.wrong_device === true || lc.locality === 'remote') { mode = 'skipped'; label = '已跳过唤醒'; status = 'skipped'; skippedReason = 'target_not_local'; }
+      else if (lc.device_unverified === true || lc.locality === 'unverified') { mode = 'skipped'; label = '已跳过唤醒'; status = 'skipped'; skippedReason = 'target_device_unverified'; }
+      else { mode = 'local_dispatch'; label = '本机派发'; status = 'local_dispatch_pending'; }
+    } else if (selfTarget) {
+      mode = 'skipped'; label = '已跳过唤醒'; status = 'skipped'; skippedReason = 'self_wake_filtered';
+    }
+    return {
+      mode,
+      status,
+      label,
+      target_member_id: targetMemberId,
+      target_companion_id: lc ? (lc.companion_id || lc.id) : null,
+      target_locality: lc ? 'local' : 'remote',
+      dispatched: mode === 'local_dispatch',
+      remote_pending_dispatch: mode === 'remote_pending',
+      delivered: false,
+      acknowledged: false,
+      skipped_reason: skippedReason,
+      note: mode === 'remote_pending'
+        ? '事件已写入公会并等待对端设备派发；发送端不将其视为已送达。'
+        : (mode === 'local_dispatch'
+          ? '事件已提交本机唤醒流程；发送端不将其视为已送达或已处理。'
+          : '本机未派发唤醒。'),
+    };
+  }
+
   async _toolAskPeer(p) {
     this._ensureReady();
     checkKeys(p, ['quest_id', 'to_member_id', 'question', 'ask_id', 'as_companion'], 'params');
@@ -6429,7 +6485,11 @@ class WorkerCore {
     const ev = await this._appendEvent('ask.peer', payload, {
       agentSurface: true, ts: this.now(), signerIdentity: actor.identity, memberId: actor.memberId,
     });
-    return { ok: true, event_id: ev.event_id, ask_id: askId, author_member: ev.member_id, attribution_basis: actor.attribution_basis || null, attribution_label: actor.attribution_label || null };
+    return {
+      ok: true, event_id: ev.event_id, ask_id: askId, author_member: ev.member_id,
+      attribution_basis: actor.attribution_basis || null, attribution_label: actor.attribution_label || null,
+      wake: this._askPeerWakeSummary(ev, actor, toMember),
+    };
   }
 
   async _toolProposeAdopt(p) {

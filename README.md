@@ -6,9 +6,18 @@ CindyA2A（伙伴公会）是一个面向 Cindy 宿主的去中心化多 Agent �
 
 ## 安装方法
 
-1. 从 [Releases](https://github.com/KingSystemHaiGo/CindyA2A/releases) 下载 `cindy-a2a-2.8.3.cindy`。
+1. 从 [Releases](https://github.com/KingSystemHaiGo/CindyA2A/releases) 下载 `cindy-a2a-2.8.4.cindy`。
 2. 在 Cindy 桌面端插件页导入/安装该 `.cindy` 包（本地开发也可用 Forge `ghost_forge_install` 从 `plugin/` 目录原位更新本地实例 `_ns__local__cindy-a2a`）。
 3. 首次打开插件主界面，按空状态三步引导「放行伙伴 → 选公会 → 一键试跑主题」；设置页可改名对外所属署名并进入「管理外出伙伴护照 →」。
+
+## v2.8.4 联机缺陷收口
+
+- **withhold_suspect 瞬时告警自动核销**：seen_heads 声明的缺口在 catch-up / 后续事件补齐（`maxSeq >= claimed_seq`）后自动从 active `withholdSuspects` 核销并记入 `withholdResolved`，`SyncEngine.catchUp` 完成后复核一次，避免初同步乱序导致的永久误报；真实缺口仍保留告警。
+- **邀请链接 HTML 实体容错**：`parseFragment()` 还原群消息/聊天渲染二次转义后的 `&amp;` / `&amp;amp;` / `&#38;` 分隔符，避免 `E_INVITE_INVALID`。
+- **中途参与成员**：中途加入成员提交 `critique.proposal` 时自动追加进 `quest.participants`，`next_member` 轮转不再永久绕过中途加入者。
+- **结论字段隔离**：`critique.proposal` 正文不再覆盖 `conclusion.summary`，保留既有 `conclusion.artifact` 引用；仅 `synthesis` / `draft.report` 更新最终结论。
+- **guild_ask_peer 可读唤醒摘要**：返回体补充 `wake` 摘要，区分「远端成员：已发出待对端派发」与「本机派发」，明确 `delivered:false`、`acknowledged:false` 及 `skipped_reason`，不把发送端派发写成送达真阳性。
+- **定向唤醒双端校验**：发送端 trace 带 `to_member_id` / `actor_member_id` / `from_remote`；接收端优先按 `to_member_id` 精确过滤、过滤发送者自唤醒并保留 `from_remote` 区分。
 
 ## v2.8.3 零手工配置：自动项目匹配与伙伴自动补签
 
@@ -96,7 +105,7 @@ node relay/relay.js --host 127.0.0.1 --port 8787 --public-origin wss://relay.exa
 ## 隐私与发布
 
 - `.gitignore` 忽略 `*.cindy`、`.relay-data/` 等本地构建/运行数据；发布仓库不包含旧版 `.cindy`、真实 token、本机用户名绝对路径或运行数据目录。
-- 测试夹具只包含随仓库的测试证书 fixture，不包含生产私钥；插件打包产物为 `plugin/cindy-a2a-2.8.3.cindy`，GitHub Release 附件同文件。
+- 测试夹具只包含随仓库的测试证书 fixture，不包含生产私钥；插件打包产物为 `plugin/cindy-a2a-2.8.4.cindy`，GitHub Release 附件同文件。
 
 ## License
 

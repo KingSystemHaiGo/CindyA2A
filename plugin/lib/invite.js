@@ -13,7 +13,16 @@ function makeErr(code, message) {
  * Accepts `https://relay/j/<guild_fp>#<join_token>` (and http/ws/wss forms).
  * Returns {origin, guildId, joinToken, spkiFingerprint?}.
  */
+function normalizeFragmentEntities(rawFrag) {
+  // Chat/group message renderers may HTML-escape ampersands once (&amp;) or twice (&amp;amp;).
+  // Restore escaped separators before splitting key=value pairs.
+  return String(rawFrag || '')
+    .replace(/&(?:amp;)+/gi, '&')
+    .replace(/&#0*38;|&#x0*26;/gi, '&');
+}
+
 function parseFragment(rawFrag) {
+  rawFrag = normalizeFragmentEntities(rawFrag);
   const fragParts = rawFrag.split('&');
   const joinToken = fragParts[0] || '';
   if (!joinToken) throw makeErr('E_INVITE_INVALID', 'invite fragment must carry a one-time join token');
